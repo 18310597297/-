@@ -1,0 +1,1189 @@
+"""SQLite 存储：任务、商品、下载记录、素材、额度、日对比。
+
+设计原则：单文件库，WAL 模式，线程内短连接。所有写操作在事务里。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from typing import Any, Iterable
+
+from .config import DB_PATH
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id           TEXT PRIMARY KEY,
+    date         TEXT NOT NULL,            -- 业务日期 YYYY-MM-DD
+    status       TEXT NOT NULL,            -- pending|running|paused|done|failed
+    stage        TEXT NOT NULL DEFAULT 'fetch', -- fetch|download|upload|done
+    total        INTEGER NOT NULL DEFAULT 0,
+    done         INTEGER NOT NULL DEFAULT 0,
+    failed       INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    message      TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS products (
+    task_id      TEXT NOT NULL,
+    product_id   TEXT NOT NULL,
+    product_name TEXT DEFAULT '',
+    account      TEXT DEFAULT '',
+    advertiser_id TEXT DEFAULT '',
+    advertiser_name TEXT DEFAULT '',      -- 子账号（广告户）名称
+    orders       INTEGER DEFAULT 0,
+    cost         REAL DEFAULT 0,
+    gmv          REAL DEFAULT 0,
+    PRIMARY KEY (task_id, product_id, advertiser_id)
+);
+
+CREATE TABLE IF NOT EXISTS downloads (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    product_id   TEXT NOT NULL,
+    shop_name    TEXT DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'pending', -- pending|running|done|failed|no_data
+    file_path    TEXT DEFAULT '',
+    file_size    INTEGER DEFAULT 0,
+    message      TEXT DEFAULT '',
+    updated_at   INTEGER NOT NULL,
+    mode         TEXT DEFAULT '',             -- video | card
+    video_count  INTEGER DEFAULT 0,
+    video_bytes  INTEGER DEFAULT 0,
+    quota_last   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_downloads_task ON downloads(task_id);
+
+CREATE TABLE IF NOT EXISTS compass_cards (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    product_id   TEXT NOT NULL,
+    product_name TEXT DEFAULT '',
+    pay_cnt      REAL,                   -- 商品卡成交订单数
+    pay_amt      REAL,                   -- 商品卡成交金额
+    pay_ucnt     REAL,                   -- 成交人数
+    show_ucnt    REAL,                   -- 商品卡曝光人数
+    click_ucnt   REAL,                   -- 商品卡点击人数
+    click_rate   REAL,                   -- 点击率
+    detail_url   TEXT DEFAULT '',
+    file_path    TEXT DEFAULT '',
+    raw_json     TEXT DEFAULT '',        -- 原始 item 汇总 JSON，便于回溯字段
+    updated_at   INTEGER NOT NULL,
+    UNIQUE(task_id, product_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cards_task ON compass_cards(task_id);
+
+CREATE TABLE IF NOT EXISTS videos (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    product_id   TEXT NOT NULL,
+    video_id     TEXT NOT NULL,
+    author       TEXT DEFAULT '',
+    file_path    TEXT DEFAULT '',
+    file_size    INTEGER DEFAULT 0,
+    remaining_after INTEGER,             -- 换取该视频地址后的日额度余量
+    watch_cnt    INTEGER,
+    duration     INTEGER,
+    created_at   INTEGER NOT NULL,
+    advertiser_id   TEXT DEFAULT '',     -- 归属子账号（广告户）ID（空=历史数据未知）
+    advertiser_name TEXT DEFAULT '',     -- 归属子账号（广告户）名称
+    video_fp     TEXT DEFAULT ''         -- 视频稳定指纹（跨轮次跳过已成功数据）
+);
+CREATE INDEX IF NOT EXISTS idx_videos_task ON videos(task_id);
+
+CREATE TABLE IF NOT EXISTS materials (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    product_id   TEXT NOT NULL,
+    file_path    TEXT NOT NULL,
+    file_hash    TEXT DEFAULT '',
+    source       TEXT DEFAULT '',
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_materials_task ON materials(task_id);
+
+CREATE TABLE IF NOT EXISTS quota_ledger (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    login_name   TEXT NOT NULL,
+    kind         TEXT NOT NULL DEFAULT 'preview', -- preview
+    remaining    INTEGER NOT NULL DEFAULT 0,
+    observed_at  INTEGER NOT NULL,
+    note         TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS account_switch_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id        TEXT NOT NULL DEFAULT '',
+    from_profile   TEXT DEFAULT '',
+    to_profile     TEXT DEFAULT '',
+    from_quota_key TEXT DEFAULT '',
+    to_quota_key   TEXT DEFAULT '',
+    reason         TEXT DEFAULT '',
+    remaining_before INTEGER,
+    ok             INTEGER NOT NULL DEFAULT 0,
+    message        TEXT DEFAULT '',
+    created_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_switch_task ON account_switch_events(task_id);
+
+CREATE TABLE IF NOT EXISTS daily_stats (
+    date         TEXT NOT NULL,
+    product_id   TEXT NOT NULL,
+    orders       INTEGER DEFAULT 0,
+    cost         REAL DEFAULT 0,
+    gmv          REAL DEFAULT 0,
+    PRIMARY KEY (date, product_id)
+);
+
+CREATE TABLE IF NOT EXISTS plans (
+    task_id       TEXT NOT NULL,
+    ebpid         TEXT DEFAULT '',
+    advertiser_id TEXT DEFAULT '',
+    advertiser_name TEXT DEFAULT '',      -- 子账号（广告户）名称
+    ad_id         TEXT NOT NULL,
+    ad_name       TEXT DEFAULT '',
+    product_id    TEXT DEFAULT '',
+    product_name  TEXT DEFAULT '',
+    goods_len     INTEGER DEFAULT 1,
+    orders        INTEGER DEFAULT 0,
+    net_orders    INTEGER DEFAULT 0,
+    cost          REAL DEFAULT 0,
+    gmv           REAL DEFAULT 0,
+    net_gmv       REAL DEFAULT 0,
+    net_roi       REAL DEFAULT 0,
+    refund_rate   TEXT DEFAULT '',
+    PRIMARY KEY (task_id, ad_id, product_id)
+);
+CREATE INDEX IF NOT EXISTS idx_plans_task ON plans(task_id);
+
+CREATE TABLE IF NOT EXISTS plan_products (
+    task_id       TEXT NOT NULL,
+    ebpid         TEXT DEFAULT '',
+    advertiser_id TEXT DEFAULT '',
+    ad_id         TEXT NOT NULL,
+    product_id    TEXT NOT NULL,
+    product_name  TEXT DEFAULT '',
+    orders        INTEGER DEFAULT 0,
+    net_orders    INTEGER DEFAULT 0,
+    cost          REAL DEFAULT 0,
+    gmv           REAL DEFAULT 0,
+    seq           INTEGER DEFAULT 0,
+    PRIMARY KEY (task_id, ad_id, product_id)
+);
+CREATE INDEX IF NOT EXISTS idx_plan_products_task ON plan_products(task_id);
+"""
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+@contextmanager
+def conn():
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA foreign_keys=ON")
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+# downloads 表后加的列（老库自动迁移）
+_DOWNLOAD_EXTRA_COLS = {
+    "mode": "TEXT DEFAULT ''",              # video | card
+    "video_count": "INTEGER DEFAULT 0",
+    "video_bytes": "INTEGER DEFAULT 0",
+    "quota_last": "INTEGER",                # 该商品最后一个视频换取后的额度余量
+    "account": "TEXT DEFAULT ''",           # 执行下载的账号(profile)
+    "shop_id": "TEXT DEFAULT ''",           # 罗盘店铺ID
+    # ---- 下载闭环：目标数 / 预期数 / 已下载 / 缺失 / 来源 / 日期 / 状态 ----
+    "target_videos": "INTEGER DEFAULT 0",   # 用户目标数（per_product；0=不限时取 expected）
+    "expected_videos": "INTEGER DEFAULT 0", # 榜单/详情返回的预期视频数
+    "downloaded_videos": "INTEGER DEFAULT 0",  # 实际已下载数（跨账号累计）
+    "missing_videos": "INTEGER DEFAULT 0",  # 缺失数 = max(0, target - downloaded)
+    "source": "TEXT DEFAULT ''",            # rank | detail
+    "date_from": "TEXT DEFAULT ''",         # 下载起始日 YYYY-MM-DD
+    "date_to": "TEXT DEFAULT ''",           # 下载结束日 YYYY-MM-DD
+    "download_status": "TEXT DEFAULT ''",   # complete|partial|quota_limited|no_data|failed
+    # 下载异常/不支持项（JSON 数组）：{video_id,author,video_fp,status,message}，
+    # status=unsupported 为终态（下次跳过不重试），其余可重试；前端展示追溯。
+    "issues_json": "TEXT DEFAULT '[]'",
+}
+
+# tasks 表后加的列（老库自动迁移）
+_TASK_EXTRA_COLS = {
+    "download_dir": "TEXT DEFAULT ''",     # 自定义下载根目录（实际文件在 <根>/<task_id>/）
+}
+
+# videos 表后加的列（老库自动迁移；账号归属）
+_VIDEO_EXTRA_COLS = {
+    "account": "TEXT DEFAULT ''",
+    "shop_id": "TEXT DEFAULT ''",
+    "video_ref": "TEXT DEFAULT ''",
+    # ---- 子账号（广告户）归属：回传时按它与 plans.advertiser_id 匹配，避免串户 ----
+    "advertiser_id": "TEXT DEFAULT ''",
+    "advertiser_name": "TEXT DEFAULT ''",
+    # ---- 稳定指纹：罗盘 video_ref 每次查询都会变，用作者+时间+文案指纹识别已成功视频 ----
+    "video_fp": "TEXT DEFAULT ''",
+}
+
+# materials 表后加的列（记录上传结果 / 素材归属）
+_MATERIAL_EXTRA_COLS = {
+    "name": "TEXT DEFAULT ''",              # 视频文件名
+    "video_id": "TEXT DEFAULT ''",          # 千川素材(video) ID
+    "advertiser_id": "TEXT DEFAULT ''",     # 回传到的广告户
+    "status": "TEXT DEFAULT ''",            # uploaded | skipped_already_present
+    "message": "TEXT DEFAULT ''",
+    "ad_id": "TEXT DEFAULT ''",             # 回传定位：计划 ID（计划→素材）
+    "target_kind": "TEXT DEFAULT 'plan_creative'",  # plan_creative
+    "profile": "TEXT DEFAULT ''",           # 执行该次回传的账号(profile)
+    "creative_id": "TEXT DEFAULT ''",       # 计划素材/创意 ID（若页面返回）
+    "item_id": "TEXT DEFAULT ''",           # 抖音视频ID（= 罗盘 video_id / 文件名去 .mp4）
+}
+
+# products / plans 表后加的列（老库自动迁移）；子账号（广告户）名称
+_ADV_NAME_EXTRA_COLS = {
+    "advertiser_name": "TEXT DEFAULT ''",
+}
+
+
+def init_db() -> None:
+    with conn() as c:
+        c.executescript(SCHEMA)
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(downloads)").fetchall()}
+        for name, decl in _DOWNLOAD_EXTRA_COLS.items():
+            if name not in cols:
+                c.execute(f"ALTER TABLE downloads ADD COLUMN {name} {decl}")
+        mcols = {r["name"] for r in c.execute("PRAGMA table_info(materials)").fetchall()}
+        for name, decl in _MATERIAL_EXTRA_COLS.items():
+            if name not in mcols:
+                c.execute(f"ALTER TABLE materials ADD COLUMN {name} {decl}")
+        vcols = {r["name"] for r in c.execute("PRAGMA table_info(videos)").fetchall()}
+        for name, decl in _VIDEO_EXTRA_COLS.items():
+            if name not in vcols:
+                c.execute(f"ALTER TABLE videos ADD COLUMN {name} {decl}")
+        tcols = {r["name"] for r in c.execute("PRAGMA table_info(tasks)").fetchall()}
+        for name, decl in _TASK_EXTRA_COLS.items():
+            if name not in tcols:
+                c.execute(f"ALTER TABLE tasks ADD COLUMN {name} {decl}")
+        # products / plans：子账号（广告户）名称列（幂等：已存在则跳过，不删列不重建表）
+        for tbl in ("products", "plans"):
+            pcols = {r["name"] for r in c.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            for name, decl in _ADV_NAME_EXTRA_COLS.items():
+                if name not in pcols:
+                    c.execute(f"ALTER TABLE {tbl} ADD COLUMN {name} {decl}")
+
+
+# ---------- tasks ----------
+def create_task(task_id: str, date: str) -> None:
+    with conn() as c:
+        now = _now()
+        c.execute(
+            "INSERT OR REPLACE INTO tasks(id,date,status,stage,total,done,failed,created_at,updated_at,message) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (task_id, date, "running", "fetch", 0, 0, 0, now, now, ""),
+        )
+
+
+def update_task(task_id: str, **fields: Any) -> None:
+    if not fields:
+        return
+    fields["updated_at"] = _now()
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn() as c:
+        c.execute(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), task_id))
+
+
+def get_task(task_id: str) -> dict | None:
+    with conn() as c:
+        row = c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_tasks(limit: int = 50) -> list[dict]:
+    with conn() as c:
+        rows = c.execute("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def find_task_by_date(date: str, account: str = "") -> dict | None:
+    """查找同一业务日期已有取数结果的任务（用于当天任务复用，避免二次处理）。
+
+    优先复用当天已有视频/回传记录的任务，其次才是只有取数结果的任务；
+    account 参数保留兼容，不再用 products.account 匹配（该字段是千川子账号名，不是 Chrome profile）。
+    """
+    if not date:
+        return None
+    with conn() as c:
+        rows = c.execute(
+            "SELECT t.* FROM tasks t WHERE t.date=? ORDER BY t.created_at DESC", (date,)
+        ).fetchall()
+        fallback = None
+        for r in rows:
+            task = dict(r)
+            cnt = c.execute(
+                "SELECT COUNT(*) AS n FROM products WHERE task_id=?", (task["id"],)
+            ).fetchone()
+            if not cnt or not cnt["n"]:
+                continue
+            if fallback is None:
+                fallback = task
+            vids = c.execute(
+                "SELECT COUNT(*) AS n FROM videos WHERE task_id=?", (task["id"],)
+            ).fetchone()
+            mats = c.execute(
+                "SELECT COUNT(*) AS n FROM materials WHERE task_id=?", (task["id"],)
+            ).fetchone()
+            if (vids and vids["n"]) or (mats and mats["n"]):
+                return task
+        return fallback
+
+
+# ---------- products ----------
+def replace_products(task_id: str, products: Iterable[dict]) -> None:
+    """写入取数明细。**按 (product_id, advertiser_id) 聚合**（不做商品级去重）：
+
+    同商品在不同账户下各保留一行；同商品同账户的多条计划合并（订单/消耗/成交求和），
+    避免主键冲突时后写覆盖先写、丢掉其它计划的订单。
+    """
+    agg: dict[tuple, dict] = {}
+    for p in products:
+        pid = str(p.get("product_id", ""))
+        aid = str(p.get("advertiser_id", ""))
+        key = (pid, aid)
+        row = agg.get(key)
+        if row is None:
+            agg[key] = {
+                "product_id": pid,
+                "product_name": p.get("product_name", ""),
+                "account": p.get("account", ""),
+                "advertiser_id": aid,
+                "advertiser_name": str(p.get("advertiser_name") or ""),
+                "orders": int(p.get("orders", 0)),
+                "cost": float(p.get("cost", 0)),
+                "gmv": float(p.get("gmv", 0)),
+            }
+        else:
+            row["orders"] += int(p.get("orders", 0))
+            row["cost"] += float(p.get("cost", 0))
+            row["gmv"] += float(p.get("gmv", 0))
+            if not row.get("product_name") and p.get("product_name"):
+                row["product_name"] = p.get("product_name", "")
+            # 子账号名称取第一条非空值（同一 advertiser_id 名称一致）
+            if not row.get("advertiser_name") and p.get("advertiser_name"):
+                row["advertiser_name"] = str(p.get("advertiser_name") or "")
+    with conn() as c:
+        c.execute("DELETE FROM products WHERE task_id=?", (task_id,))
+        c.executemany(
+            "INSERT OR REPLACE INTO products(task_id,product_id,product_name,account,advertiser_id,"
+            "advertiser_name,orders,cost,gmv) VALUES(?,?,?,?,?,?,?,?,?)",
+            [
+                (task_id, r["product_id"], r["product_name"], r["account"], r["advertiser_id"],
+                 r["advertiser_name"], r["orders"], r["cost"], r["gmv"])
+                for r in agg.values()
+            ],
+        )
+
+
+def list_products(task_id: str) -> list[dict]:
+    """取数商品（按商品ID去重聚合：同商品多账号/多计划合并为一行）。
+
+    与罗盘下载/商品卡阶段的口径一致（都按 product_id 去重），结果表不再出现同商品多行。
+    account/advertiser_id 取该商品订单数最多的一行作为代表。
+    """
+    with conn() as c:
+        rows = c.execute(
+            "SELECT product_id, "
+            "       (SELECT p2.product_name FROM products p2 WHERE p2.task_id=p.task_id "
+            "         AND p2.product_id=p.product_id ORDER BY p2.orders DESC LIMIT 1) AS product_name, "
+            "       (SELECT p2.account FROM products p2 WHERE p2.task_id=p.task_id "
+            "         AND p2.product_id=p.product_id ORDER BY p2.orders DESC LIMIT 1) AS account, "
+            "       (SELECT p2.advertiser_id FROM products p2 WHERE p2.task_id=p.task_id "
+            "         AND p2.product_id=p.product_id ORDER BY p2.orders DESC LIMIT 1) AS advertiser_id, "
+            "       (SELECT p2.advertiser_name FROM products p2 WHERE p2.task_id=p.task_id "
+            "         AND p2.product_id=p.product_id ORDER BY p2.orders DESC LIMIT 1) AS advertiser_name, "
+            "       SUM(orders) AS orders, SUM(cost) AS cost, SUM(gmv) AS gmv "
+            "FROM products p WHERE task_id=? GROUP BY product_id ORDER BY orders DESC",
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_product_advertisers(task_id: str) -> list[dict]:
+    """每 (product_id, advertiser_id) 一行（**不做商品级去重**）。
+
+    用于上传：同一商品若在多个账户下都出单，需要把素材分别回传到每个账户的视频库。
+    """
+    with conn() as c:
+        rows = c.execute(
+            "SELECT product_id, advertiser_id, MAX(product_name) AS product_name, "
+            "       MAX(account) AS account, MAX(advertiser_name) AS advertiser_name, "
+            "       SUM(orders) AS orders, "
+            "       SUM(cost) AS cost, SUM(gmv) AS gmv "
+            "FROM products WHERE task_id=? "
+            "GROUP BY product_id, advertiser_id ORDER BY orders DESC",
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def replace_plans(task_id: str, details: Iterable[dict]) -> None:
+    """写入计划明细（保留 ad_id / 净成交，按 (ad_id, product_id) 去重）。
+
+    这是"回传到计划素材"的定位来源：aavid + ad_id + product_id。
+    """
+    seen: set[tuple] = set()
+    rows: list[tuple] = []
+    for d in details:
+        ad_id = str(d.get("ad_id") or "")
+        if not ad_id:
+            continue
+        pid = str(d.get("product_id") or "")
+        key = (ad_id, pid)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append((
+            task_id, str(d.get("ebpid") or ""), str(d.get("advertiser_id") or ""),
+            str(d.get("advertiser_name") or ""),
+            ad_id, str(d.get("ad_name") or ""), pid, str(d.get("product_name") or ""),
+            int(d.get("goods_len") or 1), int(d.get("orders") or 0), int(d.get("net_orders") or 0),
+            float(d.get("cost") or 0), float(d.get("gmv") or 0), float(d.get("net_gmv") or 0),
+            float(d.get("net_roi") or 0), str(d.get("refund_rate") or ""),
+        ))
+    with conn() as c:
+        c.execute("DELETE FROM plans WHERE task_id=?", (task_id,))
+        c.executemany(
+            "INSERT OR REPLACE INTO plans(task_id,ebpid,advertiser_id,advertiser_name,ad_id,ad_name,product_id,"
+            "product_name,goods_len,orders,net_orders,cost,gmv,net_gmv,net_roi,refund_rate) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
+
+def list_plans(task_id: str) -> list[dict]:
+    """任务的计划明细（含 ad_id、商品ID、净成交订单数）。"""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM plans WHERE task_id=? ORDER BY net_orders DESC, orders DESC, cost DESC",
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def replace_plan_products(task_id: str, rows: Iterable[dict]) -> None:
+    """写入「计划 → 商品」多商品关系（按 (ad_id, product_id) 去重）。
+
+    每行至少含 advertiser_id / ad_id / product_id；其余字段缺失按默认值处理。
+    seq 表示商品在计划内的顺序（从 0 起）。
+    """
+    seen: set[tuple] = set()
+    out: list[tuple] = []
+    for r in rows:
+        ad_id = str(r.get("ad_id") or "")
+        pid = str(r.get("product_id") or "")
+        if not ad_id or not pid:
+            continue
+        key = (ad_id, pid)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((
+            task_id, str(r.get("ebpid") or ""), str(r.get("advertiser_id") or ""),
+            ad_id, pid, str(r.get("product_name") or ""),
+            int(r.get("orders") or 0), int(r.get("net_orders") or 0),
+            float(r.get("cost") or 0), float(r.get("gmv") or 0),
+            int(r.get("seq") or 0),
+        ))
+    with conn() as c:
+        c.execute("DELETE FROM plan_products WHERE task_id=?", (task_id,))
+        c.executemany(
+            "INSERT OR REPLACE INTO plan_products(task_id,ebpid,advertiser_id,ad_id,"
+            "product_id,product_name,orders,net_orders,cost,gmv,seq) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            out,
+        )
+
+
+def list_plan_products(task_id: str) -> list[dict]:
+    """任务的全部「计划 × 商品」行（按计划内 seq 排序）。"""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM plan_products WHERE task_id=? ORDER BY ad_id, seq, product_id",
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---------- downloads ----------
+def upsert_download(task_id: str, product_id: str, **fields: Any) -> None:
+    fields["updated_at"] = _now()
+    with conn() as c:
+        existing = c.execute(
+            "SELECT id FROM downloads WHERE task_id=? AND product_id=?", (task_id, product_id)
+        ).fetchone()
+        if existing:
+            cols = ", ".join(f"{k}=?" for k in fields)
+            c.execute(f"UPDATE downloads SET {cols} WHERE id=?", (*fields.values(), existing["id"]))
+        else:
+            base = {"task_id": task_id, "product_id": product_id, "status": "pending", "file_path": "",
+                    "file_size": 0, "message": "", "shop_name": ""}
+            base.update(fields)
+            cols = ", ".join(base.keys())
+            qs = ", ".join("?" for _ in base)
+            c.execute(f"INSERT INTO downloads({cols}) VALUES({qs})", tuple(base.values()))
+
+
+def list_downloads(task_id: str) -> list[dict]:
+    with conn() as c:
+        rows = c.execute("SELECT * FROM downloads WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_download(task_id: str, product_id: str) -> dict | None:
+    """取单个商品的下载汇总行；无记录返回 None。"""
+    with conn() as c:
+        row = c.execute(
+            "SELECT * FROM downloads WHERE task_id=? AND product_id=?", (task_id, str(product_id))
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def count_videos_by_product(task_id: str) -> dict:
+    """按商品统计**已落盘视频数**（跨账号累计口径）。
+
+    返回 {product_id: 视频条数}；没有任何视频的商品不出现在结果里。
+    跨账号续下时用它计算 remaining = target - existing。
+    """
+    with conn() as c:
+        rows = c.execute(
+            "SELECT product_id, COUNT(*) AS n FROM videos WHERE task_id=? GROUP BY product_id",
+            (task_id,),
+        ).fetchall()
+    out: dict = {}
+    for r in rows:
+        pid = str(r["product_id"] or "")
+        if pid:
+            out[pid] = int(r["n"] or 0)
+    return out
+
+
+def count_videos_by_product_adv(task_id: str) -> dict:
+    """按 (advertiser_id, product_id) 统计已落盘视频数（子账号口径）。
+
+    返回 {(advertiser_id, product_id): 视频条数}；历史视频 advertiser_id 为空串。
+    同一商品在多个子账号下各有自己的计数，续下时按子账号各自算 remaining。
+    """
+    with conn() as c:
+        rows = c.execute(
+            "SELECT COALESCE(advertiser_id,'') AS adv, product_id, COUNT(*) AS n "
+            "FROM videos WHERE task_id=? GROUP BY adv, product_id",
+            (task_id,),
+        ).fetchall()
+    out: dict = {}
+    for r in rows:
+        pid = str(r["product_id"] or "")
+        if pid:
+            out[(str(r["adv"] or ""), pid)] = int(r["n"] or 0)
+    return out
+
+
+def video_stats_by_advertiser(task_id: str) -> list[dict]:
+    """「子账号 → 商品 → 视频数」统计（任务详情透出用，不新增接口）。
+
+    - 视频自带 advertiser_id 优先；
+    - 历史视频 advertiser_id 为空时按 product_id 反查 products：该商品只对应一个
+      子账号才归属它，对应多个时记为空串（不猜，避免串户）。
+    """
+    adv_name: dict = {}
+    adv_by_pid: dict = {}
+    for r in list_product_advertisers(task_id):
+        pid = str(r.get("product_id") or "")
+        adv = str(r.get("advertiser_id") or "")
+        if adv and not adv_name.get(adv):
+            adv_name[adv] = str(r.get("advertiser_name") or "")
+        if pid and adv:
+            adv_by_pid.setdefault(pid, set()).add(adv)
+    with conn() as c:
+        rows = c.execute(
+            "SELECT product_id, COALESCE(advertiser_id,'') AS adv, "
+            "       COUNT(*) AS n, COALESCE(SUM(file_size),0) AS bytes "
+            "FROM videos WHERE task_id=? GROUP BY product_id, adv",
+            (task_id,),
+        ).fetchall()
+    merged: dict = {}
+    for r in rows:
+        pid = str(r["product_id"] or "")
+        adv = str(r["adv"] or "")
+        if not adv:
+            cand = adv_by_pid.get(pid) or set()
+            if len(cand) == 1:
+                adv = next(iter(cand))  # 唯一归属：回填
+        key = (adv, pid)
+        item = merged.get(key)
+        if item is None:
+            merged[key] = {"advertiser_id": adv,
+                           "advertiser_name": adv_name.get(adv, ""),
+                           "product_id": pid, "video_count": int(r["n"] or 0),
+                           "video_bytes": int(r["bytes"] or 0)}
+        else:
+            item["video_count"] += int(r["n"] or 0)
+            item["video_bytes"] += int(r["bytes"] or 0)
+    return sorted(merged.values(),
+                  key=lambda x: (-int(x["video_count"] or 0), x["advertiser_id"], x["product_id"]))
+
+
+
+def update_download_status(task_id: str, product_id: str, download_status: str,
+                           **fields: Any) -> None:
+    """更新某商品的下载闭环状态（downloads.download_status）及其它字段。
+
+    只写传入的字段；`download_status` 为必填（complete/partial/quota_limited/no_data/failed）。
+    与 `upsert_download` 一样按 (task_id, product_id) 定位唯一行。
+    """
+    payload = dict(fields or {})
+    payload["download_status"] = str(download_status or "")
+    upsert_download(task_id, str(product_id), **payload)
+
+
+def update_download_closure(task_id: str, product_id: str, *,
+                            target_videos: int | None = None,
+                            expected_videos: int | None = None,
+                            downloaded_videos: int | None = None,
+                            missing_videos: int | None = None,
+                            source: str | None = None,
+                            date_from: str | None = None,
+                            date_to: str | None = None,
+                            download_status: str | None = None,
+                            **extra: Any) -> None:
+    """一次性写入下载闭环的统计列（None 表示该字段不更新）。"""
+    fields: dict = {}
+    if target_videos is not None:
+        fields["target_videos"] = int(target_videos)
+    if expected_videos is not None:
+        fields["expected_videos"] = int(expected_videos)
+    if downloaded_videos is not None:
+        fields["downloaded_videos"] = int(downloaded_videos)
+    if missing_videos is not None:
+        fields["missing_videos"] = int(missing_videos)
+    if source is not None:
+        fields["source"] = str(source or "")
+    if date_from is not None:
+        fields["date_from"] = str(date_from or "")
+    if date_to is not None:
+        fields["date_to"] = str(date_to or "")
+    if download_status is not None:
+        fields["download_status"] = str(download_status or "")
+    fields.update(extra or {})
+    if not fields:
+        return
+    upsert_download(task_id, str(product_id), **fields)
+
+
+# ---------- videos ----------
+def replace_videos(task_id: str, rows: Iterable[dict]) -> None:
+    with conn() as c:
+        c.execute("DELETE FROM videos WHERE task_id=?", (task_id,))
+        now = _now()
+        c.executemany(
+            "INSERT INTO videos(task_id,product_id,video_id,author,file_path,file_size,remaining_after,watch_cnt,duration,created_at,account,shop_id,video_ref,advertiser_id,advertiser_name,video_fp) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (task_id, r.get("product_id", ""), r.get("video_id", ""), r.get("author", ""),
+                 r.get("file", ""), int(r.get("size", 0)),
+                 r.get("remaining_after"), r.get("watch_cnt"), r.get("duration"), now,
+                 str(r.get("account", "") or ""), str(r.get("shop_id", "") or ""),
+                 str(r.get("ref", "") or ""), str(r.get("advertiser_id", "") or ""),
+                 str(r.get("advertiser_name", "") or ""), str(r.get("video_fp", "") or ""))
+                for r in rows
+            ],
+        )
+
+
+def list_videos(task_id: str) -> list[dict]:
+    with conn() as c:
+        rows = c.execute("SELECT * FROM videos WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_videos_by_date(date: str) -> list[dict]:
+    """同一业务日期下所有任务已成功下载的视频（跨任务当天去重用）。"""
+    if not date:
+        return []
+    with conn() as c:
+        rows = c.execute(
+            "SELECT v.* FROM videos v JOIN tasks t ON t.id = v.task_id "
+            "WHERE t.date=? ORDER BY v.id", (date,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_all_videos() -> list[dict]:
+    """全局视频库：跨任务列出全部视频记录（含任务日期），按最新下载倒序。"""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT v.*, t.date AS task_date FROM videos v "
+            "LEFT JOIN tasks t ON t.id = v.task_id ORDER BY v.id DESC"
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            fp = str(d.get("file_path") or "")
+            d["file_exists"] = bool(fp and os.path.exists(fp))
+            out.append(d)
+        return out
+
+
+def get_video_record(record_id: int) -> dict | None:
+    """按 videos.id 读取单条视频记录（全局视频库用）。"""
+    with conn() as c:
+        row = c.execute("SELECT * FROM videos WHERE id=?", (int(record_id),)).fetchone()
+        return dict(row) if row else None
+
+
+def delete_video_record_by_id(record_id: int) -> dict | None:
+    """按 videos.id 删除单条视频记录，返回被删记录（含 task_id/file_path 供上层删文件）。"""
+    with conn() as c:
+        row = c.execute(
+            "SELECT id, task_id, product_id, video_id, file_path FROM videos WHERE id=?",
+            (int(record_id),),
+        ).fetchone()
+        if not row:
+            return None
+        c.execute("DELETE FROM videos WHERE id=?", (int(record_id),))
+        return dict(row)
+
+
+def latest_video_ref(account: str, since_ts: int = 0) -> str | None:
+    """取该账号最近一次成功换取地址的 video_ref（用于零消耗读取剩余额度）。"""
+    if not account:
+        return None
+    with conn() as c:
+        row = c.execute(
+            "SELECT video_ref FROM videos WHERE account=? AND video_ref<>'' AND created_at>=? "
+            "ORDER BY id DESC LIMIT 1",
+            (str(account), int(since_ts or 0)),
+        ).fetchone()
+        return str(row["video_ref"]) if row and row["video_ref"] else None
+
+
+def stats_by_account(task_id: str) -> list[dict]:
+    """按账号聚合某任务的下载/视频统计（videos/downloads 两表 LEFT 兼容）。
+
+    返回 [{account, products, videos, bytes, done_downloads, failed_downloads, last_updated}]。
+    无账号归属的旧记录统一归到 account=''。
+    """
+    with conn() as c:
+        vrows = c.execute(
+            "SELECT COALESCE(account,'') AS account, product_id, file_size, created_at "
+            "FROM videos WHERE task_id=?",
+            (task_id,),
+        ).fetchall()
+        drows = c.execute(
+            "SELECT COALESCE(account,'') AS account, product_id, status, updated_at "
+            "FROM downloads WHERE task_id=?",
+            (task_id,),
+        ).fetchall()
+
+    agg: dict[str, dict] = {}
+
+    def _slot(account: str) -> dict:
+        key = str(account or "")
+        item = agg.get(key)
+        if item is None:
+            item = {
+                "account": key,
+                "products": 0,
+                "videos": 0,
+                "bytes": 0,
+                "done_downloads": 0,
+                "failed_downloads": 0,
+                "last_updated": 0,
+                "_pids": set(),
+            }
+            agg[key] = item
+        return item
+
+    for r in vrows:
+        item = _slot(r["account"])
+        item["videos"] += 1
+        item["bytes"] += int(r["file_size"] or 0)
+        if r["product_id"]:
+            item["_pids"].add(str(r["product_id"]))
+        item["last_updated"] = max(item["last_updated"], int(r["created_at"] or 0))
+
+    for r in drows:
+        item = _slot(r["account"])
+        if r["status"] == "done":
+            item["done_downloads"] += 1
+        elif r["status"] == "failed":
+            item["failed_downloads"] += 1
+        if r["product_id"]:
+            item["_pids"].add(str(r["product_id"]))
+        item["last_updated"] = max(item["last_updated"], int(r["updated_at"] or 0))
+
+    out: list[dict] = []
+    for key in sorted(agg):
+        item = agg[key]
+        item["products"] = len(item.pop("_pids"))
+        out.append(item)
+    return out
+
+
+# ---------- compass_cards (罗盘商品卡指标) ----------
+_CARD_NUM_KEYS = ("pay_cnt", "pay_amt", "pay_ucnt", "show_ucnt", "click_ucnt", "click_rate")
+
+
+def upsert_compass_card(task_id: str, product_id: str, item: dict,
+                        file_path: str = "") -> None:
+    """写一行商品卡指标。item 为 download_compass 解出的 item（含 metrics/ratios/product_*）。
+
+    metrics 取归一化后的键；数字缺失记 NULL。UNIQUE(task_id,product_id) 保证可重跑。
+    """
+    metrics = (item.get("metrics") or {})
+    ratios = (item.get("ratios") or {})
+
+    def _num(*keys):
+        """按候选键顺序取第一个非空数字（metrics 优先，其次 ratios）。"""
+        for key in keys:
+            for src in (metrics, ratios):
+                v = src.get(key)
+                if v is None or v == "":
+                    continue
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    cols = {
+        "task_id": task_id,
+        "product_id": product_id,
+        "product_name": item.get("product_name", "") or "",
+        "pay_cnt": _num("pay_cnt"),
+        "pay_amt": _num("pay_amt"),
+        "pay_ucnt": _num("pay_ucnt"),
+        "show_ucnt": _num("product_show_ucnt", "show_ucnt"),
+        "click_ucnt": _num("product_click_ucnt", "click_ucnt"),
+        "click_rate": _num("product_click_ucnt_rate", "click_rate"),
+        "detail_url": item.get("detail_url", "") or "",
+        "file_path": file_path or "",
+        "raw_json": json.dumps(item, ensure_ascii=False),
+        "updated_at": _now(),
+    }
+    names = ", ".join(cols.keys())
+    qs = ", ".join("?" for _ in cols)
+    updates = ", ".join(f"{k}=excluded.{k}" for k in cols if k not in ("task_id", "product_id"))
+    with conn() as c:
+        c.execute(f"INSERT INTO compass_cards({names}) VALUES({qs}) "
+                  f"ON CONFLICT(task_id,product_id) DO UPDATE SET {updates}",
+                  tuple(cols.values()))
+
+
+def list_compass_cards(task_id: str) -> list[dict]:
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM compass_cards WHERE task_id=? ORDER BY id", (task_id,)
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d.pop("raw_json", None)  # 结果表不需要原始 JSON
+            out.append(d)
+        return out
+
+
+# ---------- materials ----------
+def add_material(task_id: str, product_id: str, file_path: str, file_hash: str = "", source: str = "") -> None:
+    with conn() as c:
+        c.execute(
+            "INSERT INTO materials(task_id,product_id,file_path,file_hash,source,created_at) VALUES(?,?,?,?,?,?)",
+            (task_id, product_id, file_path, file_hash, source, _now()),
+        )
+
+
+def material_exists(file_hash: str) -> bool:
+    with conn() as c:
+        return c.execute("SELECT 1 FROM materials WHERE file_hash=? LIMIT 1", (file_hash,)).fetchone() is not None
+
+
+# 上传成功态（终态）：已写入这些状态的数据后续不再重复处理，也不会被失败结果降级。
+_UPLOAD_SUCCESS_STATUSES = ("uploaded", "verified", "skipped_already_present")
+
+
+def record_uploaded_material(task_id: str, product_id: str, file_path: str, *,
+                             name: str = "", video_id: str = "", advertiser_id: str = "",
+                             status: str = "", message: str = "",
+                             ad_id: str = "", target_kind: str = "plan_creative",
+                             profile: str = "", creative_id: str = "",
+                             item_id: str = "") -> None:
+    """记录/更新一次上传结果状态（状态机制，按 task+product+video_id/item_id 唯一）。
+
+    - 成功态（uploaded/verified/skipped_already_present）为终态：再次调用直接忽略，
+      不降级、不重复处理；
+    - 失败/规格不符（rejected_spec / failed）可在后续重试后更新为最新状态与原因；
+    - 兼容旧调用：status 为空且已有记录时保持原行为（直接返回）。
+    """
+    status_norm = str(status or "").strip().lower()
+    with conn() as c:
+        hit = None
+        if video_id:
+            if target_kind == "plan_creative":
+                hit = c.execute(
+                    "SELECT id,status FROM materials WHERE task_id=? AND product_id=? AND ad_id=? "
+                    "AND video_id=? AND target_kind=? LIMIT 1",
+                    (task_id, product_id, ad_id, video_id, target_kind)).fetchone()
+            else:
+                hit = c.execute(
+                    "SELECT id,status FROM materials WHERE task_id=? AND product_id=? AND video_id=? "
+                    "LIMIT 1",
+                    (task_id, product_id, video_id)).fetchone()
+        elif item_id:
+            hit = c.execute(
+                "SELECT id,status FROM materials WHERE task_id=? AND product_id=? AND ad_id=? "
+                "AND item_id=? AND target_kind=? LIMIT 1",
+                (task_id, product_id, ad_id, item_id, target_kind)).fetchone()
+        elif creative_id:
+            hit = c.execute(
+                "SELECT id,status FROM materials WHERE task_id=? AND product_id=? AND ad_id=? "
+                "AND creative_id=? LIMIT 1",
+                (task_id, product_id, ad_id, creative_id)).fetchone()
+        # 成功态落地后，清除同任务/商品/视频下「无计划归属」的旧失败占位行，
+        # 避免已成功数据仍显示为失败（按计划维度的失败行会保留以便追溯）。
+        if status_norm in _UPLOAD_SUCCESS_STATUSES and video_id:
+            c.execute(
+                "DELETE FROM materials WHERE task_id=? AND product_id=? AND video_id=? "
+                "AND ad_id='' AND status NOT IN ('uploaded','verified','skipped_already_present')",
+                (task_id, product_id, video_id),
+            )
+        if hit is not None:
+            old_status = str(hit["status"] or "").strip().lower()
+            # 已成功不再处理；旧调用（无 status）保持去重语义
+            if old_status in _UPLOAD_SUCCESS_STATUSES or not status_norm:
+                return
+            c.execute(
+                "UPDATE materials SET file_path=?, name=?, advertiser_id=?, status=?, message=?, "
+                "ad_id=?, target_kind=?, profile=?, creative_id=?, item_id=?, created_at=? WHERE id=?",
+                (file_path, name, advertiser_id, status, message, ad_id, target_kind,
+                 profile, creative_id, item_id, _now(), hit["id"]),
+            )
+            return
+        c.execute(
+            "INSERT INTO materials(task_id,product_id,file_path,file_hash,source,created_at,"
+            "name,video_id,advertiser_id,status,message,ad_id,target_kind,profile,creative_id,item_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, product_id, file_path, "", "qianchuan_upload", _now(),
+             name, video_id, advertiser_id, status, message,
+             ad_id, target_kind, profile, creative_id, item_id),
+        )
+
+
+def material_exists_for_plan(ad_id: str, video_id: str) -> bool:
+    """同一计划+视频是否已有成功素材（跨任务去重，避免重复上传/重复检查）。"""
+    if not ad_id or not video_id:
+        return False
+    with conn() as c:
+        row = c.execute(
+            "SELECT 1 FROM materials WHERE ad_id=? AND video_id=? "
+            "AND status IN ('uploaded','verified','skipped_already_present') LIMIT 1",
+            (str(ad_id), str(video_id)),
+        ).fetchone()
+        return row is not None
+
+
+def list_materials(task_id: str) -> list[dict]:
+    with conn() as c:
+        rows = c.execute(
+            "SELECT product_id, file_path, name, video_id, advertiser_id, status, message, created_at, "
+            "ad_id, target_kind, creative_id, item_id "
+            "FROM materials WHERE task_id=? ORDER BY created_at DESC", (task_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---------- quota ----------
+def record_quota(login_name: str, remaining: int, kind: str = "preview", note: str = "") -> None:
+    with conn() as c:
+        c.execute(
+            "INSERT INTO quota_ledger(login_name,kind,remaining,observed_at,note) VALUES(?,?,?,?,?)",
+            (login_name, kind, remaining, _now(), note),
+        )
+
+
+def latest_quota(login_name: str, kind: str = "preview") -> int | None:
+    with conn() as c:
+        row = c.execute(
+            "SELECT remaining FROM quota_ledger WHERE login_name=? AND kind=? ORDER BY observed_at DESC LIMIT 1",
+            (login_name, kind),
+        ).fetchone()
+        return row["remaining"] if row else None
+
+
+def quota_history(login_name: str, kind: str = "preview", limit: int = 20) -> list[dict]:
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM quota_ledger WHERE login_name=? AND kind=? ORDER BY observed_at DESC LIMIT ?",
+            (login_name, kind, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def latest_quota_meta(login_name: str, kind: str = "preview") -> dict | None:
+    """最近一条额度记录（含 remaining/observed_at/note）；无记录返回 None。"""
+    with conn() as c:
+        row = c.execute(
+            "SELECT remaining, observed_at, note FROM quota_ledger "
+            "WHERE login_name=? AND kind=? ORDER BY observed_at DESC LIMIT 1",
+            (login_name, kind),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def latest_quota_many(keys: Iterable[str], kind: str = "preview") -> dict[str, dict]:
+    """批量读取多个额度键的最新一条记录，避免额度视图 N+1 查询。
+
+    返回 {key: {"remaining": int, "observed_at": int, "note": str}}；无记录的键不出现。
+    """
+    wanted = [str(k) for k in (keys or []) if k]
+    if not wanted:
+        return {}
+    out: dict[str, dict] = {}
+    with conn() as c:
+        # SQLite 变量上限约 999；本场景键数很小，直接 IN。
+        placeholders = ",".join("?" for _ in wanted)
+        rows = c.execute(
+            f"SELECT login_name, remaining, observed_at, note FROM quota_ledger "
+            f"WHERE kind=? AND login_name IN ({placeholders}) "
+            f"ORDER BY observed_at ASC",
+            (kind, *wanted),
+        ).fetchall()
+    # 按时间升序遍历，后写覆盖前写 → 最终保留每个键最新一条。
+    for r in rows:
+        out[str(r["login_name"])] = {
+            "remaining": r["remaining"],
+            "observed_at": r["observed_at"],
+            "note": r["note"] or "",
+        }
+    return out
+
+
+# ---------- 账号切换事件 ----------
+def record_switch_event(task_id: str, from_profile: str, to_profile: str, *,
+                        from_quota_key: str = "", to_quota_key: str = "",
+                        reason: str = "", remaining_before: int | None = None,
+                        ok: bool = True, message: str = "") -> int:
+    """写入一条切换事件，返回自增 id。"""
+    with conn() as c:
+        cur = c.execute(
+            "INSERT INTO account_switch_events(task_id,from_profile,to_profile,"
+            "from_quota_key,to_quota_key,reason,remaining_before,ok,message,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (task_id or "", from_profile or "", to_profile or "",
+             from_quota_key or "", to_quota_key or "", reason or "",
+             remaining_before, 1 if ok else 0, message or "", _now()),
+        )
+        return int(cur.lastrowid or 0)
+
+
+def list_switch_events(task_id: str) -> list[dict]:
+    """按时间升序返回某任务的全部切换事件。"""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT id,task_id,from_profile,to_profile,from_quota_key,to_quota_key,"
+            "reason,remaining_before,ok,message,created_at "
+            "FROM account_switch_events WHERE task_id=? ORDER BY id ASC",
+            (task_id,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["ok"] = bool(d.get("ok"))
+            out.append(d)
+        return out
+
+
+# ---------- 删除（视频 / 整任务）----------
+def delete_video_records(task_id: str, record_ids: Iterable[int]) -> list[str]:
+    """按 videos.id 删除记录（同名 video_id 的重复视频可分别删除）。"""
+    ids = []
+    for x in record_ids or []:
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    if not ids:
+        return []
+    q = ",".join("?" for _ in ids)
+    with conn() as c:
+        rows = c.execute(
+            f"SELECT file_path FROM videos WHERE task_id=? AND id IN ({q})",
+            (task_id, *ids),
+        ).fetchall()
+        c.execute(
+            f"DELETE FROM videos WHERE task_id=? AND id IN ({q})",
+            (task_id, *ids),
+        )
+        return [r["file_path"] for r in rows if r["file_path"]]
+
+
+def delete_videos(task_id: str, video_id: str | None = None) -> list[str]:
+    """删除视频记录，返回被删记录的 file_path 列表（供上层清理磁盘文件）。"""
+    with conn() as c:
+        if video_id is None:
+            rows = c.execute(
+                "SELECT file_path FROM videos WHERE task_id=?", (task_id,)
+            ).fetchall()
+            c.execute("DELETE FROM videos WHERE task_id=?", (task_id,))
+        else:
+            rows = c.execute(
+                "SELECT file_path FROM videos WHERE task_id=? AND video_id=?",
+                (task_id, video_id),
+            ).fetchall()
+            c.execute(
+                "DELETE FROM videos WHERE task_id=? AND video_id=?", (task_id, video_id)
+            )
+        return [r["file_path"] for r in rows if r["file_path"]]
+
+
+def delete_task(task_id: str) -> dict:
+    """删除任务及其全部关联数据（取数/商品/下载/商品卡/视频/素材）。
+
+    返回 {"video_files": [...], "existed": bool}，video_files 供上层清理磁盘文件。
+    """
+    with conn() as c:
+        existed = c.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone() is not None
+        vids = c.execute(
+            "SELECT file_path FROM videos WHERE task_id=?", (task_id,)
+        ).fetchall()
+        for tbl in ("videos", "products", "downloads", "compass_cards", "materials",
+                    "plans", "plan_products", "account_switch_events"):
+            c.execute(f"DELETE FROM {tbl} WHERE task_id=?", (task_id,))
+        c.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        return {
+            "existed": existed,
+            "video_files": [r["file_path"] for r in vids if r["file_path"]],
+        }
+
+
+
+# ---------- daily stats (day-over-day) ----------
+def upsert_daily(date: str, product_id: str, orders: int, cost: float, gmv: float) -> None:
+    with conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO daily_stats(date,product_id,orders,cost,gmv) VALUES(?,?,?,?,?)",
+            (date, product_id, orders, cost, gmv),
+        )
+
+
+def get_daily(date: str) -> dict[str, dict]:
+    with conn() as c:
+        rows = c.execute("SELECT * FROM daily_stats WHERE date=?", (date,)).fetchall()
+        return {r["product_id"]: dict(r) for r in rows}

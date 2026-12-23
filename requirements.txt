@@ -1,0 +1,12 @@
+# 巨量引擎自动化 —— 运行依赖（缺啥装啥：pip install -r requirements.txt）
+# 浏览器由 DrissionPage 直接驱动系统安装的 Chromium（Chrome / Edge，不在此安装浏览器）。
+# Windows 7 / Python 3.8 请改用 requirements-py38.txt（版本需降级）。
+
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.6
+DrissionPage>=4.1.1.4
+requests>=2.31
+websocket-client>=1.7
+# 低清素材放大到千川规格时用到（自带 ffmpeg 二进制，免单独安装）
+imageio-ffmpeg>=0.4.9

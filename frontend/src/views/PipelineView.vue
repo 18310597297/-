@@ -1,0 +1,1462 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import Icon from '../components/Icon.vue'
+import PageHeader from '../components/PageHeader.vue'
+import EmptyState from '../components/EmptyState.vue'
+import { jget, jpost, fmtDate, fmtInt, fmtNum, fmtBytes, fmtRelative } from '../api'
+import { accounts, refreshWorkspace, setSelectedAccount, status, workspaceError } from '../store'
+
+const router = useRouter()
+
+function ymd(d) {
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const accName = (a) => a?.account || a?.name || ''
+
+const pools = ref([])
+const msg = ref('')
+const err = ref('')
+const busy = ref(false)
+const settings = ref({ upload_concurrency: 2, download_concurrency: 3 })
+
+// ② 一键流水线：业务日期 + 人工指定的巨量主账号
+const runDate = ref(ymd(new Date(Date.now() - 86400000)))
+const runAccount = ref('')
+
+// 流水线运行状态：取数 → 下载视频 → 回传千川（回传前确认）
+const pipeline = reactive({
+  running: false,
+  stage: '',
+  message: '',
+  taskId: '',
+  awaitUpload: false,
+  steps: { fetch: 'idle', download: 'idle', upload: 'idle' },
+})
+// 刷新后恢复流水线状态：本地快照 + 后端 job 状态共同恢复
+const PIPELINE_KEY = 'jl.pipeline_state'
+let resumeTimer = null
+let restoringPipeline = false
+
+function persistPipeline() {
+  if (!pipeline.taskId) return
+  const idle = !pipeline.stage && !pipeline.message && !pipeline.awaitUpload
+    && Object.values(pipeline.steps).every((s) => s === 'idle')
+  if (idle) return
+  try {
+    localStorage.setItem(PIPELINE_KEY, JSON.stringify({
+      taskId: pipeline.taskId,
+      stage: pipeline.stage,
+      message: pipeline.message,
+      awaitUpload: pipeline.awaitUpload,
+      steps: { ...pipeline.steps },
+      savedAt: Date.now(),
+    }))
+  } catch { /* 本地存储不可用时忽略 */ }
+}
+
+function readSnapshot() {
+  try {
+    const raw = localStorage.getItem(PIPELINE_KEY)
+    if (!raw) return null
+    const s = JSON.parse(raw)
+    return s && s.taskId ? s : null
+  } catch {
+    return null
+  }
+}
+
+watch(pipeline, () => {
+  if (!restoringPipeline) persistPipeline()
+}, { deep: true })
+
+// 根据任务/下载/回传数据推导当前流水线阶段（切换任务或没有本地快照时使用）
+function derivePipelineFromTask() {
+  const t = detail.value?.task || {}
+  const j = detail.value?.job || {}
+  const hasProducts = (detail.value?.products || []).length > 0 || flows.value.length > 0
+  const dls = detail.value?.downloads || []
+  const taskStage = String(t.stage || '')
+  const downloadDone = ['download_done', 'compass_done', 'upload_done'].includes(taskStage)
+    || dls.some((d) => ['done', 'no_data', 'skipped', 'partial', 'failed'].includes(String(d.status || '')))
+  const pendingCnt = Number(pending.value?.pending_video_count) || 0
+  const uploaded = stat.value.uploaded
+  const uploadDone = taskStage === 'upload_done' || (downloadDone && pendingCnt === 0 && uploaded > 0)
+  restoringPipeline = true
+  pipeline.steps = {
+    fetch: hasProducts || downloadDone ? 'done' : 'idle',
+    download: downloadDone ? 'done' : 'idle',
+    upload: uploadDone ? 'done' : 'idle',
+  }
+  pipeline.awaitUpload = false
+  if (downloadDone && stat.value.downloaded > 0 && pendingCnt > 0 && !uploadDone) {
+    pipeline.stage = 'confirm'
+    pipeline.awaitUpload = true
+    pipeline.steps.upload = 'idle'
+    pipeline.message = `已下载 ${stat.value.downloaded} 个视频，等待确认回传`
+  } else if (downloadDone && stat.value.downloaded > 0) {
+    pipeline.stage = 'downloaded'
+    pipeline.message = t.message || j.message || `已下载 ${stat.value.downloaded} 个视频`
+  } else if (downloadDone) {
+    pipeline.stage = 'done'
+    pipeline.message = t.message || j.message || '罗盘未搜索到可下载视频，已跳过'
+  } else if (taskStage || j.stage) {
+    pipeline.stage = taskStage || String(j.stage || '')
+    pipeline.message = t.message || j.message || ''
+  } else {
+    pipeline.stage = ''
+    pipeline.message = ''
+  }
+  restoringPipeline = false
+}
+
+function applyRunningJob(j) {
+  const s = String(j.stage || '')
+  restoringPipeline = true
+  if (s === 'upload') {
+    pipeline.stage = 'upload'
+    pipeline.steps = { fetch: 'done', download: 'done', upload: 'running' }
+  } else if (s.includes('download') || s === 'batch') {
+    pipeline.stage = 'download'
+    pipeline.steps = { fetch: 'done', download: 'running', upload: 'idle' }
+  } else {
+    pipeline.stage = 'fetch'
+    pipeline.steps = { fetch: 'running', download: 'idle', upload: 'idle' }
+  }
+  pipeline.message = j.message || pipeline.message
+  pipeline.awaitUpload = false
+  restoringPipeline = false
+}
+
+function stopResumePoll() {
+  if (resumeTimer) {
+    clearInterval(resumeTimer)
+    resumeTimer = null
+  }
+}
+
+function startResumePoll() {
+  if (resumeTimer) return
+  resumeTimer = setInterval(async () => {
+    await refreshDetail()
+    const j = detail.value?.job || {}
+    if (j.running) {
+      applyRunningJob(j)
+      return
+    }
+    stopResumePoll()
+    await refreshResult()
+    pipeline.running = false
+    restoringPipeline = true
+    if (j.error) {
+      err.value = String(j.error)
+      pipeline.message = err.value
+      markRunningFailed()
+      restoringPipeline = false
+      return
+    }
+    const s = String(j.stage || '')
+    if (s === 'upload_done') {
+      pipeline.steps = { fetch: 'done', download: 'done', upload: 'done' }
+      pipeline.stage = 'downloaded'
+      pipeline.awaitUpload = false
+      pipeline.message = j.message || '回传完成'
+    } else if (stat.value.downloaded > 0) {
+      pipeline.steps = { fetch: 'done', download: 'done', upload: 'idle' }
+      pipeline.stage = 'confirm'
+      pipeline.awaitUpload = true
+      pipeline.message = `已下载 ${stat.value.downloaded} 个视频，等待确认回传`
+    } else {
+      pipeline.steps = { fetch: 'done', download: 'done', upload: 'idle' }
+      pipeline.stage = 'done'
+      pipeline.awaitUpload = false
+      pipeline.message = j.message || '罗盘未搜索到可下载视频，已跳过'
+    }
+    restoringPipeline = false
+    persistPipeline()
+  }, 2000)
+}
+
+// 刷新/切回任务时恢复流水线状态；若后台任务仍在运行则继续轮询
+async function syncPipelineFromBackend() {
+  if (!currentTask.value || pipeline.running) return
+  if (pipeline.taskId !== currentTask.value) pipeline.taskId = currentTask.value
+  const j = detail.value?.job || {}
+  if (j.running) {
+    pipeline.running = true
+    applyRunningJob(j)
+    startResumePoll()
+    return
+  }
+  stopResumePoll()
+  const snap = readSnapshot()
+  if (snap && snap.taskId === currentTask.value) {
+    const unfinished = ['fetch', 'download', 'upload']
+      .some((k) => snap.steps && snap.steps[k] === 'running')
+    if (!unfinished) {
+      restoringPipeline = true
+      pipeline.stage = snap.stage || ''
+      pipeline.message = snap.message || ''
+      pipeline.awaitUpload = !!snap.awaitUpload
+      pipeline.steps = { fetch: 'idle', download: 'idle', upload: 'idle', ...(snap.steps || {}) }
+      restoringPipeline = false
+      return
+    }
+  }
+  derivePipelineFromTask()
+  persistPipeline()
+}
+
+// ③ 结果概览
+const tasks = ref([])
+const currentTask = ref('')
+const detail = ref(null)
+const flows = ref([])
+const pending = ref(null)
+const resultBusy = ref(false)
+// 结果列表分页（前端按商品行分页）
+const page = ref(1)
+const pageSize = ref(10)
+const totalPages = computed(() => Math.max(1, Math.ceil(flows.value.length / pageSize.value)))
+const pagedFlows = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return flows.value.slice(start, start + pageSize.value)
+})
+watch(totalPages, (n) => {
+  if (page.value > n) page.value = n
+})
+watch(pageSize, () => { page.value = 1 })
+// 结果表格内的视频预览弹窗
+const previewVideo = ref(null)
+// 任务数据管理：多选任务后整体删除该任务全部数据
+const showTaskManage = ref(false)
+const manageTasks = ref([])
+const manageSelected = ref([])
+const manageBusy = ref(false)
+const manageErr = ref('')
+const manageMsg = ref('')
+const manageAllChecked = computed(() => manageTasks.value.length > 0
+  && manageTasks.value.every((t) => manageSelected.value.includes(t.id)))
+
+const kindOf = (a) => a.account_class || 'unassigned'
+const unassignedAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'unassigned'))
+const mainAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'qianchuan'))
+const compassAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'compass'))
+const selectedInfo = computed(() => mainAccounts.value.find((a) => accName(a) === runAccount.value) || null)
+// 罗盘与千川账号隔离：取罗盘商品卡时使用人工分类为「罗盘」且已登录的账号
+const compassAccount = computed(() => {
+  const list = compassAccounts.value
+  const logged = list.find((a) => a.compass_logged_in)
+  return accName(logged || list[0] || {})
+})
+const uploadMax = computed(() => Math.max(1, Number(status.value?.upload_max) || 20))
+
+// 步骤条：只展示 3 个用户关心的阶段
+const stepItems = computed(() => [
+  { key: 'fetch', label: '取数', icon: 'database', state: pipeline.steps.fetch },
+  { key: 'download', label: '下载视频', icon: 'download', state: pipeline.steps.download },
+  { key: 'upload', label: '回传千川', icon: 'upload', state: pipeline.steps.upload },
+])
+const taskProgress = computed(() => {
+  const t = detail.value?.task
+  if (!t || !t.total) return 0
+  return Math.min(100, Math.round(((t.done || 0) / t.total) * 100))
+})
+const canUploadAgain = computed(() => !!pipeline.taskId
+  && pipeline.stage === 'downloaded'
+  && pipeline.steps.download === 'done'
+  && pipeline.steps.upload !== 'done'
+  && stat.value.downloaded > 0)
+
+const pendingShops = computed(() => pending.value?.shops || [])
+const stat = computed(() => {
+  const vs = flows.value.flatMap((f) => (Array.isArray(f.videos) ? f.videos : []))
+  let uploaded = 0
+  let rejected = 0
+  let failed = 0
+  for (const v of vs) {
+    const st = String(v.upload_status || '')
+    if (st === 'uploaded' || st === 'verified') uploaded += 1
+    else if (st === 'rejected_spec') rejected += 1
+    else if (st === 'failed') failed += 1
+  }
+  const downloaded = flows.value.reduce((s, f) => s + (Number(f.download?.video_count) || 0), 0) || vs.length
+  const productCount = flows.value.length || new Set((detail.value?.products || []).map((p) => p.product_id).filter(Boolean)).size
+  return {
+    products: productCount,
+    downloaded,
+    uploaded,
+    rejected,
+    failed,
+    pending: Number(pending.value?.pending_video_count) || 0,
+  }
+})
+
+function remClass(v) {
+  if (v === null || v === undefined) return 'muted'
+  return Number(v) < 50 ? 'danger' : 'ok'
+}
+
+// 结果表格状态文案与样式（每个商品一行：取数 + 下载视频 + 回传状态）
+const FLOW_LABELS = {
+  done: '完成', complete: '完成', partial: '部分完成', quota_limited: '额度受限',
+  no_data: '罗盘未搜到', failed: '失败', pending: '待处理', waiting: '等待下载',
+  planned: '待执行', skipped_already_present: '已存在跳过', skipped: '已跳过',
+  uploaded: '已上传', verified: '已核验', empty: '未执行',
+  rejected_spec: '规格不符', downloaded: '已下载', downloaded_done: '已下载',
+  unsupported: '不支持下载', content_invalid: '内容异常', download_failed: '下载失败',
+  entity_failed: '换取地址失败', no_play_url: '未返回地址',
+}
+function flowLabel(s) {
+  return FLOW_LABELS[String(s || '')] || String(s || '-')
+}
+function flowPill(s) {
+  const v = String(s || '')
+  if (['done', 'complete', 'uploaded', 'verified'].includes(v)) return 'ok'
+  if (['skipped_already_present', 'skipped', 'downloaded', 'downloaded_done'].includes(v)) return 'info'
+  if (['partial', 'quota_limited', 'planned', 'no_data', 'unsupported', 'pending', 'waiting', 'empty'].includes(v)) return 'warn'
+  if (['failed', 'rejected_spec', 'content_invalid', 'download_failed', 'entity_failed', 'no_play_url'].includes(v)) return 'danger'
+  return 'muted'
+}
+
+function flowVideoUrl(v) {
+  return v?.preview_url || `/api/tasks/${currentTask.value}/videos/record/${v?.id}/file`
+}
+// 重叠缩略图：所有视频叠在同一个位置，按序号做轻微位移和旋转（花样重叠）
+const FAN_POS = [
+  { x: -6, y: 4, r: -9 },
+  { x: 5, y: -4, r: 7 },
+  { x: -3, y: -3, r: -4 },
+  { x: 4, y: 4, r: 5 },
+  { x: 0, y: 0, r: 0 },
+]
+function fanStyle(i) {
+  const p = FAN_POS[i % FAN_POS.length]
+  return { '--fx': `${p.x}px`, '--fy': `${p.y}px`, '--fr': `${p.r}deg`, zIndex: i + 1 }
+}
+const previewCur = computed(() => {
+  const p = previewVideo.value
+  if (!p || !p.videos.length) return null
+  return p.videos[p.index] || null
+})
+function openPreview(f, start = 0) {
+  const list = (f?.videos || []).filter((v) => v.file_exists)
+  if (!list.length) return
+  previewVideo.value = {
+    product: f,
+    videos: list,
+    index: Math.max(0, Math.min(start, list.length - 1)),
+  }
+}
+function stepPreview(delta) {
+  const p = previewVideo.value
+  if (!p || p.videos.length < 2) return
+  p.index = (p.index + delta + p.videos.length) % p.videos.length
+}
+function closePreview() {
+  previewVideo.value = null
+}
+
+async function load() {
+  err.value = ''
+  try {
+    await refreshWorkspace()
+    const [q, s] = await Promise.all([
+      jget('/api/quota').catch(() => ({ pools: [] })),
+      jget('/api/settings').catch(() => null),
+    ])
+    pools.value = q.pools || []
+    if (s) {
+      settings.value = {
+        upload_concurrency: Number(s.upload_concurrency) || 2,
+        download_concurrency: Number(s.download_concurrency) || 3,
+      }
+    }
+  } catch (e) {
+    err.value = e.message
+  }
+  // 默认运行账号只取人工设为「巨量」的主账号
+  if (!runAccount.value || !mainAccounts.value.some((a) => accName(a) === runAccount.value)) {
+    const first = mainAccounts.value.find((a) => a.qianchuan_logged_in) || mainAccounts.value[0]
+    runAccount.value = first ? accName(first) : ''
+  }
+}
+
+async function saveSettings() {
+  busy.value = true
+  err.value = ''
+  msg.value = ''
+  try {
+    const r = await jpost('/api/settings', {
+      upload_concurrency: Number(settings.value.upload_concurrency),
+      download_concurrency: Number(settings.value.download_concurrency),
+    })
+    settings.value = {
+      upload_concurrency: Number(r.upload_concurrency) || 2,
+      download_concurrency: Number(r.download_concurrency) || 3,
+    }
+    msg.value = '并发设置已保存'
+    await refreshWorkspace()
+  } catch (e) {
+    err.value = e.message
+  } finally {
+    busy.value = false
+  }
+}
+
+async function loadTasks() {
+  try {
+    const t = await jget('/api/tasks')
+    tasks.value = Array.isArray(t) ? t : (t.tasks || [])
+  } catch {
+    tasks.value = []
+  }
+  if (!currentTask.value) {
+    const saved = localStorage.getItem('jl.pipeline_task')
+    if (saved && tasks.value.some((x) => x.id === saved)) currentTask.value = saved
+    else if (tasks.value.length) currentTask.value = tasks.value[0].id
+  }
+}
+
+async function refreshDetail() {
+  if (!pipeline.taskId) return
+  try {
+    detail.value = await jget(`/api/tasks/${pipeline.taskId}`)
+  } catch {
+    /* 轮询偶发失败忽略 */
+  }
+}
+
+async function refreshResult() {
+  if (!currentTask.value) {
+    detail.value = null
+    flows.value = []
+    pending.value = null
+    return
+  }
+  resultBusy.value = true
+  try {
+    const [d, f, p] = await Promise.all([
+      jget(`/api/tasks/${currentTask.value}`).catch(() => null),
+      jget(`/api/tasks/${currentTask.value}/product-flows`).catch(() => null),
+      jget(`/api/tasks/${currentTask.value}/pending-uploads`).catch(() => null),
+    ])
+    detail.value = d
+    flows.value = f?.products || []
+    pending.value = p
+  } catch (e) {
+    err.value = e.message
+  } finally {
+    resultBusy.value = false
+  }
+}
+
+async function onTaskChange() {
+  localStorage.setItem('jl.pipeline_task', currentTask.value || '')
+  page.value = 1
+  stopResumePoll()
+  pipeline.running = false
+  pipeline.taskId = currentTask.value || ''
+  restoringPipeline = true
+  pipeline.stage = ''
+  pipeline.message = ''
+  pipeline.awaitUpload = false
+  pipeline.steps = { fetch: 'idle', download: 'idle', upload: 'idle' }
+  restoringPipeline = false
+  await refreshResult()
+  await syncPipelineFromBackend()
+}
+
+async function refreshPage() {
+  await load()
+  await loadTasks()
+  await refreshResult()
+  await syncPipelineFromBackend()
+}
+
+function markRunningFailed() {
+  for (const k of ['fetch', 'download', 'upload']) {
+    if (pipeline.steps[k] === 'running') pipeline.steps[k] = 'failed'
+  }
+}
+
+async function verifyEnv(account) {
+  const r = await jget(`/api/env/verify?account=${encodeURIComponent(account)}`)
+  if (!r?.ok) {
+    const detailMsg = (r?.errors || []).join('；')
+    throw new Error(detailMsg || '账号检查未通过：请确认千川与罗盘已登录')
+  }
+  return r
+}
+
+async function waitJob(label) {
+  const started = Date.now()
+  let sawRunning = false
+  while (Date.now() - started < 30 * 60 * 1000) {
+    await sleep(2000)
+    await refreshDetail()
+    const j = detail.value?.job || {}
+    if (j.running) {
+      sawRunning = true
+      if (j.message) pipeline.message = j.message
+      continue
+    }
+    if (j.error) throw new Error(`${label}失败：${j.error}`)
+    if (j.stage) {
+      if (j.message) pipeline.message = j.message
+      return j
+    }
+    if (!sawRunning && Date.now() - started > 15000) throw new Error(`${label}未检测到后台任务`)
+  }
+  throw new Error(`${label}等待超时`)
+}
+
+// 一键开始：检查账号 → 取数（含商品卡）→ 下载视频 → 停下等待确认回传
+async function startPipeline() {
+  if (pipeline.running) return
+  if (!runAccount.value) {
+    err.value = '还没有巨量账号：请先在上方把要跑的主账号设为「巨量」'
+    return
+  }
+  err.value = ''
+  msg.value = ''
+  pipeline.running = true
+  pipeline.stage = 'verify'
+  pipeline.message = '正在检查账号与登录状态…'
+  pipeline.taskId = ''
+  pipeline.awaitUpload = false
+  pipeline.steps = { fetch: 'idle', download: 'idle', upload: 'idle' }
+
+  try {
+    await verifyEnv(runAccount.value)
+
+    // 1. 取数（千川商品 + 罗盘商品卡）
+    pipeline.stage = 'fetch'
+    pipeline.steps.fetch = 'running'
+    pipeline.message = '正在取数…'
+    const r = await jpost('/api/tasks', { date: runDate.value, account: runAccount.value })
+    pipeline.taskId = r.task_id
+    currentTask.value = r.task_id
+    localStorage.setItem('jl.pipeline_task', r.task_id)
+    setSelectedAccount(runAccount.value)
+    await loadTasks()
+    let j
+    if (r.reused) {
+      // 当天任务已存在：复用已有取数结果，不重复取数/下载/上传已成功的数据
+      pipeline.message = '当天已有处理记录，正在复用已有任务（已处理数据不会二次处理）…'
+      await refreshResult()
+      if (!(detail.value?.products || []).length) throw new Error('复用任务缺少取数结果，请稍后重试')
+      if (!(detail.value?.compass_cards || []).length) {
+        pipeline.message = '正在获取罗盘商品卡…'
+        await jpost(`/api/tasks/${pipeline.taskId}/compass`, { account: compassAccount.value || null })
+        j = await waitJob('罗盘商品卡')
+      }
+    } else {
+      j = await waitJob('千川取数')
+      if (!(detail.value?.products || []).length) throw new Error('千川取数未返回商品，请检查账号登录态')
+      if (!(detail.value?.compass_cards || []).length) {
+        pipeline.message = '正在获取罗盘商品卡…'
+        await jpost(`/api/tasks/${pipeline.taskId}/compass`, { account: compassAccount.value || null })
+        j = await waitJob('罗盘商品卡')
+      }
+    }
+    pipeline.steps.fetch = 'done'
+
+    // 2. 下载视频（罗盘账号自动轮换）
+    pipeline.stage = 'download'
+    pipeline.steps.download = 'running'
+    pipeline.message = '正在下载视频…'
+    await jpost(`/api/tasks/${pipeline.taskId}/download`, {
+      account: null,
+      date_from: runDate.value,
+      date_to: runDate.value,
+      per_product: 0,
+      product_ids: null,
+      download_dir: null,
+    })
+    j = await waitJob('视频下载')
+    await refreshResult()
+    if (!stat.value.downloaded) {
+      // 罗盘未搜索到视频：直接跳过，不算失败；结果区会逐商品展示「罗盘未搜到」
+      pipeline.steps.download = 'done'
+      pipeline.awaitUpload = false
+      pipeline.stage = 'done'
+      pipeline.message = j.message || '罗盘未搜索到可下载视频，已跳过'
+      msg.value = '罗盘未搜索到可下载视频，已在下方结果中标记跳过'
+      return
+    }
+    pipeline.steps.download = 'done'
+
+    // 3. 停下等待用户确认回传
+    pipeline.stage = 'confirm'
+    pipeline.awaitUpload = true
+    pipeline.message = `已下载 ${stat.value.downloaded} 个视频，等待确认回传`
+    msg.value = '视频已下载完成，请确认是否回传千川'
+  } catch (e) {
+    err.value = e.message || String(e)
+    pipeline.message = err.value
+    markRunningFailed()
+  } finally {
+    pipeline.running = false
+  }
+}
+
+function skipUpload() {
+  pipeline.awaitUpload = false
+  pipeline.stage = 'downloaded'
+  pipeline.message = '已下载视频，暂未回传；可随时点击「回传已下载的视频」'
+}
+
+// 确认回传：自动分批处理全部剩余视频，已成功/已存在的自动跳过
+async function confirmUpload() {
+  if (pipeline.running || !pipeline.taskId) return
+  pipeline.awaitUpload = false
+  err.value = ''
+  msg.value = ''
+  pipeline.running = true
+  pipeline.stage = 'upload'
+  pipeline.steps.upload = 'running'
+  pipeline.message = '正在回传千川…'
+  try {
+    let round = 0
+    while (true) {
+      round += 1
+      const u = await jpost(`/api/tasks/${pipeline.taskId}/upload`, {
+        account: runAccount.value,
+        target: 'plan',
+        dry_run: false,
+        confirmed: true,
+        limit: uploadMax.value,
+      })
+      if (!u || (!u.accepted && !u.plan && !u.results)) throw new Error('回传提交失败，请稍后重试')
+      const j = await waitJob('千川回传')
+      const up = j.upload || {}
+      const rem = Number(up.remaining_keys) || 0
+      const progressed = (Number(up.uploaded) || 0) + (Number(up.skipped) || 0)
+      await refreshResult()
+      if (rem <= 0 || progressed <= 0 || round >= 50) break
+    }
+    pipeline.steps.upload = 'done'
+    pipeline.stage = 'done'
+    pipeline.message = '全部流程完成'
+    msg.value = `流程完成：已下载 ${stat.value.downloaded} 个视频，已回传 ${stat.value.uploaded} 条`
+  } catch (e) {
+    err.value = e.message || String(e)
+    pipeline.message = err.value
+    markRunningFailed()
+  } finally {
+    pipeline.running = false
+  }
+}
+
+async function reloadManageTasks() {
+  try {
+    const t = await jget('/api/tasks?limit=500')
+    manageTasks.value = Array.isArray(t) ? t : (t.tasks || [])
+  } catch (e) {
+    manageErr.value = e.message
+    manageTasks.value = []
+  }
+}
+async function openTaskManage() {
+  showTaskManage.value = true
+  manageErr.value = ''
+  manageMsg.value = ''
+  manageSelected.value = []
+  await reloadManageTasks()
+}
+function toggleManageTask(id) {
+  const i = manageSelected.value.indexOf(id)
+  if (i >= 0) manageSelected.value.splice(i, 1)
+  else manageSelected.value.push(id)
+}
+function toggleAllManage() {
+  if (manageAllChecked.value) manageSelected.value = []
+  else manageSelected.value = manageTasks.value.map((t) => t.id)
+}
+async function deleteSelectedTasks() {
+  const ids = [...manageSelected.value]
+  if (!ids.length || manageBusy.value) return
+  if (!confirm(`确定删除选中的 ${ids.length} 个任务？\n将同时删除这些任务的全部数据（取数、商品、视频文件、回传记录、商品卡），不可恢复。`)) return
+  manageBusy.value = true
+  manageErr.value = ''
+  manageMsg.value = ''
+  try {
+    const r = await jpost('/api/tasks/delete', { ids })
+    const deleted = r.deleted_ids || []
+    let text = `已删除 ${r.deleted_tasks || deleted.length} 个任务，清理视频文件 ${r.removed_video_files || 0} 个`
+    if ((r.skipped || []).length) {
+      text += `；跳过 ${r.skipped.length} 个（${r.skipped.map((s) => s.reason).join('、')}）`
+    }
+    manageMsg.value = text
+    manageSelected.value = []
+    await reloadManageTasks()
+    if (deleted.includes(currentTask.value)) {
+      currentTask.value = ''
+      localStorage.removeItem('jl.pipeline_task')
+    }
+    if (deleted.includes(pipeline.taskId)) {
+      stopResumePoll()
+      pipeline.taskId = ''
+      pipeline.stage = ''
+      pipeline.awaitUpload = false
+      pipeline.steps = { fetch: 'idle', download: 'idle', upload: 'idle' }
+      try { localStorage.removeItem(PIPELINE_KEY) } catch { /* ignore */ }
+    }
+    await loadTasks()
+    await refreshResult()
+    await syncPipelineFromBackend()
+  } catch (e) {
+    manageErr.value = e.message
+  } finally {
+    manageBusy.value = false
+  }
+}
+
+function openDetail() {
+  if (currentTask.value) router.push({ path: '/result', query: { task: currentTask.value } })
+}
+
+function openVideos() {
+  if (currentTask.value) router.push({ path: '/videos', query: { task: currentTask.value } })
+}
+
+onMounted(async () => {
+  await load()
+  await loadTasks()
+  if (currentTask.value) {
+    pipeline.taskId = currentTask.value
+    await refreshResult()
+    await syncPipelineFromBackend()
+  }
+})
+
+onBeforeUnmount(() => {
+  stopResumePoll()
+})
+</script>
+
+<template>
+  <div class="page pipeline-page">
+    <PageHeader
+      title="巨量引擎工作台"
+      subtitle="一条主线：① 分配账号 → ② 一键开始 → ③ 查看结果。复杂设置都收在底部「高级设置」里。"
+      icon="activity"
+    >
+      <template #actions>
+        <span v-if="workspaceError" class="pill danger"><span class="dot"></span>后端未连接</span>
+        <span v-else class="pill ok"><span class="dot"></span>服务正常</span>
+        <button class="btn" :disabled="resultBusy" @click="refreshPage"><Icon name="refresh" :size="15" />刷新</button>
+      </template>
+    </PageHeader>
+
+    <div v-if="err" class="alert error">{{ err }}</div>
+    <div v-if="msg" class="alert ok">{{ msg }}</div>
+
+    <!-- ① 账号准备（具体分配在单独的「账号分配」页面设置） -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title"><Icon name="users" :size="16" />① 账号准备</div>
+          <div class="card-sub">账号分配已独立成页：先获取全部用户资料，再手动设为「巨量」或「罗盘」</div>
+        </div>
+        <div class="card-actions">
+          <span class="pill info">巨量 {{ mainAccounts.length }}</span>
+          <span class="pill info">罗盘 {{ compassAccounts.length }}</span>
+          <span class="pill" :class="unassignedAccounts.length ? 'warn' : 'ok'">待分配 {{ unassignedAccounts.length }}</span>
+          <button class="btn primary sm" @click="router.push('/settings')">
+            <Icon name="users" :size="14" />账号分配
+          </button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div v-if="!accounts.length" class="alert info" style="display: block">
+          还没有账号资料：请先进入「账号分配」获取全部用户资料，并手动完成分类。
+        </div>
+        <div v-else-if="unassignedAccounts.length" class="alert info" style="display: block">
+          还有 {{ unassignedAccounts.length }} 个账号待分配（{{ unassignedAccounts.slice(0, 5).map(accName).join('、') }}{{ unassignedAccounts.length > 5 ? ' 等' : '' }}）。
+          请到「账号分配」页面手动设为「巨量」或「罗盘」。
+        </div>
+        <div v-else class="row tight" style="flex-wrap: wrap">
+          <span class="pill ok">账号已就绪</span>
+          <span class="small muted">巨量主账号：{{ mainAccounts.map(accName).join('、') || '-' }}</span>
+          <span class="small muted">罗盘账号：{{ compassAccounts.map(accName).join('、') || '-' }}</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ② 一键开始 -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title"><Icon name="spark" :size="16" />② 一键开始</div>
+          <div class="card-sub">选好日期和巨量主账号，自动完成 取数 → 下载视频 → 回传千川；回传前会再确认一次</div>
+        </div>
+      </div>
+      <div class="card-body stack" style="gap: 14px">
+        <div class="run-row">
+          <div class="field" style="min-width: 150px">
+            <label>业务日期</label>
+            <input v-model="runDate" type="date" :disabled="pipeline.running" />
+          </div>
+          <div class="field grow" style="min-width: 240px">
+            <label>巨量主账号（名下子账号全部处理）</label>
+            <select v-model="runAccount" :disabled="!mainAccounts.length || pipeline.running">
+              <option v-if="!mainAccounts.length" value="">请先在上方把主账号设为「巨量」</option>
+              <option v-for="a in mainAccounts" :key="'run-' + accName(a)" :value="accName(a)">
+                {{ accName(a) }}{{ a.qianchuan_user ? ' · ' + a.qianchuan_user : '' }}{{ a.qianchuan_logged_in ? '' : '（未登录）' }}
+              </option>
+            </select>
+          </div>
+          <div class="field" style="flex: 0 0 auto">
+            <label>&nbsp;</label>
+            <button class="btn primary lg" :disabled="pipeline.running || !runAccount" @click="startPipeline">
+              <Icon name="spark" :size="16" />{{ pipeline.running ? '执行中…' : '一键开始' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 少量状态提示：仅展示千川主账号状态，罗盘账号与千川登录相互隔离，不在此处混显 -->
+        <div v-if="selectedInfo" class="hint-row">
+          <span class="pill" :class="selectedInfo.qianchuan_logged_in ? 'ok' : 'warn'">千川 {{ selectedInfo.qianchuan_logged_in ? '已登录' : '未登录' }}</span>
+          <span v-if="selectedInfo.qianchuan_user" class="small muted">千川用户 {{ selectedInfo.qianchuan_user }}</span>
+          <span class="small muted">罗盘账号与千川登录相互隔离，请在「账号分配」中单独设置</span>
+        </div>
+
+        <div v-if="!mainAccounts.length && accounts.length" class="alert info" style="display: block">
+          还没有巨量账号：请先在上方「待分配」里把要跑的主账号点「设为巨量」。
+        </div>
+
+        <!-- 三步进度 -->
+        <div v-if="pipeline.running || pipeline.stage" class="pipeline-progress">
+          <div class="steps">
+            <div v-for="s in stepItems" :key="s.key" class="step" :class="s.state">
+              <span class="step-dot">
+                <Icon :name="s.state === 'done' ? 'check' : (s.state === 'failed' ? 'close' : s.icon)" :size="13" />
+              </span>
+              <span>{{ s.label }}</span>
+            </div>
+          </div>
+          <div class="row between">
+            <span class="small">{{ pipeline.message || '准备中…' }}</span>
+            <span v-if="pipeline.running" class="pill info"><span class="spinner"></span>执行中</span>
+          </div>
+          <div v-if="pipeline.running && taskProgress > 0" class="progress"><div :style="{ width: taskProgress + '%' }"></div></div>
+        </div>
+
+        <!-- 回传确认 -->
+        <div v-if="pipeline.awaitUpload" class="confirm-bar">
+          <div>
+            <div class="cell-strong">已下载 {{ stat.downloaded }} 个视频，确认回传千川？</div>
+            <div class="small muted">确认后会写入对应计划的素材；已上传或已存在的视频会自动跳过，不会重复上传。</div>
+          </div>
+          <div class="row tight">
+            <button class="btn primary" :disabled="pipeline.running" @click="confirmUpload"><Icon name="upload" :size="15" />确认回传</button>
+            <button class="btn ghost" :disabled="pipeline.running" @click="skipUpload">暂不回传</button>
+          </div>
+        </div>
+        <div v-else-if="canUploadAgain && !pipeline.running" class="row tight">
+          <button class="btn" @click="confirmUpload"><Icon name="upload" :size="15" />回传已下载的视频</button>
+          <span class="small muted">仅回传当前任务已下载、尚未上传的视频</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ③ 结果 -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title"><Icon name="chart" :size="16" />③ 结果</div>
+          <div class="card-sub">每个商品一行：取数数据 + 下载视频 + 回传状态；视频预览可进入「详细结果」或「视频库」</div>
+        </div>
+        <div class="card-actions">
+          <select v-if="tasks.length" v-model="currentTask" style="max-width: 280px" @change="onTaskChange">
+            <option v-for="t in tasks.slice(0, 20)" :key="'tk-' + t.id" :value="t.id">
+              {{ t.id }} · {{ fmtDate(t.date) }} · {{ t.status }}
+            </option>
+          </select>
+          <button class="btn sm" :disabled="resultBusy || !currentTask" @click="refreshResult">
+            <Icon name="refresh" :size="14" />{{ resultBusy ? '刷新中…' : '刷新' }}
+          </button>
+          <button class="btn sm danger" :disabled="!tasks.length" @click="openTaskManage"><Icon name="trash" :size="14" />任务管理</button>
+          <button class="btn sm" :disabled="!currentTask" @click="openDetail"><Icon name="box" :size="14" />详细结果</button>
+        </div>
+      </div>
+      <div class="card-body stack" style="gap: 12px">
+        <div v-if="!currentTask" class="muted small">还没有任务，先在上方点击「一键开始」。</div>
+        <template v-else>
+          <div class="simple-stats">
+            <div class="simple-stat">
+              <div class="simple-stat-label">商品</div>
+              <div class="simple-stat-value">{{ stat.products }}</div>
+              <div class="simple-stat-hint">{{ fmtDate(detail?.task?.date) }}</div>
+            </div>
+            <div class="simple-stat">
+              <div class="simple-stat-label">已下载视频</div>
+              <div class="simple-stat-value">{{ stat.downloaded }}</div>
+              <div class="simple-stat-hint">当前任务</div>
+            </div>
+            <div class="simple-stat">
+              <div class="simple-stat-label">已回传</div>
+              <div class="simple-stat-value">{{ stat.uploaded }}</div>
+              <div class="simple-stat-hint">已写入或已存在跳过</div>
+            </div>
+            <div class="simple-stat" :class="{ warn: stat.pending > 0 }">
+              <div class="simple-stat-label">待回传</div>
+              <div class="simple-stat-value">{{ stat.pending }}</div>
+              <div class="simple-stat-hint">按商品见下方列表</div>
+            </div>
+            <div class="simple-stat" :class="{ warn: stat.rejected + stat.failed > 0 }">
+              <div class="simple-stat-label">需要处理</div>
+              <div class="simple-stat-value">{{ stat.rejected + stat.failed }}</div>
+              <div class="simple-stat-hint">规格不符 {{ stat.rejected }} · 失败 {{ stat.failed }}</div>
+            </div>
+          </div>
+
+          <div v-if="flows.length" class="result-list">
+            <div class="result-row result-head">
+              <div class="col-shop">店铺 / 子账号</div>
+              <div class="col-product">商品</div>
+              <div class="col-fetch">取数（订单 / 消耗 / 成交）</div>
+              <div class="col-video">下载视频（点击重叠缩略图预览）</div>
+              <div class="col-upload">回传状态</div>
+            </div>
+            <div v-for="f in pagedFlows" :key="'flow-' + f.product_id" class="result-row">
+              <div class="col-shop">
+                <template v-if="(f.accounts || []).length">
+                  <div v-for="a in f.accounts" :key="(a.advertiser_id || '') + '|' + f.product_id" class="result-line">
+                    <div class="cell-strong">{{ a.advertiser_name || a.account || a.advertiser_id || '未归属' }}</div>
+                    <div v-if="a.advertiser_id" class="cell-sub mono">{{ a.advertiser_id }}</div>
+                  </div>
+                </template>
+                <span v-else class="faint small">-</span>
+              </div>
+              <div class="col-product">
+                <div class="cell-strong">{{ f.product_name || '未命名商品' }}</div>
+                <div class="cell-sub mono">{{ f.product_id }}</div>
+              </div>
+              <div class="col-fetch">
+                <div class="cell-strong">{{ fmtInt(f.fetch?.orders) }} 单</div>
+                <div class="cell-sub">消耗 {{ fmtNum(f.fetch?.cost) }}</div>
+                <div class="cell-sub">成交 {{ fmtNum(f.fetch?.gmv) }}</div>
+              </div>
+              <div class="col-video">
+                <div class="row tight" style="gap: 8px">
+                  <span class="pill" :class="flowPill(f.download?.status)">{{ flowLabel(f.download?.status) }}</span>
+                  <span v-if="f.download?.status === 'no_data'" class="small muted">已跳过（不换账号重试）</span>
+                  <span v-else class="small muted">{{ f.download?.video_count || 0 }} 个 · {{ fmtBytes(f.download?.video_bytes) }}</span>
+                </div>
+                <button
+                  v-if="(f.videos || []).length"
+                  type="button"
+                  class="video-fan"
+                  :title="`共 ${f.videos.length} 个视频，点击预览（可切换上一个/下一个）`"
+                  @click="openPreview(f, 0)"
+                >
+                  <span
+                    v-for="(v, vi) in f.videos.slice(0, 5)"
+                    :key="v.id || v.video_id || vi"
+                    class="v-layer"
+                    :style="fanStyle(vi)"
+                  >
+                    <video v-if="v.file_exists" :src="flowVideoUrl(v)" muted playsinline preload="metadata"></video>
+                    <span v-else class="v-missing">无</span>
+                  </span>
+                  <span class="v-count">{{ f.videos.length }}</span>
+                </button>
+              </div>
+              <div class="col-upload">
+                <span class="pill" :class="flowPill(f.upload?.status)">{{ flowLabel(f.upload?.status) }}</span>
+                <div class="cell-sub" style="margin-top: 6px">已传 {{ f.upload?.uploaded || 0 }} · 跳过 {{ f.upload?.skipped || 0 }} · 待传 {{ (f.upload?.pending || 0) + (f.upload?.planned || 0) }}</div>
+                <div v-if="(f.upload?.failed || 0) + (f.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
+                  失败 {{ f.upload?.failed || 0 }} · 规格不符 {{ f.upload?.rejected_spec || 0 }}
+                </div>
+              </div>
+            </div>
+            <!-- 分页 -->
+            <div class="pager">
+              <div class="small muted">共 {{ flows.length }} 个商品 · 第 {{ page }} / {{ totalPages }} 页</div>
+              <div class="row tight">
+                <select v-model.number="pageSize" class="pager-size" title="每页条数">
+                  <option :value="10">10 条/页</option>
+                  <option :value="20">20 条/页</option>
+                  <option :value="50">50 条/页</option>
+                </select>
+                <button class="btn sm" :disabled="page <= 1" @click="page = 1">首页</button>
+                <button class="btn sm" :disabled="page <= 1" @click="page -= 1">上一页</button>
+                <span class="pager-num">{{ page }}</span>
+                <button class="btn sm" :disabled="page >= totalPages" @click="page += 1">下一页</button>
+                <button class="btn sm" :disabled="page >= totalPages" @click="page = totalPages">末页</button>
+              </div>
+            </div>
+          </div>
+          <EmptyState
+            v-else-if="!resultBusy"
+            icon="box"
+            title="暂无结果数据"
+            hint="点击上方「一键开始」后，每个商品的取数、下载视频和回传状态会一行展示在这里"
+          />
+
+        </template>
+      </div>
+    </section>
+
+    <!-- 高级设置：默认折叠，保持主界面简洁 -->
+    <details class="card advanced-card">
+      <summary><Icon name="settings" :size="15" />高级设置（并发 / 运行环境 / 额度池）</summary>
+      <div class="card-body stack" style="gap: 16px">
+        <div class="adv-grid">
+          <div>
+            <div class="cell-strong" style="margin-bottom: 8px">并发设置</div>
+            <div class="row tight">
+              <label class="small muted">上传并发
+                <select v-model.number="settings.upload_concurrency" :disabled="busy">
+                  <option v-for="n in 6" :key="'u' + n" :value="n">{{ n }}</option>
+                </select>
+              </label>
+              <label class="small muted">下载并发
+                <select v-model.number="settings.download_concurrency" :disabled="busy">
+                  <option v-for="n in 8" :key="'d' + n" :value="n">{{ n }}</option>
+                </select>
+              </label>
+              <button class="btn sm" :disabled="busy" @click="saveSettings">保存</button>
+            </div>
+          </div>
+          <div>
+            <div class="cell-strong" style="margin-bottom: 8px">运行环境</div>
+            <div class="kv"><span>驱动</span><b>{{ status?.driver || '-' }}</b></div>
+            <div class="kv"><span>Chrome 端口</span><b>{{ status?.chrome_port || '-' }}</b></div>
+            <div class="kv"><span>上传单批上限</span><b>{{ status?.upload_max ?? '-' }}</b></div>
+          </div>
+        </div>
+        <div>
+          <div class="cell-strong" style="margin-bottom: 8px">额度池（仅下载用）</div>
+          <div class="table-wrap medium">
+            <table>
+              <thead>
+                <tr><th>店铺</th><th>Profiles</th><th class="num">视频地址余量</th><th>来源</th><th>最后观测</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="p in pools" :key="p.quota_key">
+                  <td><div class="cell-strong">{{ p.shop_name || '-' }}</div></td>
+                  <td class="mono small">{{ (p.profiles || []).join(', ') || '-' }}</td>
+                  <td class="num"><span class="pill" :class="remClass(p.preview_remaining)">{{ p.preview_remaining ?? '-' }}</span></td>
+                  <td class="small">{{ p.source || '-' }}</td>
+                  <td class="muted small">{{ p.last_observed_at ? fmtRelative(p.last_observed_at) : '-' }}</td>
+                </tr>
+                <tr v-if="!pools.length"><td colspan="5" class="muted small" style="padding: 14px">暂无额度池数据</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- 任务数据管理弹窗：多选任务后整体删除 -->
+    <div v-if="showTaskManage" class="modal-backdrop" @click.self="showTaskManage = false">
+      <div class="modal task-manage-modal">
+        <div class="modal-head">
+          <div>
+            <div class="modal-title">任务数据管理</div>
+            <div class="small muted" style="margin-top: 3px">勾选任务后整体删除：取数、商品、视频文件、回传记录、商品卡全部清除</div>
+          </div>
+          <button class="icon-btn" @click="showTaskManage = false"><Icon name="close" :size="17" /></button>
+        </div>
+        <div class="modal-body stack" style="gap: 12px">
+          <div v-if="manageErr" class="alert error">{{ manageErr }}</div>
+          <div v-if="manageMsg" class="alert ok">{{ manageMsg }}</div>
+          <div class="row between" style="flex-wrap: wrap; gap: 8px">
+            <label class="check">
+              <input type="checkbox" :checked="manageAllChecked" @change="toggleAllManage" />全选（{{ manageTasks.length }} 个任务）
+            </label>
+            <div class="row tight">
+              <span v-if="manageSelected.length" class="pill danger">已选 {{ manageSelected.length }} 个</span>
+              <button class="btn danger sm" :disabled="!manageSelected.length || manageBusy" @click="deleteSelectedTasks">
+                <Icon name="trash" :size="14" />{{ manageBusy ? '删除中…' : '删除选中任务全部数据' }}
+              </button>
+            </div>
+          </div>
+          <div v-if="!manageTasks.length" class="muted small" style="padding: 18px 0">暂无历史任务</div>
+          <div v-else class="manage-list">
+            <label
+              v-for="t in manageTasks"
+              :key="'mg-' + t.id"
+              class="manage-item"
+              :class="{ selected: manageSelected.includes(t.id), current: t.id === currentTask }"
+            >
+              <input type="checkbox" :checked="manageSelected.includes(t.id)" @change="toggleManageTask(t.id)" />
+              <div class="grow" style="min-width: 0">
+                <div class="cell-strong" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                  <span>{{ fmtDate(t.date) }}</span>
+                  <span class="pill">{{ t.status }}</span>
+                  <span v-if="t.id === currentTask" class="pill info">当前展示</span>
+                </div>
+                <div class="mono small muted" style="margin-top: 2px">{{ t.id }}</div>
+                <div v-if="t.message" class="small muted" style="margin-top: 3px">{{ String(t.message).slice(0, 120) }}</div>
+              </div>
+              <span class="small muted" style="white-space: nowrap">{{ t.created_at ? fmtRelative(t.created_at) : '' }}</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 视频预览弹窗：支持同一商品多个视频切换 -->
+    <div v-if="previewVideo" class="video-modal" @click.self="closePreview">
+      <div class="video-modal-box">
+        <div class="row between" style="padding: 10px 14px">
+          <div class="cell-strong">
+            {{ previewCur?.author || '视频预览' }}
+            <span class="muted small"> · {{ previewVideo.index + 1 }}/{{ previewVideo.videos.length }}</span>
+          </div>
+          <button class="btn ghost sm" @click="closePreview"><Icon name="close" :size="14" />关闭</button>
+        </div>
+        <video
+          v-if="previewCur"
+          :key="previewCur.id || previewCur.video_id"
+          :src="flowVideoUrl(previewCur)"
+          controls
+          autoplay
+          playsinline
+          class="video-modal-player"
+        ></video>
+        <div class="row between" style="padding: 8px 14px; gap: 10px; flex-wrap: wrap">
+          <div class="small muted">
+            {{ previewVideo.product?.product_name || '' }} · {{ previewCur?.video_id }} · {{ fmtBytes(previewCur?.file_size) }}
+          </div>
+          <div v-if="previewVideo.videos.length > 1" class="row tight">
+            <button class="btn ghost sm" @click="stepPreview(-1)">上一个</button>
+            <button class="btn ghost sm" @click="stepPreview(1)">下一个</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.pipeline-page .assign-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 10px;
+}
+.assign-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: var(--bg-soft);
+}
+.suggest {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--faint);
+}
+.assign-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pipeline-details > summary {
+  cursor: pointer;
+}
+.assigned-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-soft);
+}
+.run-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+/* 结果列表：flex 行布局，间距放宽，充分利用右侧空间 */
+.result-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--bg-soft);
+}
+.result-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 22px;
+  padding: 18px 22px;
+  border-bottom: 1px solid var(--border);
+}
+.result-row:last-child {
+  border-bottom: none;
+}
+.result-row.result-head {
+  padding: 11px 22px;
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.result-row .col-shop { flex: 0 0 180px; min-width: 0; }
+.result-row .col-product { flex: 1.15; min-width: 190px; }
+.result-row .col-fetch { flex: 0 0 145px; }
+.result-row .col-video { flex: 0 0 200px; }
+.result-row .col-upload { flex: 1; min-width: 200px; }
+.result-line + .result-line {
+  margin-top: 8px;
+}
+/* 分页栏 */
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+}
+.pager-size {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+.pager-num {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 650;
+  color: #fff;
+  background: var(--accent);
+}
+.task-manage-modal {
+  width: min(780px, 96vw);
+}
+.manage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.manage-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-soft);
+  cursor: pointer;
+}
+.manage-item.selected {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+.manage-item.current {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.manage-item input[type="checkbox"] {
+  margin-top: 3px;
+}
+/* 视频花样重叠：多个视频叠在同一个位置，带轻微位移与旋转 */
+.video-fan {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  margin-top: 10px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+.v-layer {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  width: 56px;
+  height: 56px;
+  border-radius: 11px;
+  overflow: hidden;
+  border: 2px solid var(--surface);
+  background: var(--surface-2);
+  box-shadow: 0 6px 14px -6px rgba(0, 0, 0, 0.7);
+  transform: translate(var(--fx), var(--fy)) rotate(var(--fr));
+  transition: transform 0.18s ease;
+}
+.video-fan:hover .v-layer {
+  transform: translate(calc(var(--fx) * 1.7), calc(var(--fy) * 1.7)) rotate(calc(var(--fr) * 1.25)) scale(1.03);
+}
+.v-layer video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.v-missing {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  font-size: 10px;
+  color: var(--faint);
+}
+.v-count {
+  position: absolute;
+  right: -2px;
+  bottom: 0;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: #fff;
+  background: var(--accent);
+  border: 2px solid var(--surface);
+  z-index: 10;
+}
+@media (max-width: 1100px) {
+  .result-row {
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+  .result-row .col-shop,
+  .result-row .col-product,
+  .result-row .col-fetch,
+  .result-row .col-video,
+  .result-row .col-upload {
+    flex: 1 1 220px;
+  }
+  .result-row.result-head {
+    display: none;
+  }
+}
+.video-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.74);
+}
+.video-modal-box {
+  width: min(520px, 92vw);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.9);
+}
+.video-modal-player {
+  width: 100%;
+  max-height: 70vh;
+  display: block;
+  background: #000;
+}
+.run-row .field {
+  min-width: 150px;
+}
+.hint-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pipeline-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: var(--bg-soft);
+}
+.steps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px 5px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+.step-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--surface-2);
+}
+.step.running {
+  border-color: var(--accent-line);
+  color: #dbe7ff;
+  background: var(--accent-soft);
+}
+.step.running .step-dot { color: var(--accent); }
+.step.done {
+  border-color: rgba(45, 212, 167, 0.3);
+  color: #8ff3d8;
+  background: var(--green-soft);
+}
+.step.done .step-dot { color: var(--green); }
+.step.failed {
+  border-color: rgba(243, 108, 116, 0.3);
+  color: #ffb4b9;
+  background: var(--red-soft);
+}
+.step.failed .step-dot { color: var(--red); }
+.confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  border: 1px solid rgba(246, 181, 69, 0.35);
+  border-radius: 13px;
+  background: var(--amber-soft);
+}
+.advanced-card > summary {
+  cursor: pointer;
+  padding: 14px 20px;
+  font-size: 13px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.adv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 18px;
+}
+</style>

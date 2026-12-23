@@ -1,0 +1,17 @@
+# Windows 7 / Python 3.8.10 dependency set.
+# These exact versions are preinstalled in runtime38/ — normally you do NOT
+# need to pip install anything. Kept here for rebuilding the Win7 runtime.
+fastapi==0.99.1
+uvicorn==0.22.0
+pydantic==1.10.15
+DrissionPage==4.1.1.4
+lxml==4.9.4
+tldextract==3.4.4
+websocket-client==1.6.4
+requests==2.31.0
+# 低清素材放大到千川规格（自带 ffmpeg 二进制）
+imageio-ffmpeg==0.4.9
+
+# transitive / test-only
+exceptiongroup==1.2.2
+httpx==0.27.2

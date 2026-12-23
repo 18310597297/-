@@ -1,0 +1,67 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# ---- 运行时数据（含登录态/数据库/日志，禁止入库）----
+data/
+files/
+output/
+logs/
+dist/
+
+# ---- 非代码资料（GitHub 只允许纯代码：文档/图片/调研资料一律不入库）----
+*.md
+*.docx
+*.doc
+*.pdf
+*.xlsx
+*.xls
+*.pptx
+*.csv
+*.xml
+*.rels
+.uploads/
+probe/
+spec/
+.claude/
+
+# ---- 本地临时/IDE/分析缓存 ----
+.idea/
+.appanalyzer/
+*.log
+data/_restart.log
+
+# ---- 浏览器/媒体等大文件 ----
+*.mp4
+*.webm
+*.mov
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.zip
+*.7z
+*.rar
+*.exe
+*.dll
+*.lnk
+
+# probe 下的二进制存证与截图（文本证据仍入库）
+probe/_covers/
+probe/docx_images/
+probe/docx_imgs/
+
+# ---- Vue 前端 ----
+frontend/node_modules/
+app/static_vue/
+
+# ---- 系统文件 ----
+Thumbs.db
+desktop.ini
+.DS_Store

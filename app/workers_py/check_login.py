@@ -1,0 +1,138 @@
+"""登录状态检测 worker（Python + DrissionPage 版）。
+
+对照 app/workers/check_login.mjs 迁移：在同一个 session 里依次检查千川工作台与罗盘是否已登录。
+
+返回 / 写盘结构：
+    { qianchuan:{ok,user,error?}, compass:{ok,error?}, checkedAt }
+（compass 仅判 ok；对齐任务规范，如需店铺名可后续扩展 shop 字段）
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+
+COMPASS_URL = "https://compass.jinritemai.com/shop/merchandise-traffic"
+
+# 罗盘登录判定文案（同 .mjs）
+_LOGIN_TEXT = "商品卡列表"
+_LOGIN_NEG = ("扫码登录", "请登录", "验证码")
+
+
+def _qc_url(ebpid: str) -> str:
+    return (
+        "https://business.oceanengine.com/ebp/account-manage/ecp/bidding/universe/uni"
+        f"?ebpid={ebpid}"
+    )
+
+
+def check_login(session, ebpid: str, out_json: str) -> dict:
+    """检测千川与罗盘登录状态。
+
+    参数
+    ----
+    session  : BrowserSession（由调用方提供；会被导航到两个站点）
+    ebpid    : EBP 组织 ID（千川工作台地址用）
+    out_json : 结果 JSON 输出路径
+
+    返回
+    ----
+    dict: {qianchuan:{ok,user}, compass:{ok}, checkedAt}
+    """
+    ebpid = str(ebpid or "")
+    out_json = str(out_json or "")
+    if not out_json:
+        raise ValueError("out_json 必填")
+
+    # ---- 千川 ----
+    qianchuan = {"ok": False, "user": ""}
+    try:
+        session.goto(_qc_url(ebpid), timeout=45000)
+        time.sleep(2.5)  # 对应 waitForTimeout(2500)
+        j = session.fetch_json("/api/ebp/ebp_info/get_global_info", timeout=15000)
+        if isinstance(j, dict) and j.get("code") == 0:
+            data = j.get("data") or {}
+            core_user = data.get("coreUser")
+            if core_user:
+                qianchuan = {"ok": True, "user": (core_user.get("name") or "")}
+    except Exception as e:  # noqa: BLE001
+        qianchuan["error"] = str(e)[:160]
+
+    # ---- 罗盘 ----
+    compass = {"ok": False}
+    try:
+        session.goto(COMPASS_URL, timeout=45000)
+        time.sleep(4)  # 对应 waitForTimeout(4000)
+        t = session.text() or ""
+        compass["ok"] = _LOGIN_TEXT in t and not any(w in t[:400] for w in _LOGIN_NEG)
+    except Exception as e:  # noqa: BLE001
+        compass["error"] = str(e)[:160]
+
+    out = {
+        "qianchuan": qianchuan,
+        "compass": compass,
+        "checkedAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z"
+        ),
+    }
+
+    parent = os.path.dirname(out_json)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+    return out
+
+
+def probe_login(session) -> dict:
+    """只读登录探针：**不打开任何页面、不导航**，仅读取浏览器当前 cookie 罐判断登录态。
+
+    供后台监控循环调用。返回 {compass:bool, qianchuan:bool, user:str, error:str}。
+    零副作用：不会刷新/新开标签页，绝不打断用户操作。
+
+    判定依据（cookie 名）：
+      - 罗盘 compass：存在 jinritemai 域的登录会话 cookie（sessionid / sid_guard 等）
+      - 千川 qianchuan：存在 oceanengine / byte 域的登录 cookie（sessionid / sid 等）
+    """
+    result = {"compass": False, "qianchuan": False, "user": "", "error": ""}
+    try:
+        # 读浏览器当前 cookie 罐。因为同一时刻只有一个 profile 在前台（单 Chrome 串行），
+        # 这里读到的就是当前账户的登录态，无需按 contextId 区分。
+        cookies = session.page.cookies(all_domains=True) or []
+    except Exception as e:
+        result["error"] = "读 cookie 失败:" + str(e)[:100]
+        return result
+
+    # 只认「真正的登录会话」cookie。注意 ttwid / s_v_web_id / csrf / bd_ticket 等都是
+    # 游客态也会有的防伪 cookie，绝不能当登录依据——否则未登录也会误判为已登录。
+    _LOGIN_COOKIES = ("sessionid", "sessionid_ss", "sid_guard", "sid_tt",
+                      "passport_auth_status", "passport_auth_status_ss", "sessionid_guard")
+    compass_hosts = ("jinritemai.com",)
+    qc_hosts = ("oceanengine.com", "bytedance.com", "toutiao.com")
+
+    def _hit(hosts):
+        found = set()
+        for c in cookies:
+            dom = (c.get("domain") or "").lower()
+            nm = (c.get("name") or "").lower()
+            val = str(c.get("value") or "")
+            if not val:
+                continue
+            # 精确匹配登录 cookie 名（nm 可能带前缀，用 endswith/包含判断）
+            if any(h in dom for h in hosts) and any(t == nm or t in nm for t in _LOGIN_COOKIES):
+                found.add(nm)
+        return len(found) >= 1, found
+
+    try:
+        ok_c, found_c = _hit(compass_hosts)
+        result["compass"] = ok_c
+        ok_q, found_q = _hit(qc_hosts)
+        result["qianchuan"] = ok_q
+        # 无法从 cookie 直接拿用户名；留空，前端显示已登录即可
+        if not ok_c and not ok_q:
+            result["error"] = ""  # 未登录不是错误
+        result["detail"] = {"compass": sorted(found_c), "qianchuan": sorted(found_q)}
+    except Exception as e:
+        result["error"] = str(e)[:120]
+    return result

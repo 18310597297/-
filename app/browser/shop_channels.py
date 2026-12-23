@@ -1,0 +1,364 @@
+"""罗盘「店铺通道」发现：单 Chrome · 多 Chrome 用户(profile) · 一店一登录 · 按店铺并行下载的基础。
+
+架构事实（已实测，勿推翻）
+--------------------------
+- 一个 Chrome、一个 user-data-dir、一个调试端口（默认 9223），里面多个 Chrome 用户
+  (profile)，每个 profile 各自登录一个罗盘店铺，用于叠加下载额度。
+- `page.new_tab()` 新开的标签**只会落在启动时那个 profile**（无法创建到其它 profile
+  的窗口）。因此多店铺并行**不能靠 new_tab**，只能复用各 profile 窗口里**已存在的标签**。
+- 调试端口能看到所有 profile 的页面（/json/list、CDP Target.getTargets），可以 attach
+  到这些标签，并由该标签自己的 cookie 发请求。
+
+本模块如何识别「标签属于哪个店铺」（全部运行时动态，不读 profile 名/命令行参数）
+------------------------------------------------------------------------------
+1. CDP 枚举所有 page 类型标签；
+2. 只保留 URL 落在罗盘域名的标签（其它标签记录原因后忽略）；
+3. 在**该标签自身的页面上下文**里 XHR 调罗盘账号接口
+   `/ecomauth/loginv1/get_account_info?login_source=compass`（失败再试
+   `/ecomauth/loginv1/get_login_info?...`），从返回的 data.account_id / account_name
+   读出该标签当前登录的店铺；
+4. 同一店铺的多个标签只保留一个（其余记冗余）；未登录/识别失败的标签记录原因；
+5. 每店剩余额度读该标签**当前页面文案**的「今日剩余可预览视频数量」——只读、不导航、
+   不调 entity_by_ref，因此不消耗额度；读不到记 None（未知，不虚构）。
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, List, Optional
+
+from .compass_identity import ACCOUNT_INFO_PATH, LOGIN_INFO_PATH
+
+# 罗盘域名标记（用于筛选「可能是罗盘标签」的页面；不同环境子域可能不同，用主域匹配）
+COMPASS_HOST_MARK = "compass.jinritemai.com"
+
+
+@dataclass
+class ShopChannel:
+    """一个店铺通道 = 一个已登录罗盘的标签（该标签所在 profile 的登录店铺）。"""
+
+    shop_id: Optional[str] = None
+    shop_name: Optional[str] = None
+    tab: Any = None                 # 该通道专用的标签页（同通道内串行使用）
+    tab_id: str = ""
+    url: str = ""
+    remaining: Optional[int] = None  # 页面显示的今日剩余额度；None = 未知
+    usable: bool = True
+    reason: str = ""                 # 不可用/不参与分片的原因
+
+    @property
+    def key(self) -> str:
+        """通道唯一键：优先真实店铺ID，其次店铺名，最后标签ID（不参与额度聚合）。"""
+        if self.shop_id:
+            return "shop:" + str(self.shop_id)
+        if self.shop_name:
+            return "shopname:" + str(self.shop_name)
+        return "tab:" + str(self.tab_id or "")
+
+    def to_dict(self) -> dict:
+        """可 JSON 序列化的通道信息（不含 tab 对象，供 job/日志展示）。"""
+        return {
+            "shop_id": self.shop_id,
+            "shop_name": self.shop_name,
+            "quota_key": self.key,
+            "tab_id": self.tab_id,
+            "url": self.url,
+            "remaining": self.remaining,
+            "usable": bool(self.usable),
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class DiscoveryResult:
+    """一次通道发现的结果。"""
+
+    ok: bool = False
+    channels: List[ShopChannel] = field(default_factory=list)
+    ignored: List[dict] = field(default_factory=list)
+    total_tabs: int = 0
+    error: str = ""
+
+    @property
+    def usable(self) -> List[ShopChannel]:
+        return [c for c in self.channels if c.usable]
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": bool(self.ok),
+            "total_tabs": int(self.total_tabs),
+            "shops": len(self.channels),
+            "usable_shops": len(self.usable),
+            "channels": [c.to_dict() for c in self.channels],
+            "ignored": list(self.ignored),
+            "error": self.error,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 标签枚举与身份识别
+# ---------------------------------------------------------------------------
+def list_page_targets(session) -> List[dict]:
+    """枚举浏览器内**所有** page 类型标签（跨 profile/浏览器上下文）。
+
+    优先 CDP Target.getTargets（能跨上下文看到各 profile 的页面）；失败时退回
+    DrissionPage 的 get_tabs()。返回 [{tab_id, url, title}]。
+    """
+    page = session.page
+    infos: list = []
+    try:
+        r = page.run_cdp("Target.getTargets") or {}
+        infos = r.get("targetInfos") or []
+    except Exception:  # noqa: BLE001
+        infos = []
+    out: List[dict] = []
+    if infos:
+        for t in infos:
+            if str(t.get("type") or "") != "page":
+                continue
+            tid = str(t.get("targetId") or "")
+            if not tid:
+                continue
+            out.append({"tab_id": tid, "url": str(t.get("url") or ""),
+                        "title": str(t.get("title") or "")})
+        return out
+    # 兜底：DrissionPage 自己的标签列表
+    try:
+        for tab in page.get_tabs():
+            out.append({"tab_id": str(getattr(tab, "tab_id", "") or ""),
+                        "url": str(getattr(tab, "url", "") or ""), "title": ""})
+    except Exception:  # noqa: BLE001
+        return []
+    return [t for t in out if t["tab_id"]]
+
+
+def _xhr_js(path: str, timeout_ms: int = 8000) -> str:
+    """构造「在该标签页面上下文内发同源 GET」的 JS（返回 JSON 字符串）。"""
+    return (
+        "return new Promise(function(resolve){"
+        "  try{"
+        "    var x=new XMLHttpRequest();"
+        f"    x.open('GET', {json.dumps(path)}, true);"
+        f"    x.timeout={int(timeout_ms)};"
+        "    x.onload=function(){resolve(JSON.stringify({status:x.status,"
+        "      body:(x.responseText||'').slice(0,4000)}));};"
+        "    x.onerror=function(){resolve(JSON.stringify({status:0,body:'XHR_ERROR'}));};"
+        "    x.ontimeout=function(){resolve(JSON.stringify({status:0,body:'XHR_TIMEOUT'}));};"
+        "    x.send(null);"
+        "  }catch(e){ resolve(JSON.stringify({status:0,body:'XHR_EXC:'+e})); }"
+        "})"
+    )
+
+
+def _identity_from_json(j) -> dict:
+    """从 get_account_info / get_login_info 的响应里提取店铺身份（不猜、不补默认值）。"""
+    out = {"ok": False, "shop_id": None, "shop_name": None, "user_id": None,
+           "code": None, "msg": ""}
+    if not isinstance(j, dict):
+        out["msg"] = "响应非 JSON"
+        return out
+    out["code"] = j.get("code")
+    out["msg"] = str(j.get("msg") or "")
+    data = j.get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
+    sid = data.get("account_id") or data.get("shop_id") or data.get("shopId")
+    name = data.get("account_name") or data.get("shop_name") or data.get("shopName")
+    uid = data.get("uid")
+    if not sid:
+        # get_login_info 里店铺ID藏在 extra.CompassAccountInfo(JSON 字符串)
+        extra = data.get("extra") or {}
+        raw = extra.get("CompassAccountInfo") if isinstance(extra, dict) else None
+        if raw:
+            try:
+                ci = json.loads(raw) if isinstance(raw, str) else dict(raw)
+                sid = sid or ci.get("minor_id") or ci.get("major_id")
+                name = name or ci.get("account_name") or ci.get("name")
+            except Exception:  # noqa: BLE001
+                pass
+    out["shop_id"] = str(sid) if sid not in (None, "", 0) else None
+    out["shop_name"] = str(name) if name not in (None, "") else None
+    out["user_id"] = str(uid) if uid not in (None, "") else None
+    out["ok"] = bool(out["shop_id"] or out["shop_name"])
+    if not out["ok"] and not out["msg"]:
+        out["msg"] = "接口未返回店铺身份"
+    return out
+
+
+def identify_tab_shop(tab, timeout_ms: int = 8000) -> dict:
+    """在**指定标签**里读它当前登录的罗盘店铺身份。
+
+    返回 {"ok", "shop_id", "shop_name", "user_id", "code", "msg", "error"}。
+    标签不是罗盘页面（跨域相对路径不可用）或未登录时返回 ok=False 并给原因。
+    """
+    last = {"ok": False, "shop_id": None, "shop_name": None, "user_id": None,
+            "code": None, "msg": "未登录罗盘或接口未返回店铺身份", "error": ""}
+    for path in (ACCOUNT_INFO_PATH, LOGIN_INFO_PATH):
+        try:
+            raw = tab.run_js(_xhr_js(path, timeout_ms), timeout=max(10, timeout_ms // 1000 + 8))
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "shop_id": None, "shop_name": None, "user_id": None,
+                    "code": None, "msg": "", "error": str(e)[:160]}
+        try:
+            payload = json.loads(raw) if raw else None
+        except (TypeError, ValueError):
+            payload = None
+        if not isinstance(payload, dict):
+            continue
+        status = int(payload.get("status") or 0)
+        if not (200 <= status < 300):
+            last = {"ok": False, "shop_id": None, "shop_name": None, "user_id": None,
+                    "code": None, "msg": f"HTTP {status}",
+                    "error": str(payload.get("body") or "")[:160]}
+            continue
+        body = payload.get("body") or ""
+        try:
+            j = json.loads(body) if body else None
+        except (TypeError, ValueError):
+            j = None
+        ident = _identity_from_json(j)
+        if ident.get("ok"):
+            ident["error"] = ""
+            return ident
+        last = ident
+    return last
+
+
+def _read_tab_remaining(tab) -> Optional[int]:
+    """只读当前标签页文案里的「今日剩余可预览视频数量」；读不到返回 None。
+
+    不导航、不点详情、不调 entity_by_ref —— 不消耗任何额度。
+    """
+    try:
+        from .compass_accounts import parse_preview_remaining
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        text = tab.run_js("return document.body ? document.body.innerText : ''", timeout=10) or ""
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        return parse_preview_remaining(text)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 发现主入口
+# ---------------------------------------------------------------------------
+def discover_shop_channels(session, read_remaining: bool = True,
+                           timeout_ms: int = 8000) -> DiscoveryResult:
+    """枚举 9223 下所有标签，产出「已登录店铺通道」列表。
+
+    只保留识别出店铺的标签；未登录/识别失败/非罗盘/同店铺冗余的标签都记录在
+    ignored（含原因），不参与分片。不抛异常（失败写 error）。
+    """
+    res = DiscoveryResult()
+    try:
+        targets = list_page_targets(session)
+    except Exception as e:  # noqa: BLE001
+        res.error = "枚举标签失败：" + str(e)[:160]
+        return res
+    res.total_tabs = len(targets)
+    if not targets:
+        res.error = "没有枚举到任何标签页（请先在 9223 浏览器里打开各店铺的罗盘页面）"
+        return res
+
+    page = session.page
+    # 第一阶段：逐个罗盘标签识别身份（并把「能读到额度」的标签也记下来）
+    cands: List[dict] = []
+    for t in targets:
+        url = str(t.get("url") or "")
+        item = {"tab_id": t.get("tab_id") or "", "url": url,
+                "shop_id": None, "shop_name": None, "reason": ""}
+        if COMPASS_HOST_MARK not in url.lower():
+            item["reason"] = "非罗盘域名标签，不参与分片"
+            res.ignored.append(item)
+            continue
+        try:
+            tab = page.get_tab(str(t.get("tab_id")))
+        except Exception as e:  # noqa: BLE001
+            item["reason"] = "无法附加到该标签：" + str(e)[:100]
+            res.ignored.append(item)
+            continue
+
+        ident = identify_tab_shop(tab, timeout_ms=timeout_ms)
+        if not ident.get("ok"):
+            item["shop_id"] = ident.get("shop_id")
+            item["shop_name"] = ident.get("shop_name")
+            why = ident.get("msg") or ident.get("error") or "未登录罗盘"
+            item["reason"] = "未登录罗盘/识别店铺失败：" + str(why)[:120]
+            res.ignored.append(item)
+            continue
+
+        key = "shop:" + ident["shop_id"] if ident.get("shop_id") else \
+            "shopname:" + str(ident.get("shop_name"))
+        cands.append({
+            "key": key,
+            "ident": ident,
+            "tab": tab,
+            "tab_id": str(t.get("tab_id") or ""),
+            "url": url,
+            "remaining": _read_tab_remaining(tab) if read_remaining else None,
+        })
+
+    # 第二阶段：同店铺只保留一个标签（优先能读到额度的，其次先出现的），其余记冗余
+    picked: dict[str, dict] = {}
+    for c in cands:
+        cur = picked.get(c["key"])
+        if cur is None:
+            picked[c["key"]] = c
+        elif cur.get("remaining") is None and c.get("remaining") is not None:
+            picked[c["key"]] = c   # 换成能读到额度的同店铺标签
+
+    for c in cands:
+        if picked.get(c["key"]) is c:
+            ident = c["ident"]
+            ch = ShopChannel(
+                shop_id=ident.get("shop_id"),
+                shop_name=ident.get("shop_name"),
+                tab=c["tab"],
+                tab_id=c["tab_id"],
+                url=c["url"],
+                remaining=c.get("remaining"),
+            )
+            if ch.remaining is not None and int(ch.remaining) <= 0:
+                # 已登录但本店额度用尽：保留通道信息，但不参与分片
+                ch.usable = False
+                ch.reason = "页面显示今日剩余额度为 0，本通道不参与分片"
+            res.channels.append(ch)
+            continue
+        keep = picked[c["key"]]
+        ident = c["ident"]
+        res.ignored.append({
+            "tab_id": c["tab_id"], "url": c["url"],
+            "shop_id": ident.get("shop_id"), "shop_name": ident.get("shop_name"),
+            "reason": (f"与通道 {ident.get('shop_name') or ident.get('shop_id')} 同一罗盘登录身份的冗余标签，"
+                       f"不参与分片（保留标签 {keep['tab_id']}）"),
+        })
+
+    res.ok = bool(res.channels)
+    if not res.ok and not res.error:
+        res.error = "未找到任何已登录罗盘的标签（各 profile 请打开罗盘页面并保持登录）"
+    return res
+
+
+def format_discovery(res: DiscoveryResult) -> str:
+    """把发现结果拼成一句进度文案（下载通道数/剩余额度/被忽略标签及原因）。"""
+    if not res.channels:
+        return f"罗盘下载通道发现失败：{res.error or '无可用通道'}（共 {res.total_tabs} 个标签）"
+    parts = []
+    for c in res.channels:
+        rem = "未知" if c.remaining is None else str(c.remaining)
+        tag = f"{c.shop_name or '未识别罗盘'}({c.shop_id or '-'})" if c.shop_id or c.shop_name \
+            else f"标签{c.tab_id[:8]}"
+        parts.append(f"{tag} 剩余 {rem}" + ("" if c.usable else f"（{c.reason}）"))
+    msg = f"罗盘下载通道 {len(res.channels)} 个（可用 {len(res.usable)}）：" + "；".join(parts)
+    if res.ignored:
+        ign = []
+        for it in res.ignored:
+            label = it.get("shop_name") or it.get("shop_id") or \
+                f"标签{(it.get('tab_id') or '')[:8]}"
+            ign.append(f"{label}：{it.get('reason') or '忽略'}")
+        msg += f"。忽略标签 {len(res.ignored)} 个：" + "；".join(ign)
+    return msg

@@ -1,0 +1,1411 @@
+"""按 docx 流程把视频回传到「计划素材」。
+
+路径：千川 uni-prom 投放管理 → 推商品 → 搜索计划ID → 计划行「素材」
+      → 添加视频 → 上传视频 → 选择本地 mp4 → 上传 → 勾选 → 确定。
+
+不使用视频库（video-library），也不写 ad_id 为空的历史路径。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+QC_UNI_PROM = "https://qianchuan.jinritemai.com/uni-prom?aavid={aavid}&ct=1"
+QC_PAGE_SETTLE = 6.0
+UPLOAD_WAIT = 120.0
+VERIFY_WAIT = 60.0
+
+# 低清素材是否自动放大到千川规格后再上传（方案A）。
+# 罗盘只给 540x960 转码片的视频，千川要求竖版 ≥720x1280，只能本地等比例放大。
+UPSCALE_ENABLED = os.environ.get("JULIANG_UPLOAD_UPSCALE", "1").strip().lower() not in (
+    "0", "false", "no", "off", "")
+
+# 千川素材规格（页面「点击上传」处的说明）：
+#   竖版 720*1280 ≤ 分辨率 ≤ 1440*2560（宽高比 9:16）
+#   横版 1280*720 ≤ 分辨率 ≤ 2560*1440（宽高比 16:9）
+SPEC_VERTICAL = (720, 1280, 1440, 2560)
+SPEC_HORIZONTAL = (1280, 720, 2560, 1440)
+# 千川视频时长上限 5 分钟；超长会被平台以「不符合规范」拒绝，需本地上传前裁剪。
+SPEC_MAX_SECONDS = 300.0
+SPEC_TRIM_MARGIN = 1.0
+
+
+def _mp4_duration(path: str) -> float:
+    """解析 mp4 的 mvhd 读取时长（秒），不依赖 ffmpeg；失败返回 0。"""
+    try:
+        with open(path, "rb") as f:
+            import os
+            total = os.fstat(f.fileno()).st_size
+            pos = 0
+            while pos + 8 <= total:
+                f.seek(pos)
+                head = f.read(32)
+                if len(head) < 8:
+                    break
+                size = struct.unpack(">I", head[:4])[0]
+                typ = head[4:8].decode("latin-1", "ignore")
+                hdr = 8
+                if size == 1:
+                    if len(head) < 16:
+                        break
+                    size = struct.unpack(">Q", head[8:16])[0]
+                    hdr = 16
+                elif size == 0:
+                    size = total - pos
+                if size < hdr:
+                    break
+                if typ == "moov":
+                    mp, mend = pos + hdr, pos + size
+                    while mp + 8 <= mend:
+                        f.seek(mp)
+                        h = f.read(32)
+                        if len(h) < 8:
+                            break
+                        s2 = struct.unpack(">I", h[:4])[0]
+                        t2 = h[4:8].decode("latin-1", "ignore")
+                        h2 = 8
+                        if s2 == 1:
+                            if len(h) < 16:
+                                break
+                            s2 = struct.unpack(">Q", h[8:16])[0]
+                            h2 = 16
+                        if s2 < h2:
+                            break
+                        if t2 == "mvhd":
+                            payload = h[h2:]
+                            if len(payload) >= 20:
+                                ver = payload[0]
+                                if ver == 1 and len(payload) >= 32:
+                                    ts = struct.unpack(">I", payload[20:24])[0]
+                                    dur = struct.unpack(">Q", payload[24:32])[0]
+                                else:
+                                    ts = struct.unpack(">I", payload[12:16])[0]
+                                    dur = struct.unpack(">I", payload[16:20])[0]
+                                return (dur / ts) if ts else 0.0
+                            return 0.0
+                        mp += s2
+                    return 0.0
+                pos += size
+    except Exception:  # noqa: BLE001
+        return 0.0
+    return 0.0
+
+
+def _cache_dir_for(src: Path) -> Path:
+    """上传预处理缓存目录：按源文件绝对路径+大小+mtime 隔离，避免不同任务同名文件互相覆盖。
+
+    产物仍沿用原文件名（平台侧素材名不变），只把存放目录按源文件指纹分桶。
+    """
+    try:
+        from app import config
+        base = Path(config.DATA_DIR) / "upload_cache"
+    except Exception:  # noqa: BLE001
+        base = src.parent / ".upload_cache"
+    try:
+        st = src.stat()
+        key = f"{os.path.abspath(str(src))}|{st.st_size}|{int(st.st_mtime)}"
+    except Exception:  # noqa: BLE001
+        key = str(src)
+    bucket = hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:16]
+    cache = base / bucket
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
+def _trimmed_copy(src: Path, max_secs: float) -> tuple:
+    """本地上传前把超时长视频裁到限定时长以内，返回 (新路径, 错误信息)。
+
+    与放大共用 upload_cache（按源文件指纹分桶），文件名带 _trimN s 后缀避免与放大产物冲突。
+    """
+    cache = _cache_dir_for(src)
+    out = cache / f"{src.stem}_trim{int(round(max_secs))}s.mp4"
+    try:
+        if (out.exists() and out.stat().st_size > 0 and
+                out.stat().st_mtime >= src.stat().st_mtime and
+                _mp4_duration(str(out)) <= max_secs + 0.8 and
+                _mp4_frame_size(str(out)) == _mp4_frame_size(str(src))):
+            return out, ""
+    except Exception:  # noqa: BLE001
+        pass
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None, "未找到 ffmpeg（可设 JULIANG_FFMPEG，或安装 imageio-ffmpeg）"
+    cmd = [
+        exe, "-y", "-i", str(src), "-t", f"{max_secs:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-b:v", "2000k",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart", str(out),
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=600)
+    except Exception as e:  # noqa: BLE001
+        return None, f"裁剪失败：{str(e)[:120]}"
+    if r.returncode != 0 or not out.exists() or out.stat().st_size <= 0:
+        tail = (r.stderr or b"").decode("utf-8", "ignore")[-200:]
+        return None, f"裁剪失败(rc={r.returncode})：{tail}"
+    dur_out = _mp4_duration(str(out))
+    if dur_out > max_secs + 1.0:
+        return None, f"裁剪产物时长仍超限（{dur_out:.1f}s > {max_secs:.1f}s）"
+    return out, ""
+
+
+def _prepare_upload_source(path: Path):
+    """上传前统一本地兼容处理：低清/比例不符→精确放大；超时长→裁剪。
+
+    返回 (可上传路径, 处理说明, 错误信息)。错误信息非空表示本地处理失败，不应上传。
+    """
+    path = Path(path)
+    if not path.exists():
+        return None, "", f"本地视频不存在：{path}"
+    note = ""
+    size = _mp4_frame_size(str(path)) or (0, 0)
+    problem = _spec_problem(size[0], size[1])
+    if problem:
+        if not UPSCALE_ENABLED:
+            return None, "", f"本地素材不合规，未上传：{path.name}（{problem}）"
+        if size[0] >= size[1]:  # 横版
+            tw, th = SPEC_HORIZONTAL[0], SPEC_HORIZONTAL[1]
+            if size[0] > SPEC_HORIZONTAL[2] or size[1] > SPEC_HORIZONTAL[3]:
+                tw, th = SPEC_HORIZONTAL[2], SPEC_HORIZONTAL[3]
+        else:  # 竖版
+            tw, th = SPEC_VERTICAL[0], SPEC_VERTICAL[1]
+            if size[0] > SPEC_VERTICAL[2] or size[1] > SPEC_VERTICAL[3]:
+                tw, th = SPEC_VERTICAL[2], SPEC_VERTICAL[3]
+        up, err = _upscaled_copy(path, tw, th)
+        if up is None:
+            return None, "", f"本地素材不合规且放大失败：{path.name}（{problem}；{err}）"
+        up_size = _mp4_frame_size(str(up)) or (0, 0)
+        if _spec_problem(up_size[0], up_size[1]):
+            return None, "", f"放大后仍不合规：{path.name}（{up_size[0]}x{up_size[1]}）"
+        note += f"（{size[0]}x{size[1]} 已放大到 {up_size[0]}x{up_size[1]} 后上传）"
+        path = up
+    dur = _mp4_duration(str(path))
+    if dur and dur > SPEC_MAX_SECONDS:
+        limit = max(1.0, SPEC_MAX_SECONDS - SPEC_TRIM_MARGIN)
+        trimmed, err = _trimmed_copy(path, limit)
+        if trimmed is None:
+            return None, "", (f"本地素材时长 {dur:.1f}s 超出千川 {int(SPEC_MAX_SECONDS)}s 上限，"
+                              f"裁剪失败：{path.name}（{err}）")
+        note += (f"（时长 {dur:.1f}s 超过千川 {int(SPEC_MAX_SECONDS)}s 上限，"
+                 f"已本地裁剪到 {limit:.0f}s 后上传）")
+        path = trimmed
+    return path, note, ""
+
+
+def _mp4_frame_size(path: str):
+    """解析 mp4 的 moov/tkhd 取显示宽高（不依赖 ffmpeg）。取不到返回 None。"""
+    try:
+        data = Path(path).read_bytes()
+    except Exception:  # noqa: BLE001
+        return None
+
+    def _boxes(start: int, end: int):
+        pos = start
+        while pos + 8 <= end:
+            size = struct.unpack(">I", data[pos:pos + 4])[0]
+            typ = data[pos + 4:pos + 8].decode("latin-1", "ignore")
+            head = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+                head = 16
+            if size <= 0:
+                break
+            yield typ, pos + head, pos + size
+            pos += size
+
+    try:
+        for typ, body_start, body_end in _boxes(0, len(data)):
+            if typ != "moov":
+                continue
+            for t2, s2, e2 in _boxes(body_start, body_end):
+                if t2 != "trak":
+                    continue
+                for t3, s3, e3 in _boxes(s2, e2):
+                    if t3 != "tkhd" or e3 - s3 < 8:
+                        continue
+                    w, h = struct.unpack(">II", data[e3 - 8:e3])
+                    w, h = w >> 16, h >> 16
+                    if w and h:
+                        return w, h
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+# 画面比例容差：千川要求竖版精确 9:16 / 横版精确 16:9。
+# 例如 722x1280 虽在分辨率范围内，但比例偏差 0.156% 会被平台判「不符合规范」，
+# 必须统一规范到标准比例尺寸后再上传。
+_ASPECT_TOL = 0.001
+
+
+def _spec_problem(width: int, height: int) -> str:
+    """返回不合规原因；合规返回空串。"""
+    if not width or not height:
+        return ""
+    if height >= width:  # 竖版
+        lo_w, lo_h, hi_w, hi_h = SPEC_VERTICAL
+        expect = 9 / 16
+        label = "竖版 9:16"
+    else:  # 横版
+        lo_w, lo_h, hi_w, hi_h = SPEC_HORIZONTAL
+        expect = 16 / 9
+        label = "横版 16:9"
+    if not (lo_w <= width <= hi_w and lo_h <= height <= hi_h):
+        return (f"分辨率 {width}x{height} 超出千川范围：竖版需 720x1280~1440x2560，"
+                f"横版需 1280x720~2560x1440")
+    ratio = width / height
+    if abs(ratio - expect) > _ASPECT_TOL:
+        return f"画面比例 {width}x{height} 不符合千川{label}要求"
+    return ""
+
+
+def _ffmpeg_exe() -> str:
+    """定位 ffmpeg：环境变量 > imageio-ffmpeg 内置 > PATH。都没有返回空串。"""
+    env = os.environ.get("JULIANG_FFMPEG", "").strip()
+    if env and Path(env).exists():
+        return env
+    try:
+        import imageio_ffmpeg  # type: ignore
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).exists():
+            return exe
+    except Exception:  # noqa: BLE001
+        pass
+    return shutil.which("ffmpeg") or ""
+
+
+def _upscaled_copy(src: Path, width: int, height: int) -> tuple:
+    """把低清视频放大到指定宽高，返回 (新路径, 错误信息)。
+
+    产物放 data/upload_cache/<源文件指纹>/<原文件名>（与原名保持一致，平台侧素材名不变），
+    已存在则直接复用，避免重复转码。画质不会真的变好，只是为了通过规格校验。
+    """
+    cache = _cache_dir_for(src)
+    out = cache / src.name
+
+    def _cache_ok(p: Path) -> bool:
+        """缓存必须同时满足：比源文件新、尺寸精确等于目标且比例合规（兼容旧错误缓存）。"""
+        try:
+            if not (p.exists() and p.stat().st_size > 0):
+                return False
+            if p.stat().st_mtime < src.stat().st_mtime:
+                return False
+            fs = _mp4_frame_size(str(p)) or (0, 0)
+            return fs == (int(width), int(height)) and not _spec_problem(fs[0], fs[1])
+        except Exception:  # noqa: BLE001
+            return False
+
+    if _cache_ok(out):
+        return out, ""
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None, "未找到 ffmpeg（可设 JULIANG_FFMPEG，或安装 imageio-ffmpeg）"
+    # force_original_aspect_ratio=increase + crop 保证输出精确目标宽高（如 720x1276→720x1280），
+    # setsar=1 清除原片的非 1:1 采样比，避免 ffmpeg 为保持显示比例把宽度改成 722 导致平台拒绝。
+    vf = (f"scale={width}:{height}:flags=lanczos:force_original_aspect_ratio=increase,"
+          f"crop={width}:{height},setsar=1")
+    cmd = [
+        exe, "-y", "-i", str(src),
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+        "-pix_fmt", "yuv420p", "-b:v", "2000k",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart", str(out),
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=600)
+    except Exception as e:  # noqa: BLE001
+        return None, f"转码失败：{str(e)[:120]}"
+    if r.returncode != 0 or not out.exists() or out.stat().st_size <= 0:
+        tail = (r.stderr or b"").decode("utf-8", "ignore")[-200:]
+        return None, f"转码失败(rc={r.returncode})：{tail}"
+    if not _cache_ok(out):
+        fs = _mp4_frame_size(str(out)) or (0, 0)
+        return None, f"转码产物尺寸异常（{fs[0]}x{fs[1]}，目标 {width}x{height}）"
+    return out, ""
+
+
+def _js_click_text(tab, text: str, tags=("BUTTON", "SPAN", "DIV", "A"), timeout: float = 10.0) -> bool:
+    import json
+    tag_list = ",".join(tags)
+    end = time.time() + max(1.0, timeout)
+    while time.time() < end:
+        js = """
+return (function(tags, text){
+  var list=document.querySelectorAll(tags);
+  for(var i=0;i<list.length;i++){
+    var e=list[i];
+    var t=(e.innerText||'').replace(/\\s+/g,' ').trim();
+    if(t!==text) continue;
+    var r=e.getBoundingClientRect();
+    var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden') continue;
+    e.scrollIntoView({block:'center'});
+    e.click();
+    return true;
+  }
+  return false;
+})(%s, %s)
+""" % (json.dumps(tag_list), json.dumps(text, ensure_ascii=False))
+        try:
+            if tab.run_js(js, timeout=8):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def _click_text_real(tab, text: str) -> bool:
+    """用 CDP 真实鼠标点击文字（文件选择需要可信事件）。"""
+    import json
+    js = """
+return (function(text){
+  var els=document.querySelectorAll('span,div,button,a');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var t=(e.innerText||'').replace(/\\s+/g,' ').trim();
+    if(t!==text) continue;
+    var r=e.getBoundingClientRect();
+    var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden') continue;
+    return JSON.stringify({x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)});
+  }
+  return '';
+})(%s)
+""" % json.dumps(text, ensure_ascii=False)
+    try:
+        raw = tab.run_js(js, timeout=8)
+        if not raw:
+            return False
+        p = json.loads(raw)
+        tab.actions.move_to((p["x"], p["y"]))
+        tab.actions.click()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _plan_material_open(tab) -> bool:
+    """素材抽屉是否已打开（抽屉里有「添加视频」按钮或「共N个视频」统计）。"""
+    try:
+        body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+    except Exception:  # noqa: BLE001
+        return False
+    return "添加视频" in body or bool(re.search(r"共\d+个视频", body))
+
+
+def _click_plan_material(tab, plan_id: str, timeout: float = 20.0) -> bool:
+    """点击计划行里的「素材」入口并确认抽屉已打开。
+
+    入口是 .oc-promotion-product-adinfo-material，搜索后行是延迟渲染的，必须轮询等待；
+    点击用 JS click（实测有效），CDP 坐标点击会被页面右侧浮层/滚动条挡住，不作为首选。
+    点击后用「抽屉已出现添加视频/共N个视频」作为成功判据，否则继续重试。
+    """
+    js_click = """
+return (function(pid){
+  var els=document.querySelectorAll('.oc-promotion-product-adinfo-material');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var row=e.closest('.ovui-table__row')||e.closest('tr')||e.parentElement;
+    var txt=(row&&row.innerText)||'';
+    if(txt.indexOf(pid)<0) continue;
+    var r=e.getBoundingClientRect();
+    if(r.width<=0||r.height<=0) continue;
+    e.scrollIntoView({block:'center'});
+    e.click();
+    return true;
+  }
+  return false;
+})(%s)
+""" % json.dumps(str(plan_id))
+    end = time.time() + max(3.0, timeout)
+    while time.time() < end:
+        try:
+            hit = bool(tab.run_js(js_click, timeout=10))
+        except Exception:  # noqa: BLE001
+            hit = False
+        if hit:
+            for _ in range(8):
+                time.sleep(1)
+                if _plan_material_open(tab):
+                    return True
+        time.sleep(1)
+    return False
+
+
+def _material_ids(tab) -> set[str]:
+    js = """
+return (function(){
+  var out=[];
+  document.querySelectorAll('.info-id').forEach(function(e){
+    var t=(e.innerText||'').trim();
+    var m=t.match(/素材ID[:：]\\s*(\\d+)/);
+    if(m) out.push(m[1]);
+  });
+  return JSON.stringify(out);
+})()
+"""
+    try:
+        import json
+        return set(json.loads(tab.run_js(js, timeout=8) or "[]"))
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+_CONFIRM_BTN_JS = """
+return (function(){
+  var wraps=Array.from(document.querySelectorAll('.ovui-modal__wrap,.ovui-modal,[role=dialog]'));
+  for(var i=0;i<wraps.length;i++){
+    var m=wraps[i];
+    if((m.innerText||'').indexOf('确认添加')<0) continue;
+    var bs=Array.from(m.querySelectorAll('button'));
+    for(var j=0;j<bs.length;j++){
+      var b=bs[j];
+      if((b.innerText||'').replace(/\\s+/g,'').trim()!=='确定') continue;
+      var r=b.getBoundingClientRect();
+      var st=getComputedStyle(b);
+      if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden') continue;
+      b.click();
+      return true;
+    }
+  }
+  return false;
+})()
+"""
+
+
+def _modal_add_open(tab) -> bool:
+    """页面是否仍显示「确认添加并开始投放」二次确认弹窗。"""
+    try:
+        body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+    except Exception:  # noqa: BLE001
+        return False
+    return "确认添加并开始投放" in body
+
+
+def _confirm_add_modal(tab, timeout: float = 25.0, tries: int = 3) -> bool:
+    """点击二次确认弹窗内部的「确定」，并确认弹窗真的关闭。
+
+    抽屉底部也有一个「确定」按钮，按文字全局点击会落到抽屉那个上，弹窗不关、素材不入库；
+    这里只点“包含 确认添加 的弹窗”内部的「确定」（JS click，实测 CDP 坐标点击会被遮挡），
+    再用弹窗文案消失作为关闭判据，最多重试 tries 次。
+    """
+    # 1) 等弹窗出现（异步渲染，最多等 15 秒）
+    appear_end = time.time() + 15
+    while time.time() < appear_end and not _modal_add_open(tab):
+        time.sleep(1)
+    if not _modal_add_open(tab):
+        return False
+    # 2) 点确定，直到弹窗关闭
+    clicks = 0
+    end = time.time() + max(5.0, timeout)
+    while time.time() < end:
+        if not _modal_add_open(tab):
+            return True
+        if clicks < max(1, tries):
+            try:
+                if tab.run_js(_CONFIRM_BTN_JS, timeout=8):
+                    clicks += 1
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(1.5)
+    return not _modal_add_open(tab)
+
+
+# ---------------- 进页子账号校验（防串户） ----------------
+# 一个 Chrome 登录一个千川主账号，其下多个子账号（advertiser_id）。同户并发/页面残留
+# 可能让标签停在别的子账号上，因此进页后必须确认"当前就是这个 advertiser_id 的户"。
+# 页面结构会变：下面全部是"尽力而为"的读取，读不到时降级（不误判失败）；
+# 这里不写死任何 advertiser_id / 子账号名称，全部来自入参与页面本身。
+
+_READ_ACCOUNT_JS = """
+return (function(){
+  var out={aid:'',name:'',src:''};
+  var body=(document.body?document.body.innerText:'')||'';
+  // 1) 页面顶部账户信息区（前 1500 字）里已渲染的账户ID
+  var head=body.slice(0,1500);
+  var m=head.match(/(?:广告账户ID|账户ID|广告主ID|账户\\s*ID)[：:\\s]*(\\d{10,20})/);
+  if(m){ out.aid=m[1]; out.src='dom_id'; }
+  // 2) 顶部账户切换区已渲染的当前子账号名称（只做提示语，不参与判定）
+  var sels=['[class*="advertiser-name" i]','[class*="advertiserName" i]',
+            '[class*="account-name" i]','[class*="accountName" i]'];
+  for(var i=0;i<sels.length && !out.name;i++){
+    var els=null;
+    try{ els=document.querySelectorAll(sels[i]); }catch(e){ continue; }
+    for(var j=0;j<els.length;j++){
+      var t=(els[j].innerText||'').replace(/\\s+/g,' ').trim();
+      if(!t || t.length>30) continue;
+      if(/^[\\d.,%\\-]+$/.test(t)) continue;
+      out.name=t; break;
+    }
+  }
+  return JSON.stringify(out);
+})()
+"""
+
+_OPEN_SWITCHER_JS = """
+return (function(){
+  // 只在页面顶部（y<160）找账户切换入口，避免误点表格/列表里的其它元素
+  var sels=['[class*="advertiser" i]','[class*="account-switch" i]',
+            '[class*="accountSwitch" i]','[class*="account-entry" i]'];
+  for(var i=0;i<sels.length;i++){
+    var els=null;
+    try{ els=document.querySelectorAll(sels[i]); }catch(e){ continue; }
+    for(var j=0;j<els.length;j++){
+      var e=els[j];
+      var t=(e.innerText||'').replace(/\\s+/g,' ').trim();
+      if(!t || t.length>40) continue;
+      var r=e.getBoundingClientRect();
+      if(r.width<=0||r.height<=0||r.top>160) continue;
+      e.click(); return t;
+    }
+  }
+  return '';
+})()
+"""
+
+_CLICK_ADV_JS = """
+return (function(aid){
+  var all=Array.from(document.querySelectorAll('*'));
+  var leaves=all.filter(function(e){return e.children.length===0 && (e.textContent||'').indexOf(aid)>=0;});
+  var e=leaves[0];
+  if(!e) return false;
+  var p=e;
+  for(var i=0;i<6 && p;i++){ if(p.tagName==='A'||p.tagName==='BUTTON'||p.getAttribute('role')==='button'){break;} p=p.parentElement; }
+  (p||e).click(); return true;
+})(%s)
+"""
+
+
+def _page_advertiser(tab) -> dict:
+    """读页面当前所在的子账号：{'advertiser_id','name','source'}；读不到时 id 为空串。
+
+    优先页面渲染的账户信息（顶部「账户ID」），其次 URL 的 aavid 参数（页面自身请求参数）。
+    两者都读不到返回空 id —— 调用方据此降级，不当作"不匹配"。
+    """
+    info = {"advertiser_id": "", "name": "", "source": ""}
+    try:
+        raw = tab.run_js(_READ_ACCOUNT_JS, timeout=8)
+        if raw:
+            j = json.loads(raw) if isinstance(raw, str) else dict(raw)
+            info["advertiser_id"] = str(j.get("aid") or "")
+            info["name"] = str(j.get("name") or "")
+            info["source"] = str(j.get("src") or "")
+    except Exception:  # noqa: BLE001
+        pass
+    if not info["advertiser_id"]:
+        try:
+            m = re.search(r"[?&]aavid=(\d{10,20})", str(getattr(tab, "url", "") or ""))
+            if m:
+                info["advertiser_id"] = m.group(1)
+                info["source"] = info["source"] or "url"
+        except Exception:  # noqa: BLE001
+            pass
+    return info
+
+
+def _open_account_switcher(tab) -> str:
+    """打开账户切换浮层：先按文案，再按顶部账户区元素。返回点到的文字，失败返回空串。"""
+    for text in ("切换账户", "切换广告账户", "选择账户", "切换账号"):
+        if _js_click_text(tab, text, timeout=2.5):
+            time.sleep(1.5)
+            return text
+    try:
+        opened = str(tab.run_js(_OPEN_SWITCHER_JS, timeout=8) or "")
+    except Exception:  # noqa: BLE001
+        opened = ""
+    if opened:
+        time.sleep(1.5)
+    return opened
+
+
+def _click_advertiser_id(tab, advertiser_id: str) -> bool:
+    """在已展开的账户列表里按 advertiser_id 点选（找不到该 ID 返回 False，不猜）。"""
+    if not advertiser_id:
+        return False
+    try:
+        return bool(tab.run_js(_CLICK_ADV_JS % json.dumps(str(advertiser_id)), timeout=8))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ensure_target_advertiser(tab, advertiser_id: str, url: str) -> dict:
+    """进页后校验当前子账号 == 目标子账号，防止把素材传到别人的户。
+
+    返回 {"ok": bool, "note": str, "message": str}：
+    - 一致：ok=True；
+    - 不一致：打开切换入口 → 按 advertiser_id 点选 → 重新进入 uni-prom → 二次校验；
+    - 两次仍不一致：ok=False + 可读的 message（含"当前/目标"），调用方必须停止上传；
+    - 页面完全读不到当前子账号（结构变化）：降级 ok=True + note（不误判失败）。
+    """
+    target = str(advertiser_id or "")
+    if not target:
+        return {"ok": True, "note": "未指定目标子账号，跳过进页子账号校验", "message": ""}
+    cur = _page_advertiser(tab)
+    if cur.get("advertiser_id") == target:
+        return {"ok": True, "note": "", "message": ""}
+    if not cur.get("advertiser_id"):
+        # 降级：页面结构与预期不符，读不到当前子账号，按原流程继续
+        return {"ok": True,
+                "note": f"未能从页面读到当前子账号（来源 {cur.get('source') or '无'}），"
+                        f"已跳过子账号校验，按目标 {target} 继续",
+                "message": ""}
+    first = str(cur.get("advertiser_id") or "")
+    first_label = f"{first}（{cur.get('name')}）" if cur.get("name") else first
+    opened = _open_account_switcher(tab)
+    picked = _click_advertiser_id(tab, target)
+    if picked:
+        time.sleep(4)
+        try:
+            tab.get(url, timeout=60)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(QC_PAGE_SETTLE)
+    second = str(_page_advertiser(tab).get("advertiser_id") or "") if picked else ""
+    if second == target:
+        return {"ok": True, "note": f"子账号已从 {first} 切换到目标 {target}", "message": ""}
+    if picked and not second:
+        # 切换后仍读不到：仍属"读不到"的降级情形，不误判失败，只留提示
+        return {"ok": True,
+                "note": f"已尝试切到目标子账号 {target}，但页面读不到当前子账号，按原流程继续",
+                "message": ""}
+    return {"ok": False, "note": "",
+            "message": (f"子账号不匹配：当前子账号 {first_label}，目标 {target}，切换失败"
+                        f"（切换入口{'已打开' if opened else '未找到'}，"
+                        f"{'未能点选目标子账号' if not picked else '二次校验仍不一致'}）")}
+
+
+def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str,
+                      tab=None) -> dict:
+    """上传一个视频到指定计划素材。返回 {status, ad_id, video_id, message}。
+
+    tab：调用方分配的**专用上传标签**（由 main 创建并在整轮回传后关闭）；
+         不传时退回会话工作标签。本函数不会关闭传入的标签。
+    """
+    vid_id = Path(video_path).stem
+    if not Path(video_path).exists():
+        return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                "message": f"本地视频不存在：{video_path}"}
+    path, _upscaled_note, _prep_err = _prepare_upload_source(Path(video_path))
+    if path is None:
+        return {"status": "rejected_spec", "ad_id": str(plan_id),
+                "video_id": vid_id, "material_id": None,
+                "message": f"本地预处理失败，未上传：{_prep_err}"}
+    name = path.name
+    _adv_note = ""  # 子账号校验的降级说明（读不到当前子账号时记录，随结果消息透出）
+    # 必须使用 BrowserSession 在目标 profile/context 中分配的工作标签；
+    # 绝不复用 page.get_tabs() 里可能属于其它 profile 的 uni-prom 标签。
+    if tab is None:
+        try:
+            tab = session.tab
+        except Exception as e:  # noqa: BLE001
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": f"无法取得目标 profile 的工作标签：{str(e)[:160]}"}
+    if tab is None:
+        return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                "message": "目标 profile 没有可用工作标签（未创建/CDP 上下文异常）"}
+    url = QC_UNI_PROM.format(aavid=advertiser_id)
+    try:
+        # 每次进入前重新导航，清掉上一次的抽屉/弹窗/选择账户状态。
+        try:
+            for _nav_try in (1, 2):
+                try:
+                    tab.get(url, timeout=60)
+                except Exception:
+                    pass
+                try:
+                    tab.set.activate()
+                except Exception:
+                    pass
+                time.sleep(QC_PAGE_SETTLE)
+                cur_url = str(getattr(tab, "url", "") or "")
+                if "qianchuan.jinritemai.com" in cur_url:
+                    break
+                time.sleep(1.5)
+            cur_url = str(getattr(tab, "url", "") or "")
+        except Exception as e:  # noqa: BLE001
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": f"打开 uni-prom 失败：{str(e).splitlines()[0][:160]}"}
+        if "/login" in cur_url:
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": "目标 profile 的千川页面跳转到登录页，请先登录千川"}
+        # 0) 有的千川账号打开 uni-prom 会先落到「选择账户」，此时按真实 advertiser_id 选择；
+        #    不猜测账号，页面没有该 ID 就明确失败。
+        try:
+            _body0 = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+        except Exception:
+            _body0 = ""
+        if "选择账户" in _body0 or "选择广告账户" in _body0:
+            if str(advertiser_id) not in _body0:
+                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "message": f"当前账号未登录/无权限访问广告户 {advertiser_id}（页面选择账户中未找到该ID）"}
+            try:
+                clicked = tab.run_js(
+                    """return (function(aid){
+                      var all=Array.from(document.querySelectorAll('*'));
+                      var leaves=all.filter(e=>e.children.length===0 && (e.textContent||'').indexOf(aid)>=0);
+                      var e=leaves[0];
+                      if(!e) return false;
+                      var p=e; for(var i=0;i<6 && p;i++){ if(p.tagName==='A'||p.tagName==='BUTTON'||p.getAttribute('role')==='button'){break;} p=p.parentElement; }
+                      (p||e).click(); return true;
+                    })(%s)""" % __import__("json").dumps(str(advertiser_id)), timeout=8)
+            except Exception:
+                clicked = False
+            if not clicked:
+                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "message": f"选择广告户 {advertiser_id} 失败"}
+            time.sleep(4)
+            try:
+                tab.get(url, timeout=60)
+            except Exception:
+                pass
+            time.sleep(QC_PAGE_SETTLE)
+        # 0.5) 进页子账号校验（防串户）：确认页面当前就是目标 advertiser_id 的户。
+        #      不一致时按 advertiser_id 切换并二次校验；两次仍不一致直接失败，
+        #      绝不带着错误的子账号继续上传。
+        _chk = _ensure_target_advertiser(tab, str(advertiser_id), url)
+        _adv_note = str(_chk.get("note") or "")
+        if not _chk.get("ok"):
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": str(_chk.get("message") or "进页子账号校验失败")}
+        # 1) 搜索计划ID（等待页面加载，最多 25 秒）
+        inp = None
+        end = time.time() + 25
+        while time.time() < end:
+            try:
+                inp = tab.ele('xpath://input[contains(@placeholder,"输入计划名称/ID")]', timeout=3)
+            except Exception:
+                inp = None
+            if inp:
+                break
+            time.sleep(1)
+        if not inp:
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": "未找到计划搜索框（页面可能未加载或被弹窗遮挡）"}
+        inp.input(str(plan_id), clear=True)
+        time.sleep(0.4)
+        from DrissionPage.common import Keys
+        inp.input(Keys.ENTER)
+        time.sleep(5)
+        # 计划状态必须可投放；已暂停的计划平台会清空上传文件，不能当成功。
+        row_js = """
+return (function(pid){
+  var rows=document.querySelectorAll('.ovui-table__row,tr');
+  for(var i=0;i<rows.length;i++){
+    var t=(rows[i].innerText||'').replace(/\\s+/g,' ').trim();
+    if(t.indexOf(pid)>=0) return t.slice(0,500);
+  }
+  return '';
+})(%s)
+""" % __import__("json").dumps(str(plan_id))
+        try:
+            row_text = tab.run_js(row_js, timeout=8) or ""
+        except Exception:
+            row_text = ""
+        if "已暂停" in row_text or "已删除" in row_text:
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
+                    "material_id": None,
+                    "message": f"计划 {plan_id} 当前为已暂停/已删除，请先启用计划再上传素材"}
+        # 2) 打开计划行的「素材」
+        if not _click_plan_material(tab, plan_id):
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": "搜索结果中未找到该计划的『素材』入口"}
+        time.sleep(4)
+        before_ids = _material_ids(tab)
+        try:
+            _bb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+            _m = re.search(r"共(\d+)个视频", _bb)
+            before_count = int(_m.group(1)) if _m else 0
+            if name in _bb or vid_id in _bb:
+                return {"status": "skipped_already_present", "ad_id": str(plan_id),
+                        "video_id": vid_id, "material_id": "",
+                        "message": f"计划素材列表已存在 {name}，跳过"}
+        except Exception:
+            before_count = 0
+        # 3) 添加视频 → 上传视频（使用真实元素点击，避免 JS click 不触发抽屉）
+        add_btn = None
+        for b in tab.eles('tag:button'):
+            try:
+                if (b.text or '').strip() == '添加视频':
+                    add_btn = b
+                    break
+            except Exception:
+                pass
+        if not add_btn:
+            # 页面结构变化时按可见文字兜底，仍然找不到就明确失败
+            if not _click_text_real(tab, "添加视频"):
+                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "message": "未找到『添加视频』按钮"}
+        else:
+            try:
+                add_btn.click()
+            except Exception:  # noqa: BLE001
+                if not _click_text_real(tab, "添加视频"):
+                    return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                            "message": "点击添加视频失败"}
+        # 等待上传抽屉页签出现（真实页面可能不只 .ovui-tabs__tab 一种结构）
+        upload_tab = None
+        end = time.time() + 15
+        clicked_fallback = False
+        while time.time() < end:
+            try:
+                for el in tab.eles('text:上传视频'):
+                    try:
+                        if el.states.is_displayed:
+                            upload_tab = el
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            if upload_tab:
+                break
+            if not clicked_fallback:
+                # 抽屉可能没被第一次点击打开，真实鼠标再补一次
+                clicked_fallback = _click_text_real(tab, "添加视频")
+            time.sleep(1)
+        if not upload_tab:
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": "未找到『上传视频』页签（添加视频抽屉未打开）"}
+        try:
+            upload_tab.click()
+        except Exception:  # noqa: BLE001
+            if not _click_text_real(tab, "上传视频"):
+                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "message": "点击上传视频页签失败"}
+        time.sleep(2)
+        # 4) 先启用文件选择拦截并设置文件，再用真实鼠标点击“点击上传”
+        #    顺序反了会导致文件选择框没有被接管。
+        try:
+            tab.set.upload_files([str(path)])
+        except Exception as e:  # noqa: BLE001
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": f"设置上传文件失败：{str(e).splitlines()[0][:160]}"}
+        try:
+            upload_el = tab.ele('text:点击上传', timeout=5)
+            if not upload_el:
+                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "message": "未找到『点击上传』"}
+            upload_el.click()
+        except Exception as e:  # noqa: BLE001
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": f"点击上传失败：{str(e).splitlines()[0][:160]}"}
+        # 5) 等待文件出现在列表并完成自动勾选（已选择 1/487）
+        #    平台会对不合规素材直接拒绝（例如「素材尺寸（宽度）不符合规范」）：
+        #    罗盘下载的是 540×960 转码版，千川要求竖版 ≥720×1280，必须显式区分，
+        #    否则会被误报成“未出现/未勾选”。
+        end = time.time() + UPLOAD_WAIT
+        seen = False
+        reject_msg = ""
+        while time.time() < end:
+            try:
+                body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+            except Exception:
+                body = ""
+            if name in body and ("已选择 1/" in body or "上传成功" in body):
+                seen = True
+                break
+            # 只匹配错误文案本身；抽屉里的静态说明含“分辨率/素材尺寸”，不能作为判据
+            for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
+                if kw in body:
+                    reject_msg = kw
+                    break
+            if reject_msg:
+                break
+            time.sleep(2)
+        if reject_msg:
+            return {"status": "rejected_spec", "ad_id": str(plan_id),
+                    "video_id": vid_id, "material_id": None,
+                    "message": f"平台拒绝该素材（{reject_msg}）：{name}，需改用符合千川规格的原片"}
+        if not seen:
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": "上传后文件未出现在文件列表或未完成勾选"}
+        # 上传完成后页面会自动勾选该文件（已选择 1/487）；
+        # 不要再点 checkbox，否则会把自动选中取消，导致「确定」不可用。
+        time.sleep(1)
+        # 点击上传抽屉底部「确定」（只取 .oc-create-material-submit-bar-btn-group 里的按钮）
+        confirm_btn = None
+        for b in tab.eles('css:.oc-create-material-submit-bar-btn-group button'):
+            try:
+                if (b.text or '').strip() == '确定' and b.states.is_enabled:
+                    confirm_btn = b
+            except Exception:
+                pass
+        if not confirm_btn:
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": "『确定』按钮不可用（可能文件未勾选）"}
+        try:
+            confirm_btn.click()
+        except Exception as e:  # noqa: BLE001
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": f"点击确定失败：{str(e).splitlines()[0][:160]}"}
+        # 第二次确认弹窗：“确认添加并开始投放…吗？”
+        # 只点弹窗内部的「确定」，并以弹窗文案消失作为关闭判据（见 _confirm_add_modal）。
+        if not _confirm_add_modal(tab):
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
+                    "material_id": None,
+                    "message": "『确认添加并开始投放』弹窗未关闭（确定未点中）"}
+        # 6) 判定成功：先看即时信号（新增素材ID / 总数增加 / 成功提示）；
+        #    即时信号都没有时重新打开「素材」抽屉按文件名复核——平台对重复素材会去重，
+        #    总数不变不代表失败，不能因此判定失败。
+        end = time.time() + VERIFY_WAIT
+        new_ids: set[str] = set()
+        after_count = before_count
+        success_toast = False
+        last_body = ""
+        while time.time() < end:
+            time.sleep(3)
+            new_ids = _material_ids(tab) - before_ids
+            try:
+                _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                last_body = _ab
+                _m2 = re.search(r"共(\d+)个视频", _ab)
+                if _m2:
+                    after_count = int(_m2.group(1))
+                if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
+                    success_toast = True
+            except Exception:  # noqa: BLE001
+                pass
+            if new_ids or after_count > before_count or success_toast:
+                break
+        material_id = sorted(new_ids)[-1] if new_ids else ""
+        name_seen = False
+        if not new_ids and after_count <= before_count and not success_toast:
+            # 复核：重新打开该计划的「素材」，看文件名是否已在列表里
+            # （可能是本次添加，也可能是平台已有同名素材被去重）
+            try:
+                if _click_plan_material(tab, plan_id):
+                    time.sleep(4)
+                    _rb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                    last_body = _rb
+                    _m3 = re.search(r"共(\d+)个视频", _rb)
+                    if _m3:
+                        after_count = int(_m3.group(1))
+                    name_seen = bool(name in _rb or vid_id in _rb)
+            except Exception:  # noqa: BLE001
+                pass
+        if not new_ids and after_count <= before_count and not success_toast and not name_seen:
+            # 保存页面快照，便于定位是“没提交”还是“提交了但列表未刷新”
+            try:
+                from app import config
+                dbg = config.DATA_DIR / f"upload_debug_{plan_id}_{int(time.time())}.txt"
+                dbg.write_text(
+                    json.dumps({"url": str(getattr(tab, "url", "")), "plan": plan_id,
+                                "advertiser": advertiser_id, "file": name,
+                                "before_count": before_count, "after_count": after_count,
+                                "body": last_body[-6000:]}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
+                    "material_id": None,
+                    "message": "点击确认后素材未出现在计划素材列表（已保存 upload_debug 快照）"}
+        if new_ids or after_count > before_count:
+            msg = f"已添加到计划素材：{name}（素材ID {material_id or '未读取到'}，总数 {before_count}→{after_count}）"
+        elif name_seen:
+            msg = f"计划素材已包含该视频：{name}（平台去重未重复新增，总数 {after_count}，视为已存在）"
+        else:
+            msg = f"页面提示上传成功：{name}（素材列表暂未刷新，需复核）"
+        if _upscaled_note:
+            msg += _upscaled_note
+        if _adv_note:
+            msg += f"（{_adv_note}）"
+        return {"status": "uploaded", "ad_id": str(plan_id),
+                "video_id": vid_id, "material_id": material_id,
+                "message": msg}
+    except Exception as e:  # noqa: BLE001
+        return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                "message": f"计划素材上传异常：{str(e).splitlines()[0][:200]}"}
+
+
+# 批量上传时若平台只自动勾选了部分文件，按文件名所在行补勾复选框（不取消已勾选）。
+_BATCH_SELECT_JS = """
+return (function(names){
+  var clicked=0;
+  var all=Array.from(document.querySelectorAll('*'));
+  for(var k=0;k<names.length;k++){
+    var nm=names[k];
+    var el=null;
+    for(var j=0;j<all.length;j++){
+      var e=all[j];
+      if(e.children.length===0 && (e.textContent||'').indexOf(nm)>=0){ el=e; break; }
+    }
+    if(!el) continue;
+    var row=el;
+    for(var i=0;i<10 && row;i++){
+      if(row.querySelector && row.querySelector('.ovui-checkbox,input[type=checkbox]')) break;
+      row=row.parentElement;
+    }
+    if(!row) continue;
+    var cb=row.querySelector('.ovui-checkbox')||row.querySelector('input[type=checkbox]');
+    if(!cb) continue;
+    var inp=cb.querySelector('input[type=checkbox]')||cb;
+    var checked=(cb.className||'').indexOf('checked')>=0 || (inp.checked===true);
+    if(!checked){ cb.click(); clicked += 1; }
+  }
+  return clicked;
+})(%s)
+"""
+
+
+def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, tab=None) -> list:
+    """一次打开上传抽屉，把同一计划下多个视频批量提交（减少反复跳转/开关抽屉）。
+
+    返回与 video_paths 等长、同顺序的结果列表；每个元素结构同 upload_plan_video。
+    本地预处理（放大/比例/时长裁剪）逐个执行；平台上传与确认只走一次。
+    """
+    paths = [Path(p) for p in (video_paths or [])]
+    n = len(paths)
+    if n == 0:
+        return []
+    out: list = [None] * n
+    adv_note = ""
+
+    def _err_rest(status: str, msg: str) -> list:
+        for i in range(n):
+            if out[i] is None:
+                out[i] = {"status": status, "ad_id": str(plan_id),
+                          "video_id": paths[i].stem, "material_id": None, "message": msg}
+        return out
+
+    prepared = []  # (idx, 真实上传路径, 原始video_id, 处理说明)
+    for i, p in enumerate(paths):
+        if not p.exists():
+            out[i] = {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                      "material_id": None, "message": f"本地视频不存在：{p}"}
+            continue
+        up, note, err = _prepare_upload_source(p)
+        if up is None:
+            out[i] = {"status": "rejected_spec", "ad_id": str(plan_id),
+                      "video_id": p.stem, "material_id": None,
+                      "message": f"本地预处理失败，未上传：{err}"}
+            continue
+        prepared.append((i, Path(up), p.stem, note))
+    if not prepared:
+        return out
+
+    if tab is None:
+        try:
+            tab = session.tab
+        except Exception as e:  # noqa: BLE001
+            return _err_rest("failed", f"无法取得目标 profile 的工作标签：{str(e)[:160]}")
+    if tab is None:
+        return _err_rest("failed", "目标 profile 没有可用工作标签（未创建/CDP 上下文异常）")
+
+    url = QC_UNI_PROM.format(aavid=advertiser_id)
+    try:
+        try:
+            for _nav_try in (1, 2):
+                try:
+                    tab.get(url, timeout=60)
+                except Exception:
+                    pass
+                try:
+                    tab.set.activate()
+                except Exception:
+                    pass
+                time.sleep(QC_PAGE_SETTLE)
+                cur_url = str(getattr(tab, "url", "") or "")
+                if "qianchuan.jinritemai.com" in cur_url:
+                    break
+                time.sleep(1.5)
+            cur_url = str(getattr(tab, "url", "") or "")
+        except Exception as e:  # noqa: BLE001
+            return _err_rest("failed", f"打开 uni-prom 失败：{str(e).splitlines()[0][:160]}")
+        if "/login" in cur_url:
+            return _err_rest("failed", "目标 profile 的千川页面跳转到登录页，请先登录千川")
+
+        # 选择账户页兜底（按真实 advertiser_id）
+        try:
+            _body0 = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+        except Exception:
+            _body0 = ""
+        if "选择账户" in _body0 or "选择广告账户" in _body0:
+            if str(advertiser_id) not in _body0:
+                return _err_rest("failed", f"当前账号未登录/无权限访问广告户 {advertiser_id}（页面选择账户中未找到该ID）")
+            try:
+                clicked = tab.run_js(
+                    """return (function(aid){
+                      var all=Array.from(document.querySelectorAll('*'));
+                      var leaves=all.filter(e=>e.children.length===0 && (e.textContent||'').indexOf(aid)>=0);
+                      var e=leaves[0];
+                      if(!e) return false;
+                      var p=e; for(var i=0;i<6 && p;i++){ if(p.tagName==='A'||p.tagName==='BUTTON'||p.getAttribute('role')==='button'){break;} p=p.parentElement; }
+                      (p||e).click(); return true;
+                    })(%s)""" % json.dumps(str(advertiser_id)), timeout=8)
+            except Exception:
+                clicked = False
+            if not clicked:
+                return _err_rest("failed", f"选择广告户 {advertiser_id} 失败")
+            time.sleep(4)
+            try:
+                tab.get(url, timeout=60)
+            except Exception:
+                pass
+            time.sleep(QC_PAGE_SETTLE)
+
+        _chk = _ensure_target_advertiser(tab, str(advertiser_id), url)
+        adv_note = str(_chk.get("note") or "")
+        if not _chk.get("ok"):
+            return _err_rest("failed", str(_chk.get("message") or "进页子账号校验失败"))
+
+        # 搜索计划
+        inp = None
+        end = time.time() + 25
+        while time.time() < end:
+            try:
+                inp = tab.ele('xpath://input[contains(@placeholder,"输入计划名称/ID")]', timeout=3)
+            except Exception:
+                inp = None
+            if inp:
+                break
+            time.sleep(1)
+        if not inp:
+            return _err_rest("failed", "未找到计划搜索框（页面可能未加载或被弹窗遮挡）")
+        inp.input(str(plan_id), clear=True)
+        time.sleep(0.4)
+        from DrissionPage.common import Keys
+        inp.input(Keys.ENTER)
+        time.sleep(5)
+        row_js = """
+return (function(pid){
+  var rows=document.querySelectorAll('.ovui-table__row,tr');
+  for(var i=0;i<rows.length;i++){
+    var t=(rows[i].innerText||'').replace(/\\s+/g,' ').trim();
+    if(t.indexOf(pid)>=0) return t.slice(0,500);
+  }
+  return '';
+})(%s)
+""" % json.dumps(str(plan_id))
+        try:
+            row_text = tab.run_js(row_js, timeout=8) or ""
+        except Exception:
+            row_text = ""
+        if "已暂停" in row_text or "已删除" in row_text:
+            return _err_rest("failed", f"计划 {plan_id} 当前为已暂停/已删除，请先启用计划再上传素材")
+
+        if not _click_plan_material(tab, plan_id):
+            return _err_rest("failed", "搜索结果中未找到该计划的『素材』入口")
+        time.sleep(4)
+        before_ids = _material_ids(tab)
+        try:
+            _bb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+            _m = re.search(r"共(\d+)个视频", _bb)
+            before_count = int(_m.group(1)) if _m else 0
+        except Exception:
+            _bb, before_count = "", 0
+        to_upload = []
+        for idx, p, vid, note in prepared:
+            if p.name in _bb or vid in _bb:
+                out[idx] = {"status": "skipped_already_present", "ad_id": str(plan_id),
+                            "video_id": vid, "material_id": "",
+                            "message": f"计划素材列表已存在 {p.name}，跳过"}
+            else:
+                to_upload.append((idx, p, vid, note))
+        if not to_upload:
+            return out
+
+        # 打开添加视频 → 上传视频
+        add_btn = None
+        for b in tab.eles('tag:button'):
+            try:
+                if (b.text or '').strip() == '添加视频':
+                    add_btn = b
+                    break
+            except Exception:
+                pass
+        if not add_btn:
+            if not _click_text_real(tab, "添加视频"):
+                return _err_rest("failed", "未找到『添加视频』按钮")
+        else:
+            try:
+                add_btn.click()
+            except Exception:  # noqa: BLE001
+                if not _click_text_real(tab, "添加视频"):
+                    return _err_rest("failed", "点击添加视频失败")
+        upload_tab = None
+        end = time.time() + 15
+        clicked_fallback = False
+        while time.time() < end:
+            try:
+                for el in tab.eles('text:上传视频'):
+                    try:
+                        if el.states.is_displayed:
+                            upload_tab = el
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            if upload_tab:
+                break
+            if not clicked_fallback:
+                clicked_fallback = _click_text_real(tab, "添加视频")
+            time.sleep(1)
+        if not upload_tab:
+            return _err_rest("failed", "未找到『上传视频』页签（添加视频抽屉未打开）")
+        try:
+            upload_tab.click()
+        except Exception:  # noqa: BLE001
+            if not _click_text_real(tab, "上传视频"):
+                return _err_rest("failed", "点击上传视频页签失败")
+        time.sleep(2)
+
+        # 一次性把多个文件交给文件选择器，再点一次「点击上传」
+        try:
+            tab.set.upload_files([str(p) for _, p, _, _ in to_upload])
+        except Exception as e:  # noqa: BLE001
+            return _err_rest("failed", f"设置批量上传文件失败：{str(e).splitlines()[0][:160]}")
+        try:
+            upload_el = tab.ele('text:点击上传', timeout=5)
+            if not upload_el:
+                return _err_rest("failed", "未找到『点击上传』")
+            upload_el.click()
+        except Exception as e:  # noqa: BLE001
+            return _err_rest("failed", f"点击上传失败：{str(e).splitlines()[0][:160]}")
+
+        names = [p.name for _, p, _, _ in to_upload]
+        vids = [vid for _, _, vid, _ in to_upload]
+        need = len(to_upload)
+        end = time.time() + UPLOAD_WAIT
+        seen = False
+        reject_msg = ""
+        while time.time() < end:
+            try:
+                body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+            except Exception:
+                body = ""
+            all_listed = all((nm in body or vid in body) for nm, vid in zip(names, vids))
+            if all_listed:
+                sel = 0
+                msel = re.search(r"已选择\s*(\d+)\s*/", body)
+                if msel:
+                    sel = int(msel.group(1))
+                if sel < need:
+                    try:
+                        tab.run_js(_BATCH_SELECT_JS % json.dumps(names, ensure_ascii=False), timeout=8)
+                    except Exception:
+                        pass
+                    time.sleep(1.5)
+                    try:
+                        body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                    except Exception:
+                        pass
+                    msel = re.search(r"已选择\s*(\d+)\s*/", body)
+                    sel = int(msel.group(1)) if msel else sel
+                if sel >= need or "上传成功" in body or (need == 1 and "已选择 1/" in body):
+                    seen = True
+                    break
+            for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
+                if kw in body:
+                    reject_msg = kw
+                    break
+            if reject_msg:
+                break
+            time.sleep(2)
+        if reject_msg:
+            for idx, p, vid, note in to_upload:
+                out[idx] = {"status": "rejected_spec", "ad_id": str(plan_id),
+                            "video_id": vid, "material_id": None,
+                            "message": f"平台拒绝素材（{reject_msg}）：{p.name}"}
+            return out
+        if not seen:
+            return _err_rest("failed", "批量上传后文件未全部出现在列表或未完成勾选")
+
+        time.sleep(1)
+        confirm_btn = None
+        for b in tab.eles('css:.oc-create-material-submit-bar-btn-group button'):
+            try:
+                if (b.text or '').strip() == '确定' and b.states.is_enabled:
+                    confirm_btn = b
+            except Exception:
+                pass
+        if not confirm_btn:
+            return _err_rest("failed", "『确定』按钮不可用（可能文件未勾选）")
+        try:
+            confirm_btn.click()
+        except Exception as e:  # noqa: BLE001
+            return _err_rest("failed", f"点击确定失败：{str(e).splitlines()[0][:160]}")
+        if not _confirm_add_modal(tab):
+            return _err_rest("failed", "『确认添加并开始投放』弹窗未关闭（确定未点中）")
+
+        end = time.time() + VERIFY_WAIT
+        new_ids: set = set()
+        after_count = before_count
+        success_toast = False
+        last_body = ""
+        while time.time() < end:
+            time.sleep(3)
+            new_ids = _material_ids(tab) - before_ids
+            try:
+                _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                last_body = _ab
+                m2 = re.search(r"共(\d+)个视频", _ab)
+                if m2:
+                    after_count = int(m2.group(1))
+                if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
+                    success_toast = True
+            except Exception:
+                pass
+            if new_ids or after_count > before_count or success_toast:
+                break
+        name_seen = False
+        if not new_ids and after_count <= before_count and not success_toast:
+            try:
+                if _click_plan_material(tab, plan_id):
+                    time.sleep(4)
+                    _rb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                    last_body = _rb
+                    m3 = re.search(r"共(\d+)个视频", _rb)
+                    if m3:
+                        after_count = int(m3.group(1))
+                    name_seen = all((nm in _rb or vid in _rb) for nm, vid in zip(names, vids))
+            except Exception:
+                pass
+        if not new_ids and after_count <= before_count and not success_toast and not name_seen:
+            try:
+                from app import config
+                dbg = config.DATA_DIR / f"upload_debug_{plan_id}_{int(time.time())}.txt"
+                dbg.write_text(
+                    json.dumps({"url": str(getattr(tab, "url", "")), "plan": plan_id,
+                                "advertiser": advertiser_id, "files": names,
+                                "before_count": before_count, "after_count": after_count,
+                                "body": last_body[-6000:]}, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+            except Exception:
+                pass
+            return _err_rest("failed", "点击确认后批量素材未出现在计划素材列表（已保存 upload_debug 快照）")
+
+        material_id = sorted(new_ids)[-1] if new_ids else ""
+        added = max(0, after_count - before_count)
+        for idx, p, vid, note in to_upload:
+            if new_ids or added > 0:
+                msg = (f"已批量添加到计划素材：{p.name}（共 {need} 个视频，素材ID "
+                       f"{material_id or '未读取到'}，总数 {before_count}→{after_count}）")
+            elif name_seen:
+                msg = f"计划素材已包含该视频：{p.name}（平台去重未重复新增，总数 {after_count}，视为已存在）"
+            else:
+                msg = f"页面提示批量上传成功：{p.name}（素材列表暂未刷新，需复核）"
+            if note:
+                msg += note
+            if adv_note:
+                msg += f"（{adv_note}）"
+            out[idx] = {"status": "uploaded", "ad_id": str(plan_id),
+                        "video_id": vid, "material_id": material_id,
+                        "message": msg}
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err_rest("failed", f"计划素材批量上传异常：{str(e).splitlines()[0][:200]}")
+

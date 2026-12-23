@@ -1,0 +1,5054 @@
+"""FastAPI 应用：任务编排 + 静态前端 + 结果查询。
+
+阶段：fetch(千川取数) → download(罗盘下载) → upload(千川上传，需人工确认)。
+浏览器操作由主进程内的 DrissionPage 直接驱动 Chrome（app/browser）。
+旧的 ego-browser nodejs 子进程 worker（app/workers/*.mjs + runner.py）保留作回退。
+"""
+import json
+import logging
+import os
+import shutil
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date as date_cls, datetime, timedelta
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from typing import Dict, List, Optional, Set, Tuple
+
+from pydantic import BaseModel
+
+from . import config, storage
+from .runner import new_task_id  # 旧 ego 回退路径仍用 new_task_id
+
+app = FastAPI(title="巨量引擎自动化")
+
+# 运行日志：data/logs/app.log（5MB×3 轮转），控制台输出不受影响。
+_LOG = logging.getLogger("juliang")
+_APP_STARTED_AT = time.time()
+
+
+def _setup_file_logging() -> None:
+    """挂载轮转文件日志处理器（5MB×3）；重复导入/调用不会重复添加。
+
+    只创建一个 handler 并挂到 root（应用日志经 propagate 进入）与 uvicorn 各 logger
+    （其 propagate=False），避免同一记录写多遍或日志轮转时多句柄冲突。
+    """
+    try:
+        log_dir = config.DATA_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = str((log_dir / "app.log").resolve())
+        names = ("", "uvicorn", "uvicorn.error", "uvicorn.access")
+        for name in names:
+            lg = logging.getLogger(name)
+            if any(
+                isinstance(h, RotatingFileHandler)
+                and str(getattr(h, "baseFilename", "")) == log_path
+                for h in lg.handlers
+            ):
+                _LOG.setLevel(logging.INFO)
+                return
+        fh = RotatingFileHandler(
+            log_path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        fh.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s %(message)s"))
+        for name in names:
+            logging.getLogger(name).addHandler(fh)
+        _LOG.setLevel(logging.INFO)
+    except Exception:  # noqa: BLE001 - 日志失败绝不能影响服务主流程
+        pass
+
+
+_setup_file_logging()
+
+# Vue 前端（Vite 构建产物）：/ 为默认入口，同时保留 /vue/。
+_vue_dir = config.VUE_DIR
+_vue_dir.mkdir(exist_ok=True)
+app.mount("/vue", StaticFiles(directory=str(_vue_dir), html=True), name="vue")
+
+# 运行中的后台任务：task_id -> 状态摘要（内存，前端轮询）
+_JOBS: Dict[str, dict] = {}
+# 启动时的零浏览器快照（accounts/quota 缓存视图）
+_AUTO_SNAPSHOT: Dict[str, dict] = {}
+_JOBS_LOCK = threading.Lock()
+
+# DrissionPage 单例 session 的创建锁：同一时刻只允许一个后台任务占用浏览器。
+_SESSION_LOCK = threading.Lock()
+_BROWSER_BUSY = threading.Lock()
+
+
+def _task_out_dir(task_id: str) -> Path:
+    """任务下载根目录：任务自定义目录 > 全局视频保存路径 > 默认 files/<task_id>。"""
+    t = storage.get_task(task_id) or {}
+    base = str(t.get("download_dir") or "").strip()
+    if not base:
+        base = str(getattr(config, "VIDEO_SAVE_DIR", "") or "").strip()
+    root = Path(base).expanduser() if base else (config.FILES_DIR / task_id)
+    if base and root.name != str(task_id):
+        root = root / str(task_id)
+    return root.resolve()
+
+
+def _normalize_dir(raw: str) -> Path:
+    """校验/创建用户选择的下载文件夹（绝对路径或相对当前项目路径）。"""
+    txt = str(raw or "").strip()
+    if not txt:
+        raise ValueError("目录为空")
+    p = Path(txt).expanduser()
+    if not p.is_absolute():
+        p = (Path.cwd() / p)
+    p = p.resolve()
+    p.mkdir(parents=True, exist_ok=True)
+    if not os.access(p, os.W_OK):
+        raise ValueError(f"目录不可写：{p}")
+    return p
+
+
+def _get_session(account: Optional[str] = None):
+    """取得会话执行取数/下载/检测。
+
+    默认 attach：若 9223 已有你在用的浏览器，就直接连它用当前账户的登录态，**不关闭**。
+    若指定了具体账户且 9223 当前正在用的正是该 profile（含无 --profile-directory 的
+    Default），则直接 attach 复用、不重启，保护当前登录态；否则按账户切换（会优雅重开）。
+    """
+    from .browser.session_factory import get_session
+    # allow_attach=True：目标 profile == 当前 9223 实际在用的 profile 时，复用不重启。
+    return get_session(account, headless=config.DP_HEADLESS, allow_attach=True)
+
+
+def _account_name(account: Optional[str]) -> str:
+    """实际账号名：显式指定优先；否则从 Chrome profile 动态选择可用的已登录账号。
+
+    不写死账号名，也不使用虚构的默认账号；确实识别不到时返回空串。
+    """
+    if account:
+        return str(account)
+    try:
+        from .browser.compass_accounts import build_profile_views
+        rows = [v.to_dict() for v in build_profile_views()]
+        return _default_profile_name(
+            [a.get("name") for a in rows], accounts=rows) or ""
+    except Exception:
+        pass
+    try:
+        from . import chrome_profiles as profiles
+        rows = profiles.list_profiles()
+        if rows:
+            return str(rows[0].get("name") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _qianchuan_cached(account: str) -> dict:
+    """读取最近一次 /api/login-check/{account} 的千川结果（仅作默认账号排序，不冒充实时）。"""
+    try:
+        p = config.DATA_DIR / f"login_check_{account}.json"
+        if not p.exists():
+            return {}
+        import json
+        j = json.loads(p.read_text(encoding="utf-8"))
+        qc = j.get("qianchuan") or {}
+        return {"ok": bool(qc.get("ok")), "user": str(qc.get("user") or ""),
+                "checked_at": str(j.get("checkedAt") or "")}
+    except Exception:
+        return {}
+
+
+def _default_profile_name(names, accounts=None) -> Optional[str]:
+    """默认账号 = 当前实际且已登录的 profile；否则第一个已登录；否则当前/第一个。"""
+    names = [str(n) for n in (names or []) if n]
+    if not names:
+        return None
+    try:
+        from .browser.session_factory import current_live_profile
+        live = current_live_profile()
+    except Exception:
+        live = None
+    rows = accounts or []
+    if rows:
+        def _key(a):
+            return str(a.get("account") or a.get("name") or a.get("profile") or "")
+        def _logged(a):
+            return bool(a.get("compass_logged_in") or a.get("has_login"))
+        def _full(a):
+            # 全流程需要千川 + 罗盘；优先选最近登录检查中千川可用的账号。
+            return bool(a.get("qianchuan_logged_in")) and _logged(a)
+        def _reliable(a):
+            # 店铺名/店铺ID已知，且额度已读到，避免默认选到未知额度/未知店铺的账号
+            return bool(a.get("shop_name") or a.get("shop_id")) and \
+                a.get("preview_remaining") is not None
+        live_row = next((a for a in rows if _key(a) == live), None)
+        if live_row and _full(live_row):
+            return live or ""
+        for a in rows:
+            if _full(a):
+                return _key(a)
+        if live_row and _logged(live_row) and _reliable(live_row):
+            return live or ""
+        for a in rows:
+            if _logged(a) and _reliable(a):
+                return _key(a)
+        if live_row and _logged(live_row):
+            return live or ""
+        for a in rows:
+            if _logged(a) and (a.get("shop_name") or a.get("shop_id")):
+                return _key(a)
+        for a in rows:
+            if _logged(a):
+                return _key(a)
+        if live and live in names:
+            return live
+    elif live and live in names:
+        return live
+    return names[0]
+
+
+def _quota_key(account_name: str) -> str:
+    """额度台账键：已识别罗盘店铺时按店铺，否则按账号名。"""
+    try:
+        from .browser.compass_identity import identity_key
+        return identity_key(account_name) or account_name
+    except Exception:
+        return account_name
+
+
+def _shop_id_for(account: Optional[str]) -> str:
+    """取某账号已识别的罗盘店铺ID；未识别返回空串。"""
+    try:
+        from .browser.compass_identity import get_identity
+        name = _account_name(account) if account else ""
+        ident = get_identity(name) or {}
+        return str(ident.get("shop_id") or "")
+    except Exception:
+        return ""
+
+
+def _ebpid_for(session) -> str:
+    """按当前 Chrome 会话解析 ebpid；不使用固定组织号，解析不到返回空串。"""
+    if not getattr(config, "EBP_AUTO", True):
+        return config.DEFAULT_EBPID
+    try:
+        from .browser.ebp import resolve_ebpid
+        return resolve_ebpid(session)
+    except Exception:
+        return config.DEFAULT_EBPID
+
+
+def _set_job(task_id: str, **kw) -> None:
+    with _JOBS_LOCK:
+        job = _JOBS.setdefault(task_id, {})
+        job.update(kw)
+        job["updated_at"] = time.time()
+
+
+def _get_job(task_id: str) -> Optional[dict]:
+    with _JOBS_LOCK:
+        return dict(_JOBS[task_id]) if task_id in _JOBS else None
+
+
+def has_running_job() -> bool:
+    """是否有后台任务（取数/下载/上传/商品卡等）在运行；供自动登录识别避让。"""
+    with _JOBS_LOCK:
+        return any(bool(j.get("running")) for j in _JOBS.values())
+
+
+def _start_background(task_id: str, name: str, target, *args) -> None:
+    """统一启动后台任务线程：捕获未处理异常写入日志并复位 job，避免线程静默死亡。
+
+    各任务函数内部已有兜底；这里只处理意外逃逸异常，保证前端不会一直卡在「执行中」。
+    """
+    def _runner() -> None:
+        try:
+            target(*args)
+        except Exception as e:  # noqa: BLE001
+            _LOG.exception("后台任务异常 task=%s name=%s", task_id, name)
+            try:
+                storage.update_task(task_id, status="failed",
+                                    message=f"后台任务异常：{str(e).splitlines()[0][:240]}")
+            except Exception:  # noqa: BLE001
+                pass
+            _set_job(task_id, running=False, error=f"{type(e).__name__}: {str(e)[:300]}",
+                     message=f"后台任务异常：{str(e).splitlines()[0][:160]}")
+
+    threading.Thread(target=_runner, name=name, daemon=True).start()
+
+
+def _source_label(source: Optional[str] = None) -> str:
+    """下载来源中文标签，用于任务进度/消息前缀。"""
+    return "[短视频榜]"
+
+
+# ---------------- 下载闭环：日期范围 / 商品过滤（纯函数，便于测试） ----------------
+def resolve_download_range(date_from: Optional[str] = None, date_to: Optional[str] = None,
+                           today: Optional[date_cls] = None) -> Tuple[str, str]:
+    """解析下载日期范围（YYYY-MM-DD）。
+
+    - 未传 `date_to` → 昨天（业务日期）；
+    - 未传 `date_from` → 与 `date_to` 相同（**默认昨天单日**，不再用固定 N 天）。
+    格式非法抛 ValueError（调用方转 400）。
+    """
+    base = today or date_cls.today()
+    yesterday = base - timedelta(days=1)
+
+    def _parse(value: Optional[str], field_name: str) -> Optional[date_cls]:
+        if value is None or str(value).strip() == "":
+            return None
+        try:
+            return date_cls.fromisoformat(str(value).strip())
+        except ValueError:
+            raise ValueError(f"{field_name} 格式应为 YYYY-MM-DD")
+
+    d_to = _parse(date_to, "date_to") or yesterday
+    d_from = _parse(date_from, "date_from") or d_to
+    if d_from > d_to:
+        raise ValueError("date_from 不能晚于 date_to")
+    return d_from.strftime("%Y-%m-%d"), d_to.strftime("%Y-%m-%d")
+
+
+def filter_download_pids(all_pids: List[str], requested: Optional[List[str]]) -> Tuple[List[str], List[str]]:
+    """按前端选中的 product_ids 过滤（保持任务商品顺序）。
+
+    返回 (selected, unknown)：
+      - `requested` 为空/None → 全部商品（selected = all_pids）；
+      - unknown 为请求了但不在任务里的商品 ID（调用方据此 400）。
+    """
+    base: List[str] = []
+    seen: Set[str] = set()
+    for p in all_pids or []:
+        pid = str(p or "")
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        base.append(pid)
+    wanted = [str(x).strip() for x in (requested or []) if str(x or "").strip()]
+    if not wanted:
+        return base, []
+    wanted_set = set(wanted)
+    selected = [p for p in base if p in wanted_set]
+    unknown = [p for p in wanted if p not in seen]
+    return selected, unknown
+
+
+# ---------------- 账户/账号总览（取数时落盘，供前端展示） ----------------
+def _roster_path() -> Path:
+    return (config.DATA_DIR / "account_roster.json").resolve()
+
+
+def load_account_roster() -> Optional[dict]:
+    p = _roster_path()
+    if not p.exists():
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _save_account_roster(account: Optional[str], biz_date: str,
+                         org_summaries: List[dict], org_accounts: List[dict],
+                         account_scan: Dict[str, dict]) -> None:
+    """把「主体 → 全部广告户 → 计划/有单」落盘，前端据此展示每个账号的执行覆盖情况。"""
+    rows: List[dict] = []
+    seen: Set[str] = set()
+    for a in org_accounts:
+        aid = str(a.get("advertiser_id") or "")
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        sc = account_scan.get(aid) or {}
+        rows.append({
+            "name": a.get("name") or sc.get("name") or "",
+            "advertiser_id": aid,
+            "subject": a.get("subject") or "",
+            "ebpid": str(a.get("ebpid") or ""),
+            "org_name": a.get("org_name") or "",
+            "plans": int(sc.get("plans") or 0),
+            "with_orders": int(sc.get("with_orders") or 0),
+            "orders": int(a.get("orders") or 0),
+            "net_orders": int(a.get("net_orders") or 0),
+            "cost": float(a.get("cost") or 0),
+            "source": a.get("source") or "",
+            "check": a.get("check"),
+        })
+    # 组织接口出现过、但账户中心未列出的户（口径差异）也补进来
+    for aid, sc in (account_scan or {}).items():
+        if aid in seen:
+            continue
+        seen.add(aid)
+        rows.append({
+            "name": sc.get("name") or "",
+            "advertiser_id": aid,
+            "subject": "",
+            "ebpid": str(sc.get("ebpid") or ""),
+            "org_name": sc.get("org_name") or "",
+            "plans": int(sc.get("plans") or 0),
+            "with_orders": int(sc.get("with_orders") or 0),
+            "check": None,
+        })
+    orgs = []
+    for o in org_summaries or []:
+        orgs.append({"ebpid": str(o.get("ebpid") or ""),
+                     "org_name": o.get("org_name") or "",
+                     "error": o.get("error") or ""})
+    data = {
+        "updated_at": int(time.time()),
+        "date": biz_date,
+        "account": account or "",
+        "orgs": orgs,
+        "accounts": rows,
+    }
+    try:
+        with open(_roster_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+@app.get("/api/account-roster")
+def api_account_roster():
+    """前端「账户/账号」总览：最近一次取数的全部主体+广告户，以及最近一次 profile 扫描摘要。"""
+    from . import profile_scan
+    roster = load_account_roster()
+    rep = profile_scan.load_report() or {}
+    scans = []
+    for r in rep.get("profiles") or []:
+        scans.append(profile_scan._summary(r))
+    return {
+        "roster": roster,
+        "profiles_scan": scans,
+        "scan_scanned_at": rep.get("scanned_at"),
+    }
+
+
+@app.get("/api/auto-collect/snapshot")
+def api_auto_collect_snapshot():
+    """零浏览器快照：profile 清单、登录粗判、店铺身份、额度台账。"""
+    from . import auto_collect
+    return auto_collect.snapshot()
+
+
+@app.post("/api/auto-collect/probe")
+def api_auto_collect_probe():
+    """启动后台 preview 额度探测（默认受 JULIANG_STARTUP_QUOTA_SCAN 控制）。"""
+    from . import auto_collect
+    return auto_collect.start_background_probe()
+
+
+@app.get("/api/auto-collect/probe/status")
+def api_auto_collect_probe_status():
+    from . import auto_collect
+    return auto_collect.probe_status()
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    storage.init_db()
+    # 启动自动采集：零浏览器快照 + 可选后台额度探测（默认关闭，JULIANG_STARTUP_QUOTA_SCAN=1 开启）
+    try:
+        from . import auto_collect
+        global _AUTO_SNAPSHOT
+        _AUTO_SNAPSHOT = auto_collect.snapshot()
+        auto_collect.start_background_probe()
+    except Exception as e:
+        print("[startup] auto_collect 异常:", e)
+    # 自动创建 9223 Chrome 快捷方式（已存在则跳过）
+    try:
+        from . import chrome_profiles as profiles
+        r = profiles.ensure_chrome_shortcut()
+        if not r.get("ok"):
+            print("[startup] 创建 9223 快捷方式失败:", r.get("error"))
+    except Exception as e:
+        print("[startup] ensure_chrome_shortcut 异常:", e)
+    # 每日定时调度（默认关闭，见 config.DAILY_AUTO；置 JULIANG_DAILY_AUTO=1 启用）
+    try:
+        from . import scheduler
+        scheduler.start_scheduler()
+    except Exception as e:
+        print("[startup] scheduler 启动异常:", e)
+    # 启动后自动识别全部 profile 登录态（延迟 + 避让 + 退避重试；异常隔离，不影响启动）
+    try:
+        from . import login_detect
+        r = login_detect.start_auto()
+        print("[startup] 登录态自动识别:", r)
+    except Exception as e:
+        print("[startup] login_detect 启动异常:", e)
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    try:
+        from . import scheduler
+        scheduler.stop_scheduler()
+    except Exception:
+        pass
+    try:
+        from .browser.session_factory import shutdown_all
+        shutdown_all()
+    except Exception:
+        pass
+
+
+# ---------------- models ----------------
+class CreateTaskBody(BaseModel):
+    date: Optional[str] = None  # YYYY-MM-DD，默认昨天
+    account: Optional[str] = None  # 用哪个账户(profile)的登录态取数；None=默认账户
+
+
+class UploadBody(BaseModel):
+    confirmed: bool = False   # 人工确认开关
+    dry_run: bool = True      # 默认只规划不提交；真实提交须显式 dry_run=false
+    limit: int = 20           # 单批回传的（子账号×商品）组合上限，1..QC_UPLOAD_MAX
+    account: Optional[str] = None
+    aavid: Optional[str] = None  # 目标广告户；None=用报表里的 advertiser_id，缺失时 config.DEFAULT_AAVID 兜底
+
+
+class SettingsBody(BaseModel):
+    """运行设置（data/settings.json）：并发度与视频保存路径，None/未传表示保持不变。"""
+    upload_concurrency: Optional[int] = None    # 上传并发 1..6
+    download_concurrency: Optional[int] = None  # 下载并发 1..8
+    video_save_dir: Optional[str] = None        # 视频保存根目录；空串=恢复默认 files/<task_id>
+
+
+# ---------------- 页面（多页面应用，按功能拆分） ----------------
+def _new_ui_response():
+    """返回 Vue 构建产物；缺失时提示先构建前端。"""
+    vue_index = _vue_dir / "index.html"
+    if vue_index.exists():
+        return FileResponse(str(vue_index))
+    raise HTTPException(503, "前端未构建：请在 frontend 目录执行 npm run build")
+
+
+@app.get("/")
+def index():
+    return _new_ui_response()
+
+
+@app.get("/history")
+def history_page():
+    return RedirectResponse("/#/history", status_code=307)
+
+
+@app.get("/config")
+def config_page():
+    return RedirectResponse("/#/settings", status_code=307)
+
+
+@app.get("/workflow")
+def workflow_page():
+    return RedirectResponse("/#/task", status_code=307)
+
+
+@app.get("/task/{task_id}")
+def task_page(task_id: str):
+    """任务深链 → 新版结果页。"""
+    return RedirectResponse(f"/#/result?task={task_id}", status_code=307)
+
+
+# ---------------- 设备/会话状态 ----------------
+@app.get("/api/status")
+def status():
+    from . import chrome_profiles as profiles
+    ego_ok = os.path.exists(config.EGO_BROWSER)
+    q = storage.latest_quota(config.QUOTA_LOGIN_NAME)
+    profs = profiles.list_profiles()
+    try:
+        from .browser.compass_accounts import build_profile_views
+        _views = [v.to_dict() for v in build_profile_views()]
+        for _v in _views:
+            _qc = _qianchuan_cached(str(_v.get("name") or ""))
+            _v["qianchuan_logged_in"] = bool(_qc.get("ok"))
+            _v["qianchuan_user"] = _qc.get("user") or ""
+    except Exception:
+        _views = []
+    return {
+        "driver": "drissionpage",
+        "browser_path": config.DP_BROWSER_PATH,
+        "browser_available": os.path.exists(config.DP_BROWSER_PATH),
+        "user_data": str(profiles.user_data_dir()),
+        "chrome_port": config.CHROME_PORT,
+        "profile_count": len(profs),
+        "headless": config.DP_HEADLESS,
+        "ego_browser": config.EGO_BROWSER,
+        "ego_available": ego_ok,
+        "ebpid": config.DEFAULT_EBPID,
+        "concurrency": config.DOWNLOAD_CONCURRENCY,
+        "upload_concurrency": int(getattr(config, "UPLOAD_CONCURRENCY", 2)),
+        "videos_per_product": config.VIDEOS_PER_PRODUCT,
+        "videos_max": config.VIDEOS_MAX_PER_TASK,
+        "default_download_dir": str(config.FILES_DIR.resolve()),
+        "video_days": getattr(config, "VIDEO_DAYS", 7),
+        # 下载闭环默认值（前端展示用；实际以后端请求参数为准）
+        "download_default_single_day": bool(getattr(config, "DOWNLOAD_DEFAULT_SINGLE_DAY", True)),
+        "download_per_product_max": int(getattr(config, "DOWNLOAD_PER_PRODUCT_MAX", 100)),
+        "rank_category_path": getattr(config, "RANK_CATEGORY_PATH", ""),
+        "upload_max": int(getattr(config, "QC_UPLOAD_MAX", 20)),
+        "upload_batch": int(getattr(config, "QC_UPLOAD_BATCH", 20)),
+        "quota_login": config.QUOTA_LOGIN_NAME,
+        "quota_remaining": q,
+        "default_account": _default_profile_name([p.get("name") for p in profs], accounts=_views),
+        "today": datetime.now().strftime("%Y-%m-%d"),
+        "note": "浏览器由 DrissionPage 直接驱动 Chrome，登录态走持久化 profile。可在「账号」里新建账号并单独登录。",
+    }
+
+
+@app.get("/api/health")
+def health():
+    """轻量健康检查（供运维/监控探活）：DB、磁盘、活跃任务、运行时长与日志位置。
+
+    不访问浏览器、不触发任何额度消耗；DB 异常时返回 503。
+    """
+    checks: Dict[str, object] = {}
+    ok = True
+    try:
+        with storage.conn() as c:
+            c.execute("SELECT 1").fetchone()
+        checks["db"] = "ok"
+    except Exception as e:  # noqa: BLE001
+        checks["db"] = f"error: {str(e).splitlines()[0][:120]}"
+        ok = False
+    try:
+        usage = shutil.disk_usage(str(config.DATA_DIR))
+        free_mb = int(usage.free / (1024 * 1024))
+        checks["disk_free_mb"] = free_mb
+        if free_mb < 200:
+            ok = False
+            checks["disk_warning"] = "可用磁盘低于 200MB"
+    except Exception as e:  # noqa: BLE001
+        checks["disk_free_mb"] = None
+        checks["disk_error"] = str(e)[:120]
+    try:
+        with _JOBS_LOCK:
+            running_jobs = [tid for tid, j in _JOBS.items() if j.get("running")]
+            job_count = len(_JOBS)
+        checks["active_jobs"] = running_jobs
+        checks["job_count"] = job_count
+    except Exception as e:  # noqa: BLE001
+        checks["active_jobs"] = []
+        checks["jobs_error"] = str(e)[:120]
+    checks["uptime_seconds"] = int(time.time() - _APP_STARTED_AT)
+    checks["now"] = datetime.now().isoformat(timespec="seconds")
+    checks["log_file"] = str((config.DATA_DIR / "logs" / "app.log").resolve())
+    body = {"ok": ok, "status": ("ok" if ok else "degraded"), **checks}
+    return JSONResponse(body, status_code=200 if ok else 503)
+
+
+@app.get("/api/settings")
+def api_get_settings():
+    """读取运行设置（data/settings.json 不存在时返回 env 默认值）。"""
+    return {"ok": True, **config.load_settings()}
+
+
+@app.post("/api/settings")
+def api_post_settings(body: SettingsBody):
+    """保存运行设置：原子写 data/settings.json，并即时写回运行期配置。"""
+    patch: Dict[str, object] = {}
+    if body.upload_concurrency is not None:
+        patch["upload_concurrency"] = body.upload_concurrency
+    if body.download_concurrency is not None:
+        patch["download_concurrency"] = body.download_concurrency
+    if body.video_save_dir is not None:
+        raw = str(body.video_save_dir or "").strip()
+        if raw:
+            try:
+                patch["video_save_dir"] = str(_normalize_dir(raw))
+            except ValueError as e:
+                raise HTTPException(400, f"视频保存路径无效：{e}")
+        else:
+            patch["video_save_dir"] = ""
+    saved = config.save_settings(patch)
+    return {"ok": True, **config.apply_settings(saved)}
+
+
+@app.get("/api/system/select-folder")
+def api_select_folder():
+    """弹出系统文件夹选择框，返回绝对路径（本地桌面应用场景）。"""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        root.update()
+        path = filedialog.askdirectory(parent=root, title="选择下载文件夹")
+        root.destroy()
+        if not path:
+            return {"ok": False, "cancelled": True}
+        p = _normalize_dir(path)
+        return {"ok": True, "path": str(p)}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"无法打开文件夹选择框：{str(e)[:200]}")
+
+
+@app.get("/api/system/open-folder")
+def api_open_folder(path: str):
+    """在资源管理器中打开目录（仅允许已存在的绝对目录）。"""
+    try:
+        p = _normalize_dir(path)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e))
+    try:
+        os.startfile(str(p))  # type: ignore[attr-defined]
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"无法打开目录：{str(e)[:160]}")
+    return {"ok": True, "path": str(p)}
+
+
+# ---------------- 账号分类（巨量 / 罗盘）持久化 ----------------
+# 完全人工分配：用户必须在配置页把每个 Chrome profile 手动归类为「巨量」（取数/回传，含名下全部子账号）
+# 或「罗盘」（视频下载时自动轮换的账号）；未手动归类的一律为「待分配」，系统不自动归组
+# （auto_kind 仅作为建议字段返回，不参与分类结果）。
+_ACCOUNT_CLASS_VALUES = ("qianchuan", "compass")
+_ACCOUNT_CLASS_LABELS = {"qianchuan": "巨量", "compass": "罗盘", "unassigned": "待分配"}
+
+
+def _account_classes_path() -> Path:
+    return (config.DATA_DIR / "account_classes.json").resolve()
+
+
+def _load_account_classes() -> Dict[str, str]:
+    p = _account_classes_path()
+    if not p.exists():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  —— 文件损坏时按未分类处理
+        return {}
+    out: Dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if str(k or "").strip() and str(v or "") in _ACCOUNT_CLASS_VALUES:
+                out[str(k)] = str(v)
+    return out
+
+
+def _save_account_classes(classes: Dict[str, str]) -> Dict[str, str]:
+    """原子写 data/account_classes.json（临时文件 + os.replace）。"""
+    p = _account_classes_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(classes, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+    return classes
+
+
+class AccountClassBody(BaseModel):
+    account: Optional[str] = None
+    account_class: Optional[str] = None
+    classes: Optional[Dict[str, str]] = None
+
+
+@app.get("/api/account-classes")
+def api_get_account_classes():
+    """读取账号分类映射（profile → qianchuan/compass）。"""
+    return {"ok": True, "classes": _load_account_classes()}
+
+
+@app.post("/api/account-classes")
+def api_post_account_classes(body: AccountClassBody):
+    """保存账号分类：单条 {account, account_class} 或批量 {classes}；空值表示清除手动分类。"""
+    classes = _load_account_classes()
+    if body.classes is not None:
+        for k, v in body.classes.items():
+            name = str(k or "").strip()
+            if not name:
+                continue
+            val = str(v or "").strip()
+            if val in _ACCOUNT_CLASS_VALUES:
+                classes[name] = val
+            else:
+                classes.pop(name, None)
+    if body.account:
+        name = str(body.account).strip()
+        val = str(body.account_class or "").strip()
+        if val in _ACCOUNT_CLASS_VALUES:
+            classes[name] = val
+        else:
+            classes.pop(name, None)
+    classes = _save_account_classes(classes)
+    return {"ok": True, "classes": classes}
+
+
+@app.get("/api/accounts")
+def api_accounts():
+    """账号清单 = 单个 Chrome 下的 profile 列表（读 Local State，权威）。
+
+    额外附加罗盘身份/额度字段（compass_logged_in / shop_id / shop_name / quota_key /
+    switchable），原有字段保持不变以兼容旧前端。
+    """
+    from .browser.session_factory import list_accounts, port_alive
+    from . import chrome_profiles as profiles
+    acc = list_accounts()
+    # 罗盘身份 + 可切换性
+    try:
+        from .browser.compass_accounts import build_profile_views
+        views = {v.profile: v for v in build_profile_views()}
+    except Exception:
+        views = {}
+    manual_classes = _load_account_classes()
+    for a in acc:
+        name = str(a.get("account") or "")
+        v = views.get(name)
+        if v is not None:
+            a["compass_logged_in"] = bool(v.compass_logged_in)
+            a["shop_id"] = v.shop_id
+            a["shop_name"] = v.shop_name
+            a["quota_key"] = v.quota_key
+            a["switchable"] = bool(v.switchable)
+            a["switch_block_reason"] = v.switch_block_reason
+            a["preview_remaining"] = v.preview_remaining
+        qc = _qianchuan_cached(name)
+        a["qianchuan_logged_in"] = bool(qc.get("ok"))
+        a["qianchuan_user"] = qc.get("user") or ""
+        a["qianchuan_checked_at"] = qc.get("checked_at") or ""
+        # 智能识别（只作为建议，不自动生效）：严格按真实登录态判断，不使用 has_login 猜测
+        qc_on = bool(a["qianchuan_logged_in"])
+        cp_on = bool(a.get("compass_logged_in"))
+        if qc_on and cp_on:
+            auto_kind, auto_label = "both", "千川+罗盘"
+            suggest_cls, suggest_label = "qianchuan", "巨量"
+            suggest_reason = (f"千川用户 {a.get('qianchuan_user') or '-'}；"
+                              f"罗盘店铺 {a.get('shop_name') or a.get('shop_id') or '-'}；"
+                              "同时登录，建议优先设为巨量")
+        elif qc_on:
+            auto_kind, auto_label = "qianchuan", "巨量"
+            suggest_cls, suggest_label = "qianchuan", "巨量"
+            suggest_reason = f"检测到千川用户 {a.get('qianchuan_user') or '-'}，建议设为巨量"
+        elif cp_on:
+            auto_kind, auto_label = "compass", "罗盘"
+            suggest_cls, suggest_label = "compass", "罗盘"
+            shop_txt = a.get("shop_name") or (f"店铺ID {a.get('shop_id')}" if a.get("shop_id") else "未识别店铺")
+            suggest_reason = f"检测到罗盘店铺 {shop_txt}，建议设为罗盘"
+        else:
+            auto_kind, auto_label = "unknown", "未登录"
+            suggest_cls, suggest_label = "", ""
+            suggest_reason = "未检测到千川或罗盘登录，请先启动登录并完成授权"
+        a["auto_kind"] = auto_kind
+        a["auto_kind_label"] = auto_label
+        a["suggested_class"] = suggest_cls
+        a["suggested_label"] = suggest_label
+        a["suggested_reason"] = suggest_reason
+        a["shop_label"] = a.get("shop_name") or (f"店铺ID {a.get('shop_id')}" if a.get("shop_id") else "")
+        # 完全人工分配：只有手动分类才进入巨量/罗盘分组，其余一律「待分配」
+        chosen = manual_classes.get(name)
+        if chosen in _ACCOUNT_CLASS_VALUES:
+            a["account_kind"] = chosen
+            a["account_kind_label"] = _ACCOUNT_CLASS_LABELS[chosen]
+            a["account_class_manual"] = True
+        else:
+            a["account_kind"] = "unassigned"
+            a["account_kind_label"] = _ACCOUNT_CLASS_LABELS["unassigned"]
+            a["account_class_manual"] = False
+        a["account_class"] = a["account_kind"]
+        a["account_class_label"] = a["account_kind_label"]
+    sc = profiles.shortcut_path()
+    return {
+        "accounts": acc,
+        "default_account": _default_profile_name([a.get("account") for a in acc],
+                                                 accounts=acc),
+        "port": config.CHROME_PORT,
+        "port_alive": port_alive(config.CHROME_PORT),
+        "user_data": str(profiles.user_data_dir()),
+        "shortcut": str(sc),
+        "shortcut_exists": sc.exists(),
+        "allow_multi_account": config.ALLOW_MULTI_ACCOUNT,
+        "note": "一个 Chrome、一个端口、多个「用户配置(profile)」= 多套独立登录态；切账号即切 profile。"
+                "双击桌面「巨量引擎 Chrome 9223」可自行打开该端口 Chrome 并登录，程序会自动连接它。",
+    }
+
+
+class ScanProfilesBody(BaseModel):
+    profiles: Optional[List[str]] = None
+    capture: bool = False
+
+
+@app.post("/api/profiles/scan")
+def api_profiles_scan(body: Optional[ScanProfilesBody] = None):
+    """自动扫描当前 Chrome 里的全部 profile：登录态、千川用户、组织、账户信息、罗盘店铺。
+
+    串行切换 profile（同一个 Chrome，不开新实例）；扫描期间占用浏览器锁。
+    capture=true 时额外把 cookie/localStorage/sessionStorage 落盘（含敏感值，仅本机）。
+    记录 trigger="manual"；与自动识别互斥（自动识别进行中时返回 409「识别进行中」）。
+    """
+    from . import profile_scan
+    from . import login_detect
+    if login_detect.is_running():
+        raise HTTPException(409, "识别进行中")
+    if not _BROWSER_BUSY.acquire(timeout=1):
+        raise HTTPException(409, "浏览器正被其它任务占用，请稍后再扫描")
+    try:
+        r = profile_scan.start_scan((body.profiles if body else None),
+                                    bool(body.capture) if body else False,
+                                    on_done=_BROWSER_BUSY.release,
+                                    trigger="manual")
+    except Exception:
+        _BROWSER_BUSY.release()
+        raise
+    if not r.get("ok"):
+        _BROWSER_BUSY.release()
+        raise HTTPException(409, r.get("message") or "无法启动扫描")
+    return r
+
+
+@app.get("/api/profiles/scan")
+def api_profiles_scan_state():
+    from . import profile_scan
+    st = profile_scan.state()
+    rep = profile_scan.load_report() or {}
+    results = st.get("results") or []
+    if not results and (rep.get("profiles") or []):
+        # 服务重启后内存状态丢失：回退到上次落盘的报告（不含 cookie 值）
+        results = [profile_scan._summary(r) for r in rep.get("profiles") or []]
+    # 自动识别状态快照（进程内优先，重启后回退报告）
+    auto = st.get("auto") or rep.get("auto") or {}
+    if not auto:
+        try:
+            from . import login_detect
+            auto = login_detect.status()
+        except Exception:
+            auto = {}
+    return {
+        "running": bool(st.get("running")),
+        "total": st.get("total"),
+        "done": st.get("done"),
+        "current": st.get("current"),
+        "started_at": st.get("started_at"),
+        "finished_at": st.get("finished_at") or rep.get("scanned_at"),
+        "trigger": st.get("trigger") or rep.get("trigger") or "manual",
+        "stopped": bool(st.get("stopped") or rep.get("stopped")),
+        "auto": auto,
+        "results": results,
+        "report_file": str(profile_scan.report_path()),
+        "last_report_at": rep.get("scanned_at"),
+    }
+
+
+@app.post("/api/profiles/scan/stop")
+def api_profiles_scan_stop():
+    from . import profile_scan
+    profile_scan.stop_scan()
+    return {"ok": True}
+
+
+@app.get("/api/login-detect/auto")
+def api_login_detect_auto():
+    """自动识别状态（只读；不会触发扫描）。
+
+    返回 {enabled, state, reason, attempts, next_at, last_run_at, last_result_at}，
+    另附 total/done/current 进度。state ∈ disabled/waiting/delayed/running/done/exhausted。
+    """
+    from . import login_detect
+    return login_detect.status()
+
+
+@app.post("/api/chrome/close")
+def api_close_chrome():
+    """关闭 9223 Chrome（账号识别/配置完成后释放浏览器；优雅关闭保留登录态）。"""
+    with _JOBS_LOCK:
+        running = [tid for tid, j in _JOBS.items() if j and j.get("running")]
+    if running:
+        raise HTTPException(409, "有任务正在执行，无法关闭 Chrome")
+    if _BROWSER_BUSY.locked():
+        raise HTTPException(409, "浏览器正被其它操作占用，请稍后再关闭")
+    from .browser.session_factory import close_chrome as _close_chrome
+    return _close_chrome()
+
+
+@app.post("/api/chrome-shortcut")
+def api_create_shortcut():
+    """手动触发：创建/确认 9223 Chrome 桌面快捷方式（已存在则跳过）。"""
+    from . import chrome_profiles as profiles
+    return profiles.ensure_chrome_shortcut()
+
+
+class CreateAccountBody(BaseModel):
+    account: str  # 新 profile 的名字（将作为 --profile-directory 使用；不存在则自动创建）
+
+
+@app.post("/api/accounts")
+def api_create_account(body: CreateAccountBody):
+    """新建账号 = 新建一个 Chrome profile。用可见 Chrome 打开一次即自动登记到 Local State，
+    之后再登录 Google/罗盘/千川即可。这里只做校验并返回将要使用的 profile 名。"""
+    from . import chrome_profiles as profiles
+    from .browser.session_factory import get_session, release_current
+    name = (body.account or "").strip()
+    if not name:
+        raise HTTPException(400, "账号名不能为空")
+    if len(name) > 40 or any(c in name for c in '\\/:*?"<>|'):
+        raise HTTPException(400, "账号名非法（≤40 字符，不能含 \\ / : * ? \" < > |）")
+    # 若已存在，直接返回
+    if profiles.profile_exists(name):
+        return {"ok": True, "account": name, "existed": True}
+    # 用该 profile 打开一次 Chrome（会创建目录并登记 Local State），随即关闭
+    try:
+        profiles.ensure_user_data_dir()
+        s = get_session(name, headless=True)
+        s.start()  # 触发 Chrome 以 --profile-directory=name 启动，从而创建并登记
+        release_current()
+        # 把用户输入的名字写成 profile 显示名（Chrome 默认会起"用户N"）
+        profiles.set_display_name(name, name)
+    except Exception as e:
+        raise HTTPException(500, "创建 profile 失败：" + str(e)[:160])
+    return {"ok": True, "account": name, "existed": False}
+
+
+@app.delete("/api/accounts/{account}")
+def api_delete_account(account: str):
+    """删除账号：关闭会话、从 Local State 移除登记、删除磁盘 profile 目录（含登录态）。"""
+    from . import chrome_profiles as profiles
+    from .browser.session_factory import evict
+    if not profiles.profile_exists(account):
+        raise HTTPException(404, f"账号 {account} 不存在")
+    evict(account)
+    profiles.delete_profile(account)
+    return {"ok": True, "account": account}
+
+
+class LoginBody(BaseModel):
+    ebpid: Optional[str] = None
+
+
+class LaunchBody(BaseModel):
+    url: Optional[str] = None      # 打开后导航到的起始页（可选，默认罗盘）
+    ebpid: Optional[str] = None
+
+
+@app.post("/api/accounts/{account}/launch")
+def api_account_launch(account: str, body: Optional[LaunchBody] = None):
+    """启动/切到指定账户：确保 9223 Chrome 跑在该账户(profile)上，立即返回（不阻塞）。
+
+    若 9223 已是该账户则复用；若是别的账户，则优雅关闭后用该账户 profile 重开
+    （登录态按 profile 持久化，重开自动带回）。之后你在这窗口里登录，程序后台只读监控。
+    """
+    from . import chrome_profiles as profiles
+    from .browser.session_factory import launch_visible, start_monitor
+    from app import config as _cfg
+
+    if not profiles.profile_exists(account):
+        raise HTTPException(404, f"账号 {account} 不存在")
+    if _BROWSER_BUSY.locked():
+        raise HTTPException(409, "浏览器正被其它任务占用，请稍后")
+    url = (body.url if body else None)
+    try:
+        launch_visible(account, start_url=url)  # prefer_attach=False：确保切到目标账户
+        start_monitor(account, interval=10)
+        return {"ok": True, "account": account, "launched": True,
+                "message": f"已打开/切换到账户 {account} 的 Chrome（端口 {_cfg.CHROME_PORT}）。"
+                           "请自行登录；后台只读监控中（不刷新页面）。"}
+    except Exception as e:
+        raise HTTPException(500, "启动/切换账户失败：" + str(e).splitlines()[0][:200])
+
+
+@app.get("/api/accounts/{account}/login-status")
+def api_login_status(account: str):
+    """查询后台监控到的登录态（compass/qianchuan/logged_in/running/error）。
+
+    若当前没有监控状态，回退到最近一次 /api/login-check 的落盘结果，方便其他页面
+    展示上次检测结论。
+    """
+    from .browser.session_factory import get_login_state
+    st = get_login_state(account)
+    if not st:
+        try:
+            fp = config.DATA_DIR / f"login_check_{account}.json"
+            if fp.exists():
+                d = json.loads(fp.read_text(encoding="utf-8"))
+                qc = d.get("qianchuan") or {}
+                cp = d.get("compass") or {}
+                st = {
+                    "running": False,
+                    "compass": bool(cp.get("ok")),
+                    "qianchuan": bool(qc.get("ok")),
+                    "user": qc.get("user") or "",
+                    "logged_in": bool(qc.get("ok") and cp.get("ok")),
+                    "checkedAt": d.get("checkedAt"),
+                    "error": "",
+                    "cached": True,
+                }
+        except Exception:
+            st = {}
+    return {"account": account, **st}
+
+
+@app.post("/api/accounts/{account}/login")
+def api_account_login(account: str, body: Optional[LoginBody] = None):
+    """（旧）阻塞式登录：由程序接管浏览器等待登录完成。保留兼容；推荐用 /launch + /login-status。"""
+    from . import chrome_profiles as profiles
+    from .browser.session_factory import get_session, release_current
+
+    ebpid = (body.ebpid if body else None) or config.DEFAULT_EBPID
+    if _BROWSER_BUSY.locked():
+        raise HTTPException(409, "浏览器正被其它任务占用，请稍后再登录")
+    if not _BROWSER_BUSY.acquire(timeout=1):
+        raise HTTPException(409, "浏览器正被其它任务占用，请稍后再登录")
+    try:
+        release_current()
+        session = get_session(account, headless=False)
+        from .workers_py.login_flow import login_account
+        result = login_account(session, ebpid, timeout=300)
+        release_current()
+        return {"ok": bool(result.get("ok")), "account": account, **result}
+    except Exception as e:
+        raise HTTPException(500, "登录流程失败：" + str(e).splitlines()[0][:200])
+    finally:
+        _BROWSER_BUSY.release()
+
+
+class QuotaRefreshBody(BaseModel):
+    account: Optional[str] = None
+
+
+@app.post("/api/quota/refresh")
+def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
+    """按需实时读取某个账号的罗盘额度（只读，不扣 preview 额度）。
+
+    - preview（视频地址 200/天）：导航到罗盘榜单页读取“今日剩余可预览视频数量”，不打开详情、不调 entity_by_ref。
+    """
+    if not _BROWSER_BUSY.acquire(timeout=1):
+        raise HTTPException(409, "浏览器正被其它任务占用，请稍后再刷新")
+    try:
+        from . import chrome_profiles as profiles
+        from .browser import session_factory
+        from .browser import compass_identity, compass_accounts
+        account = (body.account if body else None) or (
+            profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
+        if not profiles.profile_exists(account):
+            raise HTTPException(400, f"未知账号 {account}")
+        session = session_factory.get_session(account, prefer_attach=False)
+        ident = {}
+        try:
+            ident = compass_identity.resolve_compass_identity(session, force=True)
+        except Exception:
+            ident = {}
+        remaining = compass_accounts.read_preview_remaining(session)
+        source = "page" if remaining is not None else "unavailable"
+        # 页面不再展示额度时，用“今天已换过的 ref”零消耗读取 remaining_cnt（同 ref 不重复扣）
+        if remaining is None:
+            try:
+                since = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+                ref = storage.latest_video_ref(account, since)
+                if ref:
+                    jj = session.fetch_json(
+                        "/compass_api/shop/common/market/entity_by_ref",
+                        method="POST", body={"ref": ref, "access_type": 1},
+                        headers={"content-type": "application/json"}, timeout=20000,
+                    )
+                    r2 = jj.get("remaining_cnt") if isinstance(jj, dict) else None
+                    if isinstance(r2, (int, float)):
+                        remaining = int(r2)
+                        source = "entity_ref"
+            except Exception:
+                pass
+        key = None
+        if ident.get("ok") and ident.get("shop_id"):
+            key = "shop:" + str(ident["shop_id"])
+        if not key:
+            key = compass_identity.identity_key(account) or account
+        if remaining is not None:
+            storage.record_quota(key, int(remaining), kind="preview",
+                                 note=f"live refresh account={account}")
+        observed_at = int(time.time())
+        msg = "" if remaining is not None else "页面未解析到额度文本，请确认该 profile 已登录罗盘"
+        if remaining is None:
+            meta = storage.latest_quota_meta(key, kind="preview") or {}
+            ledger_remaining = meta.get("remaining")
+            if ledger_remaining is not None:
+                remaining = ledger_remaining
+                source = "ledger"
+                observed_at = int(meta.get("observed_at") or observed_at)
+                msg = "罗盘页面已不展示额度，返回最近一次观测值"
+        return {
+            "ok": remaining is not None,
+            "account": account,
+            "quota_key": key,
+            "shop_id": ident.get("shop_id"),
+            "shop_name": ident.get("shop_name"),
+            "preview_remaining": remaining,
+            "observed_at": observed_at,
+            "source": source,
+            "message": msg,
+        }
+    finally:
+        _BROWSER_BUSY.release()
+
+
+@app.get("/api/quota")
+def api_quota():
+    """罗盘额度视图：以 profile 为主体（accounts[]）+ 按店铺聚合的额度池（pools[]）。
+
+    额度和键统一走 compass_identity.identity_key()（shop:<id>）；同店铺 profile 共享同一池。
+    保留旧字段（login_name / remaining / history）以兼容旧前端。不返回任何 cookie/token。
+    """
+    from .browser.compass_accounts import build_profile_views
+    alias = config.QUOTA_LOGIN_NAME
+    views = build_profile_views()
+    accounts = [v.to_dict() for v in views]
+
+    pools_map: Dict[str, dict] = {}
+    for v in views:
+        if not v.quota_key:
+            continue
+        p = pools_map.get(v.quota_key)
+        if p is None:
+            p = {
+                "quota_key": v.quota_key,
+                "shop_id": v.shop_id,
+                "shop_name": v.shop_name,
+                "profiles": [],
+                "preview_remaining": v.preview_remaining,
+                "detail_remaining": None,
+                "last_observed_at": v.last_observed_at,
+                "source": v.quota_source,
+            }
+            pools_map[v.quota_key] = p
+        p["profiles"].append(v.profile)
+        if v.preview_remaining is not None:
+            p["preview_remaining"] = v.preview_remaining
+        if v.last_observed_at is not None:
+            p["last_observed_at"] = max(p["last_observed_at"] or 0, v.last_observed_at)
+        if v.quota_source:
+            p["source"] = v.quota_source
+    pools = list(pools_map.values())
+
+    # 兼容旧字段：优先默认账号的店铺额度，其次首池
+    legacy_key = None
+    if views:
+        legacy_key = views[0].quota_key
+    if not legacy_key and pools:
+        legacy_key = pools[0]["quota_key"]
+    legacy_remaining = storage.latest_quota(alias, kind="preview")
+    if legacy_remaining is None and legacy_key:
+        legacy_remaining = storage.latest_quota(legacy_key, kind="preview")
+
+    return {
+        "accounts": accounts,
+        "pools": pools,
+        "daily_limit": config.VIDEOS_MAX_PER_TASK,
+        "auto_switch": bool(getattr(config, "AUTO_SWITCH_COMPASS", True)),
+        # 兼容旧字段
+        "login_name": alias,
+        "remaining": legacy_remaining,
+        "history": storage.quota_history(alias),
+        "note": "额度按罗盘登录店铺计算（同一店铺多 profile 共享一份额度）。"
+                "视频地址每换一个不同视频扣 1。",
+    }
+
+
+class CleanupBody(BaseModel):
+    dry_run: bool = False
+
+
+@app.post("/api/identities/cleanup")
+def api_identities_cleanup(body: Optional[CleanupBody] = None):
+    """清理陈旧罗盘身份（安全边界：仅 data/ 内的 compass_identities.json 与 login_check_*.json）。
+
+    - 删除 compass_identities.json 中不存在对应 Local State profile 的键；
+    - 删除 data/login_check_<profile>.json 中没有对应 profile 的孤儿文件；
+    - 不删除 Chrome profile 目录、Cookies、数据库、已下载视频；dry_run=true 只返回清单。
+    """
+    from .browser.compass_accounts import cleanup_stale_identities
+    dry = bool(body.dry_run) if body is not None else False
+    try:
+        res = cleanup_stale_identities(dry_run=dry)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, "清理失败：" + str(e).splitlines()[0][:200])
+    return {"ok": not bool(res.error), **res.to_dict()}
+
+
+@app.get("/api/pool")
+def api_pool():
+    """账号池：每账号一个独立端口 + user-data-dir；usable=该端口已有 Chrome 在跑。"""
+    from .browser import pool
+    rows = pool.load_accounts()
+    try:
+        usable = {a.get("name") for a in pool.usable_accounts()}
+    except Exception:
+        usable = set()
+    return {
+        "accounts": [dict(a, usable=(a.get("name") in usable)) for a in rows],
+        "multi_enabled": bool(getattr(config, "ALLOW_MULTI_ACCOUNT", False)),
+        "file": str(getattr(config, "MULTI_ACCOUNTS_FILE", "")),
+    }
+
+
+@app.post("/api/pool")
+def api_pool_save(body: dict):
+    """保存账号池。body: {"accounts":[{"name","port","user_data_dir","enabled"}]}"""
+    from .browser import pool
+    rows = body.get("accounts") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        raise HTTPException(400, "accounts 必须是数组")
+    pool.save_accounts(rows)
+    return {"ok": True, "accounts": pool.load_accounts()}
+
+
+@app.get("/api/instances")
+def api_instances():
+    """多开实例（每个=独立 Chrome：独立端口+独立 user-data-dir）。
+
+    附带该实例的等待登录状态与最近一次抓取摘要（cookie 数量/登录用户/店铺），
+    **不返回 cookie 值**（完整内容只落盘在 data/instance_sessions/）。
+    """
+    from . import instances, instance_sessions
+    rows = instances.list_instances()
+    for r in rows:
+        name = str(r.get("name"))
+        r["login"] = instance_sessions.get_state(name)
+        r["session"] = instance_sessions.session_summary(name)
+    return {"instances": rows,
+            "multi_enabled": bool(getattr(config, "ALLOW_MULTI_ACCOUNT", False))}
+
+
+@app.post("/api/instances/{name}/wait-login")
+def api_instance_wait_login(name: str, body: Optional[dict] = None):
+    """打开实例 Chrome 并等待用户登录；登录成功后自动抓取 cookie/店铺信息落盘。
+
+    立即返回，前端轮询 /api/instances/{name}/login-status 查看进度。
+    """
+    from . import instance_sessions
+    try:
+        timeout = int((body or {}).get("timeout") or 600)
+    except Exception:
+        timeout = 600
+    timeout = max(60, min(3600, timeout))
+    try:
+        return instance_sessions.start_wait_login(name, timeout=timeout)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/instances/{name}/login-status")
+def api_instance_login_status(name: str):
+    from . import instance_sessions
+    try:
+        instance_sessions._row(name)  # noqa: SLF001 - 复用存在性校验
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return {"name": name,
+            "state": instance_sessions.get_state(name),
+            "session": instance_sessions.session_summary(name)}
+
+
+@app.post("/api/instances/{name}/capture")
+def api_instance_capture(name: str, body: Optional[dict] = None):
+    """立即抓取一次（不等待）：cookie + localStorage + 登录用户 + 罗盘店铺。
+
+    若实例 Chrome 未启动，默认会先启动（launch=true）。只读，不改登录态。
+    """
+    from . import instance_sessions
+    launch = bool((body or {}).get("launch", True))
+    try:
+        summ = instance_sessions.capture_instance(name, launch=launch, navigate=True)
+        return {"ok": True, "session": summ}
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    except Exception as e:
+        raise HTTPException(500, "抓取失败：" + str(e).splitlines()[0][:200])
+
+
+@app.post("/api/instances/{name}/stop-wait")
+def api_instance_stop_wait(name: str):
+    from . import instance_sessions
+    return instance_sessions.stop_wait_login(name)
+
+
+
+@app.post("/api/instances")
+def api_instance_create(body: dict):
+    from . import instances
+    try:
+        r = instances.create_instance(body.get("name"), body.get("port"), body.get("user_data_dir"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, **r}
+
+
+@app.post("/api/instances/{name}")
+def api_instance_update(name: str, body: dict):
+    from . import instances
+    try:
+        r = instances.update_instance(name, new_name=body.get("new_name"),
+                                      port=body.get("port"), enabled=body.get("enabled"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, **r}
+
+
+@app.delete("/api/instances/{name}")
+def api_instance_delete(name: str, delete_dir: bool = False):
+    from . import instances
+    try:
+        r = instances.delete_instance(name, delete_dir=delete_dir)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return {"ok": True, **r}
+
+
+@app.post("/api/instances/{name}/launch")
+def api_instance_launch(name: str):
+    from . import instances
+    try:
+        return instances.launch_instance(name)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/login-check")
+def api_login_check(account: Optional[str] = None):
+    """检测指定 profile 在 DrissionPage 会话里千川、罗盘是否都已登录（起浏览器真访问，准确）。"""
+    from .workers_py.check_login import check_login
+    from . import chrome_profiles as profiles
+    account = account or (profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
+    if not profiles.profile_exists(account):
+        raise HTTPException(404, f"账号 {account} 不存在")
+    out_json = str((config.DATA_DIR / f"login_check_{account}.json").resolve())
+    try:
+        session = _get_session(account)
+        with _BROWSER_BUSY:
+            ebpid = _ebpid_for(session)
+            detail = check_login(session, ebpid, out_json)
+            # 动态识别罗盘登录主体（店铺），供额度归属使用
+            try:
+                from .browser.compass_identity import resolve_compass_identity, save_identity
+                ident = resolve_compass_identity(session, force=True)
+                save_identity(account, ident)
+                detail["identity"] = ident
+            except Exception:
+                pass
+        ok = bool(detail.get("qianchuan", {}).get("ok") and detail.get("compass", {}).get("ok"))
+        return {"ok": ok, "account": account, **detail}
+    except Exception as e:
+        raise HTTPException(500, "登录检测失败：" + str(e).splitlines()[0][:200])
+
+
+@app.get("/api/env/verify")
+def api_env_verify(account: Optional[str] = None):
+    """一键验证当前环境/账号：Chrome、profile、千川、罗盘店铺、额度。
+
+    只读为主（会导航读取页面，不消耗视频地址额度）；任何未知值返回 None/空，
+    不补默认账号、不编造店铺或额度。验证通过后再允许执行后续一键流程。
+    """
+    with _JOBS_LOCK:
+        running = [tid for tid, j in _JOBS.items() if j and j.get("running")]
+    if running:
+        raise HTTPException(409, "有任务正在执行，请等待完成后再验证环境")
+
+    from . import chrome_profiles as profiles
+    from .browser.session_factory import current_live_profile
+    rows = profiles.list_profiles()
+    if not rows:
+        return {
+            "ok": False, "account": account or "", "profiles": [],
+            "error": "Chrome Local State 中没有读取到任何 profile；请先启动 Chrome 并登录",
+            "checks": [], "checked_at": int(time.time()),
+        }
+    chosen = (account or "").strip() or _default_profile_name(
+        [r.get("name") for r in rows]) or ""
+    if not chosen or not profiles.profile_exists(chosen):
+        raise HTTPException(404, f"账号/Profile {chosen or '(空)'} 不存在")
+
+    checks: list[dict] = []
+    errors: list[str] = []
+    qianchuan = {"ok": False, "user": ""}
+    compass = {"ok": False, "shop_id": None, "shop_name": None}
+    quota = {"remaining": None, "source": "unknown"}
+
+    def _chk(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            errors.append(f"{name}: {detail or '未通过'}")
+
+    try:
+        session = _get_session(chosen)
+        with _BROWSER_BUSY:
+            from .workers_py.check_login import probe_login, check_login
+            probe = probe_login(session)
+            ebpid = _ebpid_for(session)
+            detail = {}
+            if ebpid:
+                out_json = str((config.DATA_DIR / f"login_check_{chosen}.json").resolve())
+                try:
+                    detail = check_login(session, ebpid, out_json) or {}
+                except Exception as e:  # noqa: BLE001
+                    detail = {"error": str(e)[:200]}
+            qc = (detail.get("qianchuan") or {})
+            cp = (detail.get("compass") or {})
+            qianchuan = {
+                "ok": bool(qc.get("ok") or probe.get("qianchuan")),
+                "user": str(qc.get("user") or ""),
+            }
+            compass["ok"] = bool(cp.get("ok") or probe.get("compass"))
+
+            from .browser.compass_identity import resolve_compass_identity, save_identity
+            try:
+                ident = resolve_compass_identity(session, force=True)
+                save_identity(chosen, ident)
+                compass["shop_id"] = ident.get("shop_id")
+                compass["shop_name"] = ident.get("shop_name")
+                compass["ok"] = bool(compass["ok"] or ident.get("ok"))
+            except Exception as e:  # noqa: BLE001
+                errors.append("罗盘身份: " + str(e)[:160])
+
+            try:
+                from .browser.compass_accounts import read_preview_remaining
+                remaining = read_preview_remaining(session)
+                quota = {"remaining": remaining,
+                         "source": ("page" if remaining is not None else "unknown")}
+            except Exception as e:  # noqa: BLE001
+                errors.append("额度读取: " + str(e)[:160])
+    except Exception as e:  # noqa: BLE001
+        errors.append("Chrome/会话: " + str(e).splitlines()[0][:200])
+
+    # 罗盘与千川账号隔离：若当前巨量账号没有罗盘登录态，从人工分类为「罗盘」的账号里找可用店铺。
+    if not (compass.get("ok") and (compass.get("shop_id") or compass.get("shop_name"))):
+        try:
+            from .browser.compass_accounts import build_profile_views
+            views = {v.profile: v for v in build_profile_views()}
+            classes = _load_account_classes()
+            compass_names = [p for p, c in classes.items() if c == "compass"]
+            for pname in compass_names:
+                v = views.get(pname)
+                if v and v.compass_logged_in and (v.shop_id or v.shop_name):
+                    compass = {
+                        "ok": True,
+                        "shop_id": v.shop_id,
+                        "shop_name": v.shop_name,
+                        "profile": pname,
+                    }
+                    break
+        except Exception as e:  # noqa: BLE001
+            errors.append("罗盘账号检查: " + str(e)[:160])
+
+    current = current_live_profile() or ""
+    _chk("Chrome 会话", bool(current or chosen), f"当前 profile: {current or chosen}")
+    qc_detail = qianchuan.get("user") or ""
+    if not qianchuan.get("ok"):
+        qc_detail = f"未登录或未读取到用户（请在 Chrome 9223 的「{chosen}」窗口完成千川登录）"
+    _chk("千川登录", bool(qianchuan.get("ok")), qc_detail)
+    if compass.get("ok"):
+        cp_name = compass.get("profile") or chosen
+        cp_shop = compass.get("shop_name") or compass.get("shop_id") or ""
+        _chk("罗盘登录", True, f"{cp_name} · {cp_shop}".strip(" ·"))
+    else:
+        _chk("罗盘登录", False, "未找到可用罗盘账号（请在「账号分配」把已登录罗盘的用户设为「罗盘」）")
+    if compass.get("shop_id") or compass.get("shop_name"):
+        _chk("罗盘店铺", True, f"{compass.get('shop_name') or ''} {compass.get('shop_id') or ''}".strip())
+    else:
+        _chk("罗盘店铺", False, "未从罗盘账号读取到店铺（请确认罗盘账号已登录并识别到店铺）")
+    if quota.get("remaining") is not None:
+        _chk("视频地址额度", True, f"剩余 {quota['remaining']}（{quota.get('source')}）")
+    else:
+        checks.append({"name": "视频地址额度", "ok": False,
+                       "detail": "页面未展示或未读取到，未知（不虚构）"})
+
+    ok = bool(qianchuan.get("ok") and compass.get("ok")
+              and (compass.get("shop_id") or compass.get("shop_name")))
+    return {
+        "ok": ok,
+        "account": chosen,
+        "compass_account": compass.get("profile") or "",
+        "current_profile": current,
+        "profiles": [{"name": r.get("name"), "display_name": r.get("display_name"),
+                      "last_used": bool(r.get("last_used"))} for r in rows],
+        "qianchuan": qianchuan,
+        "compass": compass,
+        "quota": quota,
+        "checks": checks,
+        "errors": errors,
+        "checked_at": int(time.time()),
+    }
+
+
+@app.get("/api/env/verify-all")
+def api_env_verify_all(restore: bool = True):
+    """逐个进入 Chrome 的每个 profile，读取真实登录/店铺/额度。
+
+    这是“每个个人资料都进去看一下”的完整预检：会串行切换 profile（切换后会重新识别
+    罗盘店铺）；未登录的 profile 只记录未通过，不猜测、不补默认账号。验证结束后尽量
+    恢复到验证前的 profile。耗时取决于 profile 数量，期间不允许其它任务执行。
+    """
+    with _JOBS_LOCK:
+        running = [tid for tid, j in _JOBS.items() if j and j.get("running")]
+    if running:
+        raise HTTPException(409, "有任务正在执行，请等待完成后再验证全部账号")
+
+    from . import chrome_profiles as profiles
+    from .browser.session_factory import current_live_profile, switch_to_profile
+    from .workers_py.check_login import probe_login
+    from .browser.compass_identity import get_identity
+    from .browser.compass_accounts import read_preview_remaining
+
+    rows = profiles.list_profiles()
+    if not rows:
+        return {"ok": False, "profiles": [], "results": [],
+                "error": "Chrome Local State 中没有读取到任何 profile",
+                "checked_at": int(time.time())}
+    original = current_live_profile() or ""
+    results: list[dict] = []
+    with _BROWSER_BUSY:
+        for row in rows:
+            name = str(row.get("name") or "")
+            if not name:
+                continue
+            item = {
+                "profile": name, "display_name": row.get("display_name") or name,
+                "qianchuan": {"ok": False, "user": ""},
+                "compass": {"ok": False, "shop_id": None, "shop_name": None},
+                "quota": {"remaining": None, "source": "unknown"},
+                "fetch_ok": False, "download_ok": False, "ok": False, "error": "",
+            }
+            try:
+                session = switch_to_profile(name)
+                probe = probe_login(session)
+                item["qianchuan"] = {"ok": bool(probe.get("qianchuan")), "user": ""}
+                ident = get_identity(name) or {}
+                item["compass"] = {
+                    "ok": bool(ident.get("ok")),
+                    "shop_id": ident.get("shop_id"),
+                    "shop_name": ident.get("shop_name"),
+                }
+                if ident.get("ok"):
+                    remaining = read_preview_remaining(session)
+                    item["quota"] = {
+                        "remaining": remaining,
+                        "source": ("page" if remaining is not None else "unknown"),
+                    }
+                item["fetch_ok"] = bool(item["qianchuan"]["ok"])
+                item["download_ok"] = bool(item["compass"]["ok"]
+                                           and (item["compass"]["shop_id"] or item["compass"]["shop_name"]))
+                item["ok"] = bool(item["fetch_ok"] and item["download_ok"])
+            except Exception as e:  # noqa: BLE001
+                item["error"] = str(e).splitlines()[0][:200]
+            results.append(item)
+
+    if restore and original:
+        try:
+            switch_to_profile(original)
+        except Exception:
+            pass
+
+    reliable = [r for r in results if r.get("ok") and r.get("quota", {}).get("remaining") is not None]
+    best = reliable[0] if reliable else next((r for r in results if r.get("ok")), None)
+    return {
+        "ok": any(r.get("ok") for r in results),
+        "best_account": (best or {}).get("profile"),
+        "current_profile": current_live_profile() or original,
+        "profiles": [{"name": r.get("name"), "display_name": r.get("display_name"),
+                      "last_used": bool(r.get("last_used"))} for r in rows],
+        "results": results,
+        "checked_at": int(time.time()),
+    }
+
+
+# ---------------- 任务 ----------------
+@app.get("/api/tasks")
+def api_list_tasks(limit: int = 200):
+    """任务列表（默认最近 200 条，支持 limit 查询用于任务批量清理）。"""
+    n = max(1, min(int(limit or 200), 1000))
+    return storage.list_tasks(n)
+
+
+# 回传结果状态 → 「子账号」视图计数桶（uploaded/skipped/rejected_spec/failed/pending）。
+# skipped_ambiguous = 历史视频子账号归属不明而被跳过，与「跳过已存在」同为未回传，合并计为 skipped。
+_UPLOAD_STATUS_BUCKET = {
+    "uploaded": "uploaded",
+    "skipped_already_present": "skipped",
+    "skipped_ambiguous": "skipped",
+    "rejected_spec": "rejected_spec",
+    "failed": "failed",
+    "planned": "pending",
+}
+
+
+def _advertiser_summary(task_id: str, job: Optional[dict],
+                        video_stats: Optional[List[dict]] = None) -> List[dict]:
+    """「子账号」视图聚合（任务详情透出；不新增接口，前端只渲染不再二次计算）。
+
+    数据来源全部是已有数据，算法只在这里写一次：
+    - plans 表：每个子账号的计划数（按 ad_id 去重）
+    - products 表：子账号名称 / 商品名称（历史任务可能没有名称，前端回退显示 ID）
+    - videos 表：`storage.video_stats_by_advertiser` 的「子账号 → 商品 → 视频数」
+    - job.upload.results：回传状态计数（uploaded/skipped/rejected_spec/failed/planned）
+
+    归属不明的数据（advertiser_id 为空）单独成一行，不并入其它子账号，避免串户。
+    排序：计划数倒序 → 视频数倒序 → 子账号 ID。
+    """
+    names: Dict[str, str] = {}
+    plan_ads: Dict[str, set] = {}
+    product_names: Dict[str, str] = {}
+    for p in storage.list_product_advertisers(task_id):
+        pid = str(p.get("product_id") or "")
+        adv = str(p.get("advertiser_id") or "")
+        if pid and p.get("product_name"):
+            product_names.setdefault(pid, str(p.get("product_name") or ""))
+        if adv and str(p.get("advertiser_name") or ""):
+            names.setdefault(adv, str(p.get("advertiser_name") or ""))
+    for pl in storage.list_plans(task_id):
+        adv = str(pl.get("advertiser_id") or "")
+        ad_id = str(pl.get("ad_id") or "")
+        if ad_id:
+            plan_ads.setdefault(adv, set()).add(ad_id)
+        if adv and str(pl.get("advertiser_name") or ""):
+            names.setdefault(adv, str(pl.get("advertiser_name") or ""))
+
+    rows: Dict[str, dict] = {}
+
+    def _adv(adv: str) -> dict:
+        """按子账号取（或建）汇总行；同一子账号的全部明细都累加到这一行。"""
+        item = rows.get(adv)
+        if item is None:
+            item = {"advertiser_id": adv, "advertiser_name": names.get(adv, ""),
+                    "plan_count": 0, "product_count": 0, "video_count": 0, "video_bytes": 0,
+                    "uploaded": 0, "skipped": 0, "rejected_spec": 0, "failed": 0,
+                    "pending": 0, "products": {}}
+            rows[adv] = item
+        return item
+
+    def _prod(item: dict, pid: str) -> dict:
+        """按商品取（或建）该子账号下的商品小计行。"""
+        prods = item["products"]
+        p = prods.get(pid)
+        if p is None:
+            p = {"product_id": pid, "product_name": product_names.get(pid, ""),
+                 "video_count": 0, "video_bytes": 0, "uploaded": 0, "skipped": 0,
+                 "rejected_spec": 0, "failed": 0, "pending": 0}
+            prods[pid] = p
+        return p
+
+    # 取数商品先全部建档，保证「每个商品ID」都出现在子账号视图里（即使还没下载视频）
+    for p in storage.list_product_advertisers(task_id):
+        pid = str(p.get("product_id") or "")
+        adv = str(p.get("advertiser_id") or "")
+        if not pid:
+            continue
+        item = _adv(adv)
+        if not item["advertiser_name"] and str(p.get("advertiser_name") or ""):
+            item["advertiser_name"] = str(p.get("advertiser_name") or "")
+        _prod(item, pid)
+
+    for adv, ids in plan_ads.items():
+        _adv(adv)["plan_count"] = len(ids)
+
+    for v in (video_stats if video_stats is not None
+              else storage.video_stats_by_advertiser(task_id)):
+        adv = str(v.get("advertiser_id") or "")
+        pid = str(v.get("product_id") or "")
+        item = _adv(adv)
+        if not item["advertiser_name"] and v.get("advertiser_name"):
+            item["advertiser_name"] = str(v.get("advertiser_name") or "")
+        n = int(v.get("video_count") or 0)
+        b = int(v.get("video_bytes") or 0)
+        item["video_count"] += n
+        item["video_bytes"] += b
+        if pid:
+            p = _prod(item, pid)
+            p["video_count"] += n
+            p["video_bytes"] += b
+
+    # 回传状态计数：job 结果 + materials 持久化状态合并去重（服务重启后仍准确）
+    seen_up: Set[Tuple[str, str, str, str, str]] = set()
+
+    def _count_upload(adv: str, pid: str, ad_id: str, video_id: str,
+                      file_name: str, status: str) -> None:
+        bucket = _UPLOAD_STATUS_BUCKET.get(str(status or ""))
+        if not bucket:
+            return
+        vid = str(video_id or "") or os.path.splitext(os.path.basename(str(file_name or "")))[0]
+        key = (adv, pid, ad_id, vid, str(status or ""))
+        if key in seen_up:
+            return
+        seen_up.add(key)
+        item = _adv(adv)
+        item[bucket] += 1
+        if pid:
+            _prod(item, pid)[bucket] += 1
+
+    upload = (job or {}).get("upload") or {}
+    for r in upload.get("results") or []:
+        _count_upload(str(r.get("advertiser_id") or ""), str(r.get("product_id") or ""),
+                      str(r.get("ad_id") or ""), str(r.get("video_id") or ""),
+                      str(r.get("file") or ""), str(r.get("status") or ""))
+    for m in storage.list_materials(task_id):
+        _count_upload(str(m.get("advertiser_id") or ""), str(m.get("product_id") or ""),
+                      str(m.get("ad_id") or ""), str(m.get("video_id") or ""),
+                      str(m.get("file_path") or m.get("name") or ""),
+                      str(m.get("status") or ""))
+
+    out: List[dict] = []
+    for item in rows.values():
+        prods = sorted(item.pop("products").values(),
+                       key=lambda x: (-int(x["video_count"] or 0), -int(x["uploaded"] or 0),
+                                      x["product_id"]))
+        item["product_count"] = len(prods)
+        item["products"] = prods
+        out.append(item)
+    return sorted(out, key=lambda x: (-int(x["plan_count"] or 0), -int(x["video_count"] or 0),
+                                      x["advertiser_id"]))
+
+
+def _flow_status_badge(status: str) -> str:
+    s = str(status or "").lower()
+    if s in ("done", "complete", "uploaded", "verified"):
+        return "done"
+    if s in ("partial", "quota_limited", "planned"):
+        return "warn"
+    if s in ("failed",):
+        return "failed"
+    return "pending"
+
+
+def _build_product_flows(task_id: str) -> dict:
+    """任务详情「商品全流程」：每个商品ID一条，覆盖 取数→商品卡→下载→回传，并带全部视频。
+
+    业务口径：商品归属按取数映射 (advertiser_id, product_id)，不按罗盘店铺；
+    商品范围取 products / plans / downloads / compass_cards / videos / materials 的并集，
+    保证取数里每一个商品 ID 都会出现在前端，即使它还没有视频或回传记录。
+    """
+    adv_rows = storage.list_product_advertisers(task_id)
+    prod_rows = storage.list_products(task_id)
+    plans = storage.list_plans(task_id)
+    dl_rows = {str(d.get("product_id") or ""): d for d in storage.list_downloads(task_id)}
+    card_rows = {str(c.get("product_id") or ""): c for c in storage.list_compass_cards(task_id)}
+    videos = storage.list_videos(task_id)
+    materials = storage.list_materials(task_id)
+    job = _get_job(task_id) or {}
+    up_job = job.get("upload") or {}
+    up_results = list(up_job.get("results") or [])
+
+    flows: Dict[str, dict] = {}
+
+    def _ensure(pid: str) -> dict:
+        pid = str(pid or "")
+        item = flows.get(pid)
+        if item is None:
+            item = {
+                "product_id": pid,
+                "product_name": "",
+                "from_fetch": False,
+                "fetch": {"orders": 0, "cost": 0.0, "gmv": 0.0,
+                          "plan_count": 0, "with_orders_plan_count": 0,
+                          "account_count": 0},
+                "compass": None,
+                "_accounts": {},
+                "_videos": [],
+                "_mats": [],
+            }
+            flows[pid] = item
+        return item
+
+    def _account(item: dict, adv: str, name: str = "", account: str = "") -> dict:
+        adv = str(adv or "")
+        item["_accounts"].setdefault(adv, {
+            "advertiser_id": adv, "advertiser_name": str(name or ""),
+            "account": str(account or ""), "orders": 0, "cost": 0.0, "gmv": 0.0,
+            "plan_count": 0, "with_orders_plan_count": 0,
+            "video_count": 0, "video_bytes": 0,
+            "uploaded_video_count": 0, "failed_video_count": 0,
+        })
+        row = item["_accounts"][adv]
+        if name and not row["advertiser_name"]:
+            row["advertiser_name"] = str(name)
+        if account and not row["account"]:
+            row["account"] = str(account)
+        return row
+
+    # 1) 千川取数：账号 + 商品ID 映射（唯一业务归属来源）
+    for r in adv_rows:
+        pid = str(r.get("product_id") or "")
+        adv = str(r.get("advertiser_id") or "")
+        if not pid:
+            continue
+        item = _ensure(pid)
+        item["from_fetch"] = True
+        if not item["product_name"] and r.get("product_name"):
+            item["product_name"] = str(r.get("product_name") or "")
+        acc = _account(item, adv, str(r.get("advertiser_name") or ""), str(r.get("account") or ""))
+        acc["orders"] += int(r.get("orders") or 0)
+        acc["cost"] += float(r.get("cost") or 0)
+        acc["gmv"] += float(r.get("gmv") or 0)
+    for r in prod_rows:
+        pid = str(r.get("product_id") or "")
+        if not pid:
+            continue
+        item = _ensure(pid)
+        item["from_fetch"] = True
+        if not item["product_name"] and r.get("product_name"):
+            item["product_name"] = str(r.get("product_name") or "")
+
+    # 2) 下载/商品卡/视频/回传：这些阶段出现过的商品也纳入（如历史任务）
+    #    注意：只把「取数商品 products」和「已有下载/视频/回传/商品卡产物的商品」作为范围，
+    #    不把仅出现在多商品计划详情里、从未有出单/下载记录的附带商品混入全流程列表。
+    for pid in list(dl_rows.keys()) + list(card_rows.keys()):
+        if pid:
+            _ensure(pid)
+    for v in videos:
+        pid = str(v.get("product_id") or "")
+        if not pid:
+            continue
+        item = _ensure(pid)
+        if v.get("advertiser_id"):
+            _account(item, str(v.get("advertiser_id") or ""), str(v.get("advertiser_name") or ""))
+    for m in materials:
+        pid = str(m.get("product_id") or "")
+        if not pid:
+            continue
+        item = _ensure(pid)
+        if m.get("advertiser_id"):
+            _account(item, str(m.get("advertiser_id") or ""))
+
+    # 3) 计划明细：仅为范围内的商品统计计划数 / 有单计划数
+    for pl in plans:
+        pid = str(pl.get("product_id") or "")
+        adv = str(pl.get("advertiser_id") or "")
+        if not pid or pid not in flows:
+            continue
+        item = flows[pid]
+        if not item["product_name"] and pl.get("product_name"):
+            item["product_name"] = str(pl.get("product_name") or "")
+        acc = _account(item, adv, str(pl.get("advertiser_name") or ""))
+        acc["plan_count"] += 1
+        if int(pl.get("orders") or 0) > 0:
+            acc["with_orders_plan_count"] += 1
+
+    # 4) 明细挂载：视频/回传记录（不重复建档）
+    for m in materials:
+        pid = str(m.get("product_id") or "")
+        if pid and pid in flows:
+            flows[pid]["_mats"].append(m)
+    for v in videos:
+        pid = str(v.get("product_id") or "")
+        if pid and pid in flows:
+            flows[pid]["_videos"].append(v)
+
+    # 回传任务结果索引：按 (账号, 商品, 视频ID/文件名) 定位每条视频状态
+    # 另保留「无视频定位信息」的商品级失败（如未搜索到计划/未找到子账号），用于追溯
+    up_by_key: Dict[Tuple[str, str, str], list] = {}
+    up_generic: Dict[Tuple[str, str], list] = {}
+    for r in up_results:
+        adv = str(r.get("advertiser_id") or "")
+        pid = str(r.get("product_id") or "")
+        keys = []
+        if r.get("video_id"):
+            keys.append(str(r.get("video_id")))
+        for k in (r.get("file"), os.path.basename(str(r.get("file") or ""))):
+            if k and str(k) not in keys:
+                keys.append(str(k))
+        if not keys:
+            up_generic.setdefault((adv, pid), []).append(r)
+        for vk in keys:
+            up_by_key.setdefault((adv, pid, vk), []).append(r)
+
+    mat_by_key: Dict[Tuple[str, str, str], list] = {}
+    for m in materials:
+        adv = str(m.get("advertiser_id") or "")
+        pid = str(m.get("product_id") or "")
+        for vk in (str(m.get("video_id") or ""), os.path.basename(str(m.get("file_path") or ""))):
+            if vk:
+                mat_by_key.setdefault((adv, pid, vk), []).append(m)
+
+    for pid, item in flows.items():
+        # 账号列表：取数账号 + 视频/回传/计划里出现的账号（历史数据可能存在额外账号）
+        for v in item["_videos"]:
+            if v.get("advertiser_id"):
+                _account(item, str(v.get("advertiser_id") or ""), str(v.get("advertiser_name") or ""))
+        # 没有账号归属的历史视频：商品仅一个账号时可归该账号展示
+        known_advs = [a for a in item["_accounts"].keys() if a]
+        if len(known_advs) == 1:
+            _account(item, known_advs[0])
+
+        # 视频明细（全部，带预览 URL / 文件存在性 / 回传状态）
+        for v in item["_videos"]:
+            adv = str(v.get("advertiser_id") or "")
+            if not adv and len(known_advs) == 1:
+                adv = known_advs[0]
+            vid = str(v.get("video_id") or "")
+            fp = str(v.get("file_path") or "")
+            base = os.path.basename(fp)
+            ms = list(mat_by_key.get((adv, pid, vid), [])) + list(mat_by_key.get((adv, pid, base), []))
+            rs = (list(up_by_key.get((adv, pid, vid), [])) + list(up_by_key.get((adv, pid, base), []))
+                  + list(up_generic.get((adv, pid), [])))
+            sts = [str(m.get("status") or "") for m in ms] + [str(r.get("status") or "") for r in rs]
+            # 状态优先级：已上传 > 规格不符/失败（需关注）> 已存在跳过 > 仅规划 > 待处理。
+            # 成功态（uploaded/verified/skipped_already_present）在后续执行中不再处理。
+            if any(x in ("uploaded", "verified") for x in sts):
+                ustate = "uploaded"
+            elif any(x == "rejected_spec" for x in sts):
+                ustate = "rejected_spec"
+            elif any(x == "failed" for x in sts):
+                ustate = "failed"
+            elif any(x in ("skipped_already_present", "skipped") for x in sts):
+                ustate = "skipped_already_present"
+            elif any(x in ("planned", "dry_run") for x in sts):
+                ustate = "planned"
+            else:
+                ustate = "pending"
+            upload_msg = next((str(x.get("message") or "") for x in (ms + rs)
+                               if str(x.get("status") or "") in (ustate, "rejected_spec", "failed")
+                               and x.get("message")), "")
+            if not upload_msg:
+                upload_msg = next((str(x.get("message") or "") for x in (ms + rs) if x.get("message")), "")
+            upload_msg = str(upload_msg or "")
+            rec_id = int(v.get("id") or 0)
+            video_item = {
+                "id": rec_id,
+                "video_id": vid,
+                "author": str(v.get("author") or ""),
+                "product_id": pid,
+                "file_path": fp,
+                "file_size": int(v.get("file_size") or 0),
+                "duration": v.get("duration"),
+                "watch_cnt": v.get("watch_cnt"),
+                "created_at": v.get("created_at"),
+                "account": str(v.get("account") or ""),
+                "advertiser_id": adv,
+                "advertiser_name": str(v.get("advertiser_name") or
+                                       (item["_accounts"].get(adv) or {}).get("advertiser_name") or ""),
+                "file_exists": bool(fp and os.path.exists(fp)),
+                "preview_url": f"/api/tasks/{task_id}/videos/record/{rec_id}/file",
+                # 已进入 videos 表即下载成功；后续下载自动跳过（成功数据不重复处理）
+                "download_status": "downloaded",
+                "upload_status": ustate,
+                "uploaded_ad_ids": sorted({str(m.get("ad_id") or "") for m in ms
+                                           if str(m.get("status") or "") in ("uploaded", "verified") and m.get("ad_id")}),
+                "upload_message": upload_msg,
+            }
+            item.setdefault("_video_items", []).append(video_item)
+            acc = _account(item, adv)
+            acc["video_count"] += 1
+            acc["video_bytes"] += video_item["file_size"]
+            if ustate == "uploaded":
+                acc["uploaded_video_count"] += 1
+            elif ustate in ("failed", "rejected_spec"):
+                acc["failed_video_count"] += 1
+
+        video_items = item.pop("_video_items", [])
+        # 账号汇总
+        accounts = []
+        for adv, acc in item["_accounts"].items():
+            accounts.append(acc)
+        accounts.sort(key=lambda x: (-int(x.get("orders") or 0), -int(x.get("video_count") or 0),
+                                      str(x.get("advertiser_id") or "")))
+
+        fetch_orders = sum(int(a.get("orders") or 0) for a in accounts)
+        fetch_cost = sum(float(a.get("cost") or 0) for a in accounts)
+        fetch_gmv = sum(float(a.get("gmv") or 0) for a in accounts)
+        plan_count = sum(int(a.get("plan_count") or 0) for a in accounts)
+        with_orders = sum(int(a.get("with_orders_plan_count") or 0) for a in accounts)
+
+        # 下载状态：优先 downloads.download_status，其次 status；有视频视为完成
+        dl = dl_rows.get(pid) or {}
+        dl_status = str(dl.get("download_status") or dl.get("status") or "").strip()
+        if not dl_status:
+            dl_status = "complete" if video_items else "pending"
+        if dl_status == "done" and dl.get("download_status"):
+            dl_status = str(dl.get("download_status"))
+        if dl_status in ("done",) and dl.get("download_status"):
+            dl_status = str(dl.get("download_status"))
+
+        n_vid = len(video_items)
+        uploaded_cnt = sum(1 for v in video_items if v["upload_status"] == "uploaded")
+        skipped_cnt = sum(1 for v in video_items if v["upload_status"] == "skipped_already_present")
+        rejected_cnt = sum(1 for v in video_items if v["upload_status"] == "rejected_spec")
+        failed_cnt = sum(1 for v in video_items if v["upload_status"] == "failed")
+        planned_cnt = sum(1 for v in video_items if v["upload_status"] == "planned")
+        pending_cnt = sum(1 for v in video_items if v["upload_status"] == "pending")
+        bad_cnt = rejected_cnt + failed_cnt
+        if n_vid == 0:
+            up_stage = "waiting"
+        elif uploaded_cnt + skipped_cnt >= n_vid and bad_cnt == 0:
+            up_stage = "done"
+        elif uploaded_cnt + skipped_cnt > 0:
+            up_stage = "partial"
+        elif bad_cnt > 0:
+            up_stage = "failed"
+        elif planned_cnt > 0:
+            up_stage = "planned"
+        else:
+            up_stage = "pending"
+
+        card = card_rows.get(pid)
+        compass_info = None
+        if card:
+            compass_info = {
+                "pay_cnt": card.get("pay_cnt"), "pay_amt": card.get("pay_amt"),
+                "pay_ucnt": card.get("pay_ucnt"), "show_ucnt": card.get("show_ucnt"),
+                "click_ucnt": card.get("click_ucnt"), "click_rate": card.get("click_rate"),
+                "detail_url": card.get("detail_url") or "",
+                "updated_at": card.get("updated_at"),
+            }
+
+        # 回传未成功/未搜索到记录（按商品汇总，方便前端追溯：未找到计划、未找到子账号、上传失败等）
+        issues = []
+        seen_issue = set()
+
+        def _adv_display_name(adv_id: str, fallback: str = "") -> str:
+            if fallback:
+                return fallback
+            if not adv_id:
+                return ""
+            return str((item["_accounts"].get(adv_id) or {}).get("advertiser_name") or "")
+
+        def _add_issue(adv_id: str, adv_name: str, ad_id: str, video_id: str,
+                       file_name: str, status: str, message: str) -> None:
+            st = str(status or "")
+            if not st or st in ("uploaded", "verified", "planned",
+                                "skipped_already_present", "skipped"):
+                return
+            vid = str(video_id or "") or os.path.splitext(os.path.basename(str(file_name or "")))[0]
+            ikey = (str(adv_id or ""), str(ad_id or ""), vid, st, str(message or ""))
+            if ikey in seen_issue:
+                return
+            seen_issue.add(ikey)
+            issues.append({
+                "advertiser_id": str(adv_id or ""),
+                "advertiser_name": _adv_display_name(str(adv_id or ""), str(adv_name or "")),
+                "ad_id": str(ad_id or ""),
+                "video_id": str(video_id or vid),
+                "file": str(file_name or ""),
+                "status": st,
+                "message": str(message or ""),
+            })
+
+        for r in up_results:
+            if str(r.get("product_id") or "") != pid:
+                continue
+            _add_issue(str(r.get("advertiser_id") or ""), str(r.get("advertiser_name") or ""),
+                       str(r.get("ad_id") or ""), str(r.get("video_id") or ""),
+                       str(r.get("file") or ""), str(r.get("status") or ""),
+                       str(r.get("message") or ""))
+        # 状态机制：materials 持久化的失败/规格不符也进入 issues（服务重启后仍展示）
+        for m in item["_mats"]:
+            _add_issue(str(m.get("advertiser_id") or ""), "",
+                       str(m.get("ad_id") or ""), str(m.get("video_id") or ""),
+                       os.path.basename(str(m.get("file_path") or m.get("name") or "")),
+                       str(m.get("status") or ""), str(m.get("message") or ""))
+
+        flow_state = {
+            "fetch": "done" if item["from_fetch"] else "empty",
+            "compass": "done" if compass_info else "empty",
+            "download": dl_status,
+            "upload": up_stage,
+        }
+        product_name = item["product_name"]
+        if not product_name:
+            for m in item["_mats"]:
+                if m.get("name"):
+                    product_name = ""
+                    break
+        dl_issues: List[dict] = []
+        try:
+            raw_dl_issues = dl.get("issues_json") or "[]"
+            arr_i = json.loads(raw_dl_issues) if raw_dl_issues else []
+            if isinstance(arr_i, list):
+                for it in arr_i:
+                    if not isinstance(it, dict):
+                        continue
+                    dl_issues.append({
+                        "video_id": str(it.get("video_id") or ""),
+                        "author": str(it.get("author") or ""),
+                        "status": str(it.get("status") or ""),
+                        "message": str(it.get("message") or ""),
+                    })
+        except Exception:  # noqa: BLE001
+            dl_issues = []
+        out_item = {
+            "product_id": pid,
+            "product_name": product_name or pid,
+            "from_fetch": item["from_fetch"],
+            "accounts": accounts,
+            "fetch": {
+                "orders": fetch_orders, "cost": round(fetch_cost, 4), "gmv": round(fetch_gmv, 4),
+                "plan_count": plan_count, "with_orders_plan_count": with_orders,
+                "account_count": len([a for a in accounts if a.get("advertiser_id")]),
+            },
+            "compass": compass_info,
+            "download": {
+                "status": dl_status,
+                "video_count": n_vid,
+                "video_bytes": sum(int(v.get("file_size") or 0) for v in video_items),
+                "target_videos": int(dl.get("target_videos") or 0),
+                "expected_videos": int(dl.get("expected_videos") or 0),
+                "downloaded_videos": int(dl.get("downloaded_videos") or n_vid),
+                "missing_videos": int(dl.get("missing_videos") or 0),
+                "message": str(dl.get("message") or ""),
+                "not_found": bool(n_vid == 0 and dl_status == "no_data"),
+                "issues": dl_issues,
+                "issues_count": len(dl_issues),
+                "updated_at": dl.get("updated_at") or 0,
+            },
+            "upload": {
+                "status": up_stage,
+                "video_total": n_vid,
+                "uploaded": uploaded_cnt,
+                "skipped": skipped_cnt,
+                "rejected_spec": rejected_cnt,
+                "failed": failed_cnt,
+                "planned": planned_cnt,
+                "pending": pending_cnt,
+                "materials_count": len(item["_mats"]),
+                "issues": issues,
+                "issues_count": len(issues),
+                "message": str((up_job or {}).get("message") or ""),
+            },
+            "videos": video_items,
+            "stages": flow_state,
+            "stage_badges": {k: _flow_status_badge(v) for k, v in flow_state.items()},
+        }
+        # 清理临时字段
+        item["_accounts"] = {}
+        flows[pid] = out_item
+
+    out = sorted(flows.values(), key=lambda x: (-int(x["fetch"]["orders"] or 0),
+                                                 -int(x["download"]["video_count"] or 0),
+                                                 str(x["product_id"])))
+    return {
+        "task_id": task_id,
+        "product_count": len(out),
+        "video_count": len(videos),
+        "products": out,
+    }
+
+
+@app.get("/api/tasks/{task_id}")
+def api_task(task_id: str):
+    t = storage.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "task not found")
+    job = _get_job(task_id)
+    adv_products = storage.video_stats_by_advertiser(task_id)
+    return {
+        "task": t,
+        "products": storage.list_products(task_id),
+        "downloads": storage.list_downloads(task_id),
+        "compass_cards": storage.list_compass_cards(task_id),
+        # 「子账号 → 商品 → 视频数」明细（任务详情透出；不新增接口）
+        "advertiser_products": adv_products,
+        # 「子账号」视图：计划数 / 视频数 / 回传各状态计数（后端算一次，前端只渲染）
+        "advertisers": _advertiser_summary(task_id, job, adv_products),
+        "job": job,
+    }
+
+
+@app.get("/api/tasks/{task_id}/product-flows")
+def api_product_flows(task_id: str):
+    """每个商品ID的全流程（取数→商品卡→下载→回传）及全部视频（带预览 URL）。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    return _build_product_flows(task_id)
+
+
+def _advertiser_name_map() -> Dict[str, str]:
+    """从取数落盘的账号映射（account_roster.json / org_accounts.json）读取 advertiser_id → 店铺名。"""
+    out: Dict[str, str] = {}
+    try:
+        rp = (config.DATA_DIR / "account_roster.json").resolve()
+        if rp.exists():
+            raw = json.loads(rp.read_text(encoding="utf-8"))
+            for row in (raw.get("accounts") or []) if isinstance(raw, dict) else []:
+                if isinstance(row, dict) and row.get("advertiser_id") and row.get("name"):
+                    out.setdefault(str(row["advertiser_id"]), str(row["name"]))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        op = (config.DATA_DIR / "org_accounts.json").resolve()
+        if op.exists():
+            raw = json.loads(op.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for aid, meta in raw.items():
+                    if isinstance(meta, dict) and meta.get("name"):
+                        out.setdefault(str(aid), str(meta.get("name")))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+@app.get("/api/tasks/{task_id}/pending-uploads")
+def api_pending_uploads(task_id: str):
+    """二维待上传视图：按店铺（千川子账号/广告户）× 商品展示待上传视频与预览地址。
+
+    只返回尚未成功上传的视频（pending/planned/failed/rejected_spec），已上传或已存在跳过的
+    不再出现，避免把全部数据平铺出来；店铺归属继承取数的 advertiser_id。
+    """
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    flows = _build_product_flows(task_id)
+    pending_states = {"pending", "planned", "failed", "rejected_spec"}
+    name_map = _advertiser_name_map()
+    shops: Dict[str, dict] = {}
+    for f in flows.get("products") or []:
+        pid = str(f.get("product_id") or "")
+        accounts = {str(a.get("advertiser_id") or ""): a for a in (f.get("accounts") or [])}
+        single = next(iter(accounts.items()), None) if len(accounts) == 1 else None
+        for v in f.get("videos") or []:
+            st = str(v.get("upload_status") or "")
+            if st not in pending_states:
+                continue
+            adv = str(v.get("advertiser_id") or "")
+            name = str(v.get("advertiser_name") or "")
+            if not adv and single:
+                adv = str(single[0] or "")
+                name = str((single[1] or {}).get("advertiser_name") or "")
+            acc_meta = accounts.get(adv) or {}
+            shop_name = (name or str(acc_meta.get("advertiser_name") or "")
+                         or name_map.get(adv) or adv or "未归属店铺")
+            key = adv or ("name:" + shop_name)
+            shop = shops.setdefault(key, {
+                "shop_id": adv, "shop_name": shop_name, "products": {}, "pending_count": 0,
+            })
+            if not shop["shop_name"] or shop["shop_name"] == "未归属店铺":
+                shop["shop_name"] = shop_name
+            prod = shop["products"].setdefault(pid, {
+                "product_id": pid,
+                "product_name": str(f.get("product_name") or pid),
+                "orders": int((f.get("fetch") or {}).get("orders") or 0),
+                "cost": float((f.get("fetch") or {}).get("cost") or 0),
+                "gmv": float((f.get("fetch") or {}).get("gmv") or 0),
+                "videos": [],
+            })
+            prod["videos"].append({
+                "id": v.get("id"),
+                "video_id": v.get("video_id"),
+                "author": v.get("author") or "",
+                "file_exists": bool(v.get("file_exists")),
+                "preview_url": v.get("preview_url") or "",
+                "upload_status": st,
+                "upload_message": v.get("upload_message") or "",
+                "uploaded_ad_ids": v.get("uploaded_ad_ids") or [],
+                "duration": v.get("duration"),
+                "file_size": v.get("file_size") or 0,
+                "account": v.get("account") or "",
+                "advertiser_id": adv,
+                "advertiser_name": name or shop_name,
+            })
+            shop["pending_count"] += 1
+    out_shops: List[dict] = []
+    for s in shops.values():
+        prods = list(s["products"].values())
+        prods.sort(key=lambda p: (-int(p.get("orders") or 0), str(p.get("product_id") or "")))
+        out_shops.append({
+            "shop_id": s["shop_id"],
+            "shop_name": s["shop_name"],
+            "product_count": len(prods),
+            "pending_count": s["pending_count"],
+            "products": prods,
+        })
+    out_shops.sort(key=lambda s: (-int(s["pending_count"]), str(s["shop_name"])))
+    return {
+        "task_id": task_id,
+        "shop_count": len(out_shops),
+        "product_count": sum(s["product_count"] for s in out_shops),
+        "pending_video_count": sum(s["pending_count"] for s in out_shops),
+        "shops": out_shops,
+    }
+
+
+@app.get("/api/tasks/{task_id}/plans")
+def api_task_plans(task_id: str):
+    """计划明细（含 ad_id / 商品ID / 整体成交订单数 / 净成交订单数）。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    return {"task_id": task_id, "plans": storage.list_plans(task_id)}
+
+
+@app.get("/api/tasks/{task_id}/materials")
+def api_task_materials(task_id: str):
+    """回传结果：视频库上传明细。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    return {
+        "task_id": task_id,
+        "materials": storage.list_materials(task_id),
+    }
+
+
+@app.get("/api/tasks/{task_id}/switches")
+def api_task_switches(task_id: str):
+    """某任务的账号切换事件（按时间升序；服务重启后仍可查）。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    return {"task_id": task_id, "switches": storage.list_switch_events(task_id)}
+
+
+def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> None:
+    try:
+        _set_job(task_id, stage="fetch", running=True, message="千川取数中…（先枚举主体/账户）")
+        from .workers_py.fetch_qianchuan import fetch_qianchuan
+        from .browser.ebp import list_ebps
+        from .browser.org_accounts import list_org_accounts
+        out_json = str((config.OUTPUT_DIR / f"出单数据_{biz_date}.json").resolve())
+        with _BROWSER_BUSY:
+            # 单 Chrome 复用：
+            # 1) 先释放本进程缓存的会话（attach 模式只断开、不关浏览器）；
+            # 2) 再用纯 CDP HTTP 关闭辅助页（空白/组织选择/账户中心），不碰业务页；
+            # 3) 最后 attach 到同一个 Chrome。全程不会新开 Chrome 进程。
+            try:
+                from .browser.session_factory import release_current
+                release_current()
+            except Exception:
+                pass
+            try:
+                from .browser.tabs import cleanup_aux_tabs
+                cleanup_aux_tabs(int(config.CHROME_PORT))
+            except Exception:
+                pass
+            session = _get_session(account)
+            # 「全部账号」= 登录用户名下**所有主体（组织）**下的全部广告户。
+            # 先枚举组织；每个组织再枚举账户信息；组织级接口一次拿该组织全部户的计划。
+            orgs = list_ebps(session)
+            if not orgs:
+                ebpid = _ebpid_for(session)
+                if not ebpid:
+                    raise RuntimeError(
+                        "未能从当前 Chrome 会话读取到组织/主体ID；请确认已登录千川工作台，"
+                        "或在环境变量 JULIANG_EBPID 明确指定（不内置默认值）"
+                    )
+                orgs = [{"rootId": ebpid, "rootName": "", "roleName": ""}]
+            all_details: List[dict] = []
+            all_plan_rows: List[dict] = []
+            all_plan_products: List[dict] = []
+            org_accounts: List[dict] = []
+            account_scan: Dict[str, dict] = {}
+            org_summaries: List[dict] = []
+            ebp_tab = None  # 账户中心复用同一个 tab（多组织共用，任务结束关闭）
+            for org in orgs:
+                rid = str(org.get("rootId") or "")
+                if not rid:
+                    continue
+                org_json = str((config.OUTPUT_DIR / f"出单数据_{biz_date}_{rid}.json").resolve())
+                try:
+                    d = fetch_qianchuan(session, rid, biz_date, org_json)
+                except Exception as oe:
+                    # 某组织无权限/失败不阻断其它组织
+                    org_summaries.append({"ebpid": rid, "org_name": org.get("rootName") or "",
+                                          "error": str(oe)[:200]})
+                    continue
+                if ebp_tab is None:
+                    try:
+                        ebp_tab = session.new_tab()
+                    except Exception:
+                        ebp_tab = None
+                accs = list_org_accounts(session, rid, tab=ebp_tab, biz_date=biz_date)
+                for a in accs:
+                    a["ebpid"] = rid
+                    a["org_name"] = org.get("rootName") or ""
+                org_accounts.extend(accs)
+                for aid, sc in (d.get("account_scan") or {}).items():
+                    sc = dict(sc)
+                    sc["ebpid"] = rid
+                    sc["org_name"] = org.get("rootName") or ""
+                    account_scan[aid] = sc
+                for x in d.get("details") or []:
+                    y = dict(x)
+                    y["ebpid"] = rid
+                    all_details.append(y)
+                # 全部计划（含 0 出单），用于计划级展示与回传定位
+                for x in d.get("all_details") or d.get("details") or []:
+                    y = dict(x)
+                    y["ebpid"] = rid
+                    all_plan_rows.append(y)
+                for x in d.get("plan_products") or []:
+                    y = dict(x)
+                    y["ebpid"] = rid
+                    all_plan_products.append(y)
+                org_summaries.append({"ebpid": rid, "org_name": org.get("rootName") or "",
+                                      "summary": d.get("summary") or {}})
+            # 逐户执行校验：组织接口里没出现的户，SSO 进该户自己的千川全域投放页核实
+            # （JULIANG_ACCOUNT_CHECK=0 可关闭，减少临时 tab）
+            if getattr(config, "ACCOUNT_CHECK", True):
+                try:
+                    from .browser.account_check import check_account_uni
+                    zero_accs = [a for a in org_accounts
+                                 if a["advertiser_id"] not in account_scan]
+                    for a in zero_accs:
+                        a["check"] = check_account_uni(session, a["ebpid"],
+                                                       a["advertiser_id"], biz_date,
+                                                       ebp_tab=ebp_tab)
+                except Exception:
+                    pass
+            # 子账号（广告户）名称映射：来自本次真实枚举到的账户信息列表（list_org_accounts），
+            # 取不到名称时写空字符串，不影响取数。
+            adv_names: Dict[str, str] = {}
+            for a in org_accounts:
+                aid = str(a.get("advertiser_id") or "")
+                nm = str(a.get("name") or "")
+                # 账户信息接口取不到名称时会用 advertiser_id 占位，这里视为「无名称」写空串
+                if aid and nm and nm != aid:
+                    adv_names.setdefault(aid, nm)
+            # 合并落盘（结构与单组织一致；按 (product_id, advertiser_id, ad_id) 去重）
+            seen_keys = set()
+            details: List[dict] = []
+            for x in all_details:
+                k = (str(x.get("product_id") or ""), str(x.get("advertiser_id") or ""),
+                     str(x.get("ad_id") or ""))
+                if k in seen_keys:
+                    continue
+                seen_keys.add(k)
+                x["advertiser_name"] = adv_names.get(str(x.get("advertiser_id") or ""), "")
+                details.append(x)
+            uniq_ids = {str(x.get("product_id") or "") for x in details if x.get("product_id")}
+            # 全部计划去重（按 (ad_id, product_id)），保证翻页/多组织下不丢数据也不重复
+            seen_plan = set()
+            plan_rows: List[dict] = []
+            for x in all_plan_rows:
+                k = (str(x.get("ad_id") or ""), str(x.get("product_id") or ""))
+                if k in seen_plan:
+                    continue
+                seen_plan.add(k)
+                x["advertiser_name"] = adv_names.get(str(x.get("advertiser_id") or ""), "")
+                plan_rows.append(x)
+            merged = {
+                "date": biz_date,
+                "orgs": org_summaries,
+                "details": details,
+                "all_details": plan_rows,
+                "plan_products": all_plan_products,
+                "summary": {
+                    "plan_rows": len(details),
+                    "all_plan_rows": len(plan_rows),
+                    "plan_products": len(all_plan_products),
+                    "unique_products": len(uniq_ids),
+                    "accounts": len({str(x.get("advertiser_id") or "") for x in details
+                                     if x.get("advertiser_id")}),
+                    "orgs": len(orgs),
+                },
+                "account_scan": account_scan,
+                "org_accounts": org_accounts,
+            }
+            try:
+                with open(out_json, "w", encoding="utf-8") as f:
+                    json.dump(merged, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+            # 广告户 → 组织映射（上传 SSO 时按户选对 ebpid）
+            try:
+                amap_path = (config.DATA_DIR / "org_accounts.json").resolve()
+                amap = {}
+                if amap_path.exists():
+                    with open(amap_path, "r", encoding="utf-8") as f:
+                        amap = json.load(f) or {}
+                for a in org_accounts:
+                    amap[a["advertiser_id"]] = {"name": a["name"], "ebpid": a["ebpid"],
+                                                "org_name": a["org_name"],
+                                                "subject": a.get("subject", "")}
+                with open(amap_path, "w", encoding="utf-8") as f:
+                    json.dump(amap, f, ensure_ascii=False, indent=1)
+            except Exception:
+                pass
+            # 关闭本次复用的账户中心 tab（保持 9223 只有一个工作 tab + 必要临时 tab）
+            if ebp_tab is not None:
+                try:
+                    ebp_tab.close()
+                except Exception:
+                    pass
+                ebp_tab = None
+        # 账户/账号总览落盘（前端展示「全部账号是否都被执行/核对过」）
+        _save_account_roster(account, biz_date, org_summaries, org_accounts, account_scan)
+        storage.replace_products(task_id, details)
+        # 计划明细（全部计划，含 0 出单）：保留 ad_id + 商品ID + 净成交，供回传定位
+        storage.replace_plans(task_id, plan_rows)
+        # 计划×商品关系（多商品计划备用；当前接口通常只有一个商品）
+        storage.replace_plan_products(task_id, all_plan_products)
+        # 写日报（日对比）
+        for d in details:
+            storage.upsert_daily(biz_date, d.get("product_id", ""), int(d.get("orders", 0)),
+                                 float(d.get("cost", 0)), float(d.get("gmv", 0)))
+        uniq = len(uniq_ids)
+        org_notes = []
+        for os_ in org_summaries:
+            oname = os_.get("org_name") or os_.get("ebpid") or ""
+            if os_.get("error"):
+                org_notes.append(f"{oname} 取数失败({os_['error'][:60]})")
+                continue
+            accs = [a for a in org_accounts if a.get("ebpid") == os_.get("ebpid")]
+            parts = []
+            for a in accs:
+                sc = account_scan.get(str(a.get("advertiser_id") or "")) or {}
+                plans = int(sc.get("plans") or 0)
+                with_orders = int(sc.get("with_orders") or 0)
+                if plans == 0 and a.get("check"):
+                    chk = a["check"]
+                    if chk.get("unsupported"):
+                        parts.append(f"{a['name']} 0计划（暂不支持全域投放）")
+                    elif chk.get("ok"):
+                        parts.append(f"{a['name']} 0计划")
+                    else:
+                        parts.append(f"{a['name']} 0计划（校验失败：{str(chk.get('message') or '')[:30]}）")
+                else:
+                    parts.append(f"{a['name']} {plans}计划/{with_orders}有单")
+            if parts:
+                org_notes.append(f"{oname}（{len(accs)}户：{'、'.join(parts)}）")
+            else:
+                org_notes.append(f"{oname}（账户信息为空/无权限）")
+        acc_note = ("；主体 " + "；".join(org_notes)) if org_notes else ""
+        # 全部子账号口径：有单子账号数 + 汇总后的商品ID数（同一商品跨账号只下一次）
+        ordered_accs = sum(
+            1 for a in org_accounts
+            if int(((account_scan.get(str(a.get("advertiser_id") or "")) or {}).get("with_orders") or 0)) > 0
+        )
+        coverage = f"；有单子账号 {ordered_accs} 个，商品ID {uniq} 个"
+        # 每个子账号的商品ID清单（各户商品集合不同，落盘便于核对/按户追溯）
+        by_acc: Dict[str, dict] = {}
+        for d in details:
+            aid = str(d.get("advertiser_id") or "")
+            pid = str(d.get("product_id") or "")
+            if not aid or not pid:
+                continue
+            row = by_acc.setdefault(aid, {
+                "advertiser_id": aid,
+                "advertiser_name": str(d.get("advertiser_name") or ""),
+                "account": d.get("account_name") or d.get("account") or "",
+                "product_ids": [],
+            })
+            if pid not in row["product_ids"]:
+                row["product_ids"].append(pid)
+        sub_path = (config.OUTPUT_DIR / f"子账号商品_{biz_date}.json").resolve()
+        sub_path.write_text(json.dumps({
+            "date": biz_date, "orgs": org_summaries,
+            "accounts": sorted(by_acc.values(), key=lambda x: x["advertiser_id"]),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        storage.update_task(task_id, status="done", stage="fetch_done",
+                            total=uniq, done=0,
+                            message=f"取数完成：{uniq} 个去重商品{coverage}{acc_note}")
+        _set_job(task_id, stage="fetch_done", running=False,
+                 message=f"取数完成：{uniq} 个去重商品，共 {len(details)} 条计划{coverage}{acc_note}",
+                 out_json=out_json,
+                 org_accounts=org_accounts,
+                 orgs=org_summaries,
+                 account_scan=account_scan)
+    except Exception as e:
+        storage.update_task(task_id, status="failed", message=str(e)[:300])
+        _set_job(task_id, stage="fetch", running=False, error=str(e)[:500], trace=traceback.format_exc()[-1500:])
+
+
+@app.post("/api/tasks")
+def api_create_task(body: CreateTaskBody):
+    biz_date = body.date or (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        date_cls.fromisoformat(biz_date)
+    except ValueError:
+        raise HTTPException(400, "date 格式应为 YYYY-MM-DD")
+    # 同一业务日期已有取数结果时复用已有任务：下载/回传按任务状态幂等跳过，
+    # 避免当天已处理的数据被二次下载或二次上传。
+    existing = storage.find_task_by_date(biz_date, body.account or "")
+    if existing:
+        return {"task_id": existing["id"], "date": biz_date,
+                "account": body.account, "reused": True}
+    task_id = new_task_id()
+    storage.create_task(task_id, biz_date)
+    _start_background(task_id, f"fetch-{task_id[:8]}", _run_fetch, task_id, biz_date, body.account)
+    return {"task_id": task_id, "date": biz_date, "account": body.account, "reused": False}
+
+
+def _run_download_single(task_id: str, account: Optional[str] = None,
+                         begin_date: Optional[str] = None, end_date: Optional[str] = None,
+                         per_product: Optional[int] = None,
+                         product_ids: Optional[List] = None) -> None:
+    """原有单账号（或多账号并行）下载路径：自动切换关闭 / 启用多账号并行时使用。"""
+    try:
+        task = storage.get_task(task_id)
+        biz_date = task["date"] if task else (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        # 下载范围：前端选中优先，否则任务全部目标（每个 (子账号, 商品) 各一条）
+        targets = _select_targets(task_id, product_ids)
+        # 本轮涉及的商品ID（去重）：用于下载状态行与闭环汇总，不含未选中的商品
+        pids = list(dict.fromkeys(t.get("product_id", "") for t in targets))
+        _per = per_product if per_product is not None else getattr(config, "VIDEOS_PER_PRODUCT", 0)
+        _per_txt = "不限" if not _per else str(_per)
+        src = "rank"
+        _src_txt = _source_label()
+        # 目标已达成 / 已完成的（子账号, 商品）不再处理（子账号口径累计）
+        counts = storage.count_videos_by_product_adv(task_id)
+        targets = _pending_targets(task_id, targets, _per, counts)
+        if not targets:
+            storage.update_task(task_id, status="done", stage="download_done",
+                                message="所有商品均已达到目标数量，无需重复处理")
+            _set_job(task_id, stage="download_done", running=False,
+                     message="所有商品均已达到目标数量（跳过，未消耗额度）")
+            return
+
+        for pid in pids:
+            storage.upsert_download(task_id, pid, status="running", message="", mode="video")
+        _set_job(task_id, stage="download", running=True, total=len(targets), done=0,
+                 progress=None,
+                 message=f"{_src_txt}罗盘视频下载中… 共 {len(targets)} 个（子账号×商品）目标，"
+                         f"每个 {_per_txt} 个视频，"
+                         f"日期 {begin_date or end_date or biz_date}，任务上限 {config.VIDEOS_MAX_PER_TASK}")
+
+        out_dir = str(_task_out_dir(task_id))
+        out_json = str((config.DATA_DIR / f"download_{task_id}.json").resolve())
+        from .workers_py.download_videos import download_videos, remaining_targets, target_key
+        acc_name = _account_name(account)
+        # 日期：调用方未传时以业务日为单日窗口（不再固定 N 天）
+        if end_date is None:
+            end_date = biz_date
+        if begin_date is None:
+            begin_date = end_date
+
+        # 每目标剩余量（按子账号×商品累计：只补 target - existing）
+        _counts_now = storage.count_videos_by_product_adv(task_id)
+        _counts_now_pid = storage.count_videos_by_product(task_id)
+        _remaining = remaining_targets(_per, {
+            target_key(t.get("advertiser_id"), t.get("product_id")):
+                _done_count_for(t, _counts_now, _counts_now_pid)
+            for t in targets
+        })
+        existing_skip = _existing_video_skip_map(task_id)
+
+        # 前端「正在处理哪个商品/文件」：worker 每处理一步回调一次，写入内存 job。
+        # multi=True 时按账号分别保存（多账号并行各有自己的当前文件）。
+        progress_state: Dict[str, dict] = {}
+
+        def _on_progress(ev):
+            try:
+                if not isinstance(ev, dict):
+                    return
+                acct = ev.get("account")
+                if acct:
+                    progress_state[str(acct)] = ev
+                    _set_job(task_id, progress={"multi": True,
+                                                "accounts": dict(progress_state)})
+                else:
+                    _set_job(task_id, progress={"multi": False,
+                                                "account": acc_name, **ev})
+            except Exception:
+                pass
+
+        # 多账号并发：账号池里 ≥2 个"端口可达(已启动/已登录)"的账号时并行；否则单账号串行。
+        multi_accounts: List[dict] = []
+        if getattr(config, "ALLOW_MULTI_ACCOUNT", False):
+            try:
+                from .browser import pool as _pool
+                multi_accounts = _pool.usable_accounts()
+            except Exception:
+                multi_accounts = []
+
+        if len(multi_accounts) >= 2:
+            shop_id = ""
+            from .multi import parallel_download
+            names = ", ".join(str(a.get("name")) for a in multi_accounts)
+            _set_job(task_id, stage="download", running=True,
+                     message=f"{_src_txt}罗盘视频下载中… 多账号并行：{names}")
+            detail = parallel_download(
+                task_id, targets, begin_date, end_date, out_dir,
+                _per, (0 if _per == 0 else config.VIDEOS_MAX_PER_TASK), multi_accounts,
+                progress_cb=_on_progress,
+                remaining_by_product=(_remaining if _per > 0 else None),
+                existing_by_target=existing_skip,
+            )
+        else:
+            session = _get_session(account)
+            shop_id = ""
+            with _BROWSER_BUSY:
+                # 下载前动态识别罗盘登录店铺，供额度归属（失败不影响下载）
+                try:
+                    from .browser.compass_identity import resolve_compass_identity, save_identity
+                    ident = resolve_compass_identity(session)
+                    save_identity(acc_name, ident)
+                    shop_id = str((ident or {}).get("shop_id") or "")
+                except Exception:
+                    pass
+                detail = download_videos(
+                    session, targets, begin_date, end_date, out_dir, out_json,
+                    per_product=_per,
+                    max_videos=(0 if _per == 0 else config.VIDEOS_MAX_PER_TASK),
+                    progress_cb=_on_progress,
+                    remaining_by_product=(_remaining if _per > 0 else None),
+                    existing_by_target=existing_skip,
+                )
+            if detail is None:
+                with open(out_json, "r", encoding="utf-8") as f:
+                    detail = json.load(f)
+
+        # 视频明细 + 下载闭环字段入库（跨账号/历史保留）
+        quota = detail.get("quota", {}) or {}
+        _ql = bool(quota.get("exhausted")) or bool(detail.get("skipped"))
+        _persist_download_detail(
+            task_id, detail, targets, acc_name,
+            per_product=_per, source=src, date_from=begin_date, date_to=end_date,
+            quota_limited=_ql,
+        )
+        _finalize_download_statuses(
+            task_id, pids, _per, src, begin_date, end_date, quota_limited=_ql,
+        )
+
+        # 额度台账：记录本次观测到的日额度余量（键=已识别店铺，否则账号名）
+        qkey = _quota_key(acc_name)
+        if quota.get("last_remaining") is not None:
+            storage.record_quota(
+                qkey, int(quota["last_remaining"]), kind="preview",
+                note=f"account={acc_name} task={task_id} calls={quota.get('calls')} videos={detail.get('videos_downloaded')}",
+            )
+        # 竞品详情额度台账已移除；仅保留视频地址额度。
+
+        done = detail.get("done", 0)
+        nodata = detail.get("no_data", 0)
+        failed = detail.get("failed", 0)
+        skipped = detail.get("skipped", 0)
+        nvids = detail.get("videos_downloaded", 0)
+        qmsg = ""
+        if quota.get("last_remaining") is not None:
+            qmsg = f"，视频地址剩余额度 {quota['last_remaining']}"
+            if quota.get("exhausted"):
+                qmsg += "（已用尽）"
+        closure = _closure_summary(task_id, pids, _per)
+        skipped_existing = int(detail.get("skipped_existing") or 0)
+        total_videos_now = sum(int((storage.count_videos_by_product(task_id) or {}).get(p, 0))
+                               for p in pids)
+        if int(nvids or 0) <= 0 and total_videos_now > 0:
+            # 状态机制：成功数据全部跳过（不重复下载），不再误报 no_data
+            summary_msg = (f"{_src_txt}无新增视频：已下载成功 {total_videos_now} 个（本次跳过已存在 "
+                           f"{skipped_existing} 个，成功数据不重复处理）；商品成功 {done}，"
+                           f"罗盘未搜到跳过 {nodata}，失败 {failed}，额度跳过 {skipped}{qmsg}")
+            final_status = "done"
+        elif int(nvids or 0) <= 0:
+            summary_msg = (f"{_src_txt}未下载到视频：商品成功 0，罗盘未搜到跳过 {nodata}，失败 {failed}，"
+                           f"额度跳过 {skipped}；视频 0 个{qmsg}")
+            final_status = "no_data"
+        else:
+            skip_note = f"，已存在跳过 {skipped_existing}" if skipped_existing else ""
+            summary_msg = (f"{_src_txt}下载完成：商品成功 {done}，罗盘未搜到跳过 {nodata}，失败 {failed}，"
+                           f"额度跳过 {skipped}；新增视频 {nvids} 个{skip_note}{qmsg}")
+            final_status = "done"
+        if closure:
+            summary_msg += f"；{closure}"
+        storage.update_task(task_id, status=final_status, stage="download_done", done=done, message=summary_msg)
+        _set_job(task_id, stage="download_done", running=False, message=summary_msg, source=src,
+                 detail={k: detail.get(k) for k in ("done", "no_data", "failed", "skipped",
+                                                     "videos_downloaded", "skipped_existing",
+                                                     "bytes", "quota")})
+    except Exception as e:
+        # 失败时把仍停留在 running 的行标为 failed，避免前端一直显示“下载中”
+        try:
+            for d in storage.list_downloads(task_id):
+                if d.get("status") == "running":
+                    storage.upsert_download(task_id, d["product_id"], status="failed",
+                                            message="任务中断：" + str(e).splitlines()[0][:120])
+        except Exception:
+            pass
+        storage.update_task(task_id, status="failed", message=str(e)[:300])
+        _set_job(task_id, stage="download", running=False,
+                 message="下载失败：" + str(e).splitlines()[0][:120],
+                 error=str(e)[:500], trace=traceback.format_exc()[-1500:])
+
+
+def _select_targets(task_id: str,
+                    product_ids: Optional[List] = None) -> List[Dict[str, str]]:
+    """下载目标（(子账号, 商品) 对）并按前端选中范围过滤。
+
+    - product_ids 为 None/空 → 任务全部目标（同一商品多个子账号 = 多条）。
+    - product_ids 项可为商品ID字符串（选中该商品的全部子账号）或
+      {"product_id","advertiser_id"} dict（精确到子账号）。
+    """
+    targets = _dedup_targets(task_id)
+    if not product_ids:
+        return targets
+    whole_pids: Set[str] = set()
+    pairs: Set[Tuple[str, str]] = set()
+    for x in product_ids:
+        if isinstance(x, dict):
+            pid = str(x.get("product_id") or "")
+            adv = str(x.get("advertiser_id") or "")
+            if pid:
+                pairs.add((adv, pid))
+        else:
+            pid = str(x or "")
+            if pid:
+                whole_pids.add(pid)
+    out: List[Dict[str, str]] = []
+    for t in targets:
+        pid = t.get("product_id", "")
+        if pid in whole_pids or (t.get("advertiser_id", ""), pid) in pairs:
+            out.append(t)
+    return out
+
+
+def _pair_counts(task_id: str,
+                 counts: Optional[Dict[Tuple[str, str], int]] = None) -> Dict[Tuple[str, str], int]:
+    """(advertiser_id, product_id) → 已下载视频数（子账号口径）。"""
+    if counts is not None:
+        return counts
+    return storage.count_videos_by_product_adv(task_id)
+
+
+def _done_count_for(t: Dict[str, str], counts_pair: Dict[Tuple[str, str], int],
+                    counts_pid: Dict[str, int]) -> int:
+    """该目标的已下载数：子账号口径优先，缺失回退商品级累计（历史数据无子账号）。"""
+    key = (str(t.get("advertiser_id") or ""), str(t.get("product_id") or ""))
+    if key in counts_pair:
+        return int(counts_pair.get(key, 0) or 0)
+    return int(counts_pid.get(str(t.get("product_id") or ""), 0) or 0)
+
+
+def _pending_targets(task_id: str, targets: List[Dict[str, str]], per_product: int,
+                     counts: Optional[Dict[Tuple[str, str], int]] = None) -> List[Dict[str, str]]:
+    """剔除「目标已达成 / 已无数据」的 (子账号, 商品) 目标，避免重复消耗额度。
+
+    - per_product > 0：该目标已下载数 >= 目标 → 跳过（子账号口径累计）。
+    - per_product = 0（不限）：沿用旧行为——已下载且非额度中断视为无需再下。
+    """
+    counts_pair = _pair_counts(task_id, counts)
+    counts_pid = storage.count_videos_by_product(task_id)
+    downloads = {d["product_id"]: d for d in storage.list_downloads(task_id)}
+    target = int(per_product or 0)
+    if target <= 0:
+        # 0=不限：本次搜索返回多少就下载多少；不因历史已下载而跳过（不去重）。
+        return list(targets)
+    out: List[Dict[str, str]] = []
+    for t in targets:
+        pid = t.get("product_id", "")
+        d = downloads.get(pid) or {}
+        done_cnt = _done_count_for(t, counts_pair, counts_pid)
+        st = str(d.get("download_status") or "")
+        # complete 且目标未提高 → 跳过；若本次目标数上调（done_cnt < target）则继续补
+        if st == "complete" and (target <= 0 or done_cnt >= target):
+            continue
+        if target > 0:
+            if done_cnt < target:
+                out.append(t)
+            continue
+        legacy = str(d.get("status") or "")
+        if legacy in ("done", "no_data") and done_cnt > 0 and st not in ("quota_limited", "partial"):
+            continue
+        out.append(t)
+    return out
+
+
+def _pending_pids(task_id: str, pids: List[str], per_product: int,
+                  counts: Optional[Dict[str, int]] = None) -> List[str]:
+    """兼容旧调用（纯商品ID维度）：转成「子账号为空」的目标后复用 _pending_targets。
+
+    新代码统一按 (子账号, 商品) 目标处理（_pending_targets）；此函数只为历史脚本保留。
+    """
+    targets = [{"product_id": str(p), "advertiser_id": "", "advertiser_name": "",
+                "account": ""} for p in (pids or []) if str(p)]
+    pair_counts = None
+    if counts is not None:
+        pair_counts = {("", str(k)): int(v or 0) for k, v in counts.items()}
+    kept = _pending_targets(task_id, targets, per_product, pair_counts)
+    return [t.get("product_id", "") for t in kept]
+
+
+def _closure_summary(task_id: str, pids: List[str], per_product: int) -> str:
+    """汇总各闭环状态数量，用于任务消息（如 complete 2 / partial 1 / quota_limited 3）。"""
+    downloads = {d["product_id"]: d for d in storage.list_downloads(task_id)}
+    buckets: Dict[str, int] = {}
+    for pid in pids:
+        st = str((downloads.get(pid) or {}).get("download_status") or "")
+        if st:
+            buckets[st] = buckets.get(st, 0) + 1
+    if not buckets:
+        return ""
+    label = {"complete": "完成", "partial": "部分", "quota_limited": "额度不足",
+             "no_data": "罗盘未搜到跳过", "failed": "失败"}
+    parts = [f"{label.get(k, k)} {v}" for k, v in buckets.items()]
+    return "商品状态：" + "，".join(parts)
+
+
+def _finalize_download_statuses(task_id: str, pids: List[str], per_product: int,
+                                source: str, date_from: str, date_to: str,
+                                quota_limited: bool = False) -> Dict[str, str]:
+    """按 videos 表累计已下载数重算每商品 download_status（跨账号最终态）。"""
+    from .workers_py.download_videos import map_download_status
+    counts = storage.count_videos_by_product(task_id)
+    downloads = {d["product_id"]: d for d in storage.list_downloads(task_id)}
+    target = int(per_product or 0)
+    out: Dict[str, str] = {}
+    for pid in pids:
+        d = downloads.get(pid) or {}
+        if not d:
+            continue
+        downloaded = int(counts.get(pid, 0) or 0)
+        expected = int(d.get("expected_videos") or 0)
+        tgt = target if target > 0 else int(d.get("target_videos") or 0)
+        goal = tgt if tgt > 0 else expected
+        legacy = str(d.get("status") or "")
+        prev_cls = str(d.get("download_status") or "")
+        no_data = legacy == "no_data" and downloaded <= 0
+        failed = legacy == "failed" and downloaded <= 0
+        if prev_cls in ("complete", "no_data", "failed"):
+            # 已由本轮结果判定的终态不被「本轮收尾的额度标记」覆盖
+            status = prev_cls
+        else:
+            ql = bool(
+                quota_limited and goal > 0 and downloaded < goal
+                and (prev_cls == "quota_limited"
+                     or legacy in ("", "pending", "running", "skipped"))
+            )
+            status = map_download_status(
+                downloaded=downloaded, target=tgt, expected=expected,
+                quota_limited=ql, no_data=no_data, failed=failed,
+            )
+            # per_product=0 且无 expected 时无法区分「无数据」与「额度中断未处理」：
+            # 未处理/额度跳过的商品按中断记 quota_limited（真实 no_data 由 legacy 区分）。
+            if (status in ("no_data", "partial") and quota_limited and downloaded <= 0
+                    and legacy in ("", "pending", "running", "skipped")):
+                status = "quota_limited"
+        missing = max(0, goal - downloaded) if goal > 0 else 0
+        fields: Dict[str, object] = {
+            "target_videos": (tgt if tgt > 0 else (expected or downloaded)),
+            "expected_videos": (expected or downloaded),
+            "downloaded_videos": downloaded,
+            "missing_videos": missing,
+            "source": source,
+            "date_from": date_from or "",
+            "date_to": date_to or "",
+            "download_status": status,
+        }
+        # 兼容旧 status 列（done/no_data/failed/skipped），前端旧逻辑仍可读
+        if status == "complete" and legacy not in ("done", "no_data"):
+            fields["status"] = "done" if downloaded > 0 else "no_data"
+        elif status == "quota_limited" and legacy in ("", "pending", "running", "skipped"):
+            fields["status"] = "skipped"
+        storage.upsert_download(task_id, pid, **fields)
+        out[pid] = status
+    return out
+
+
+def _dedup_targets(task_id: str) -> List[Dict[str, str]]:
+    """任务下载目标：每个 (子账号, 商品) 一条，**不做商品级去重**。
+
+    同一商品在 N 个子账号下 = N 条（各自下载各自的）；advertiser_name 动态取自
+    products 表（取数阶段写入），不硬编码任何账号/商品。
+    """
+    out: List[Dict[str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for p in storage.list_product_advertisers(task_id):
+        pid = str(p.get("product_id") or "")
+        if not pid or pid.startswith("(无"):
+            continue
+        adv = str(p.get("advertiser_id") or "")
+        key = (adv, pid)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "product_id": pid,
+            "advertiser_id": adv,
+            "advertiser_name": str(p.get("advertiser_name") or ""),
+            "account": str(p.get("account") or ""),
+        })
+    return out
+
+
+def _dedup_pids(task_id: str) -> List[str]:
+    """任务下商品ID（按 (子账号,商品) 目标取并集后去重），供罗盘商品卡等商品级阶段复用。"""
+    pids: List[str] = []
+    seen: Set[str] = set()
+    for t in _dedup_targets(task_id):
+        pid = t.get("product_id", "")
+        if pid in seen:
+            continue
+        seen.add(pid)
+        pids.append(pid)
+    return pids
+
+
+def _existing_video_skip_map(task_id: str) -> Dict[str, dict]:
+    """从 videos 表读取「已下载成功」状态，构造下载跳过映射（状态机制）。
+
+    - 键：target_key(advertiser_id, product_id)；历史无子账号的视频回退用 product_id 键；
+    - 值：{"video_ids": set, "refs": set, "fps": set}（download_videos 兼容 set/list/dict）；
+    - video_ref 每次榜单查询都会变化，优先用稳定指纹 video_fp 跳过已成功视频；
+    - 已成功的数据再次执行下载时不再换取地址/重复下载。
+    """
+    from .workers_py.download_videos import target_key
+    out: Dict[str, dict] = {}
+    rows = storage.list_videos(task_id)
+    task = storage.get_task(task_id) or {}
+    # 同一业务日期已有视频也纳入跳过集合：即使新建了任务，当天已成功过的视频也不重复下载/扣额度。
+    if task.get("date"):
+        same_day = storage.list_videos_by_date(str(task.get("date") or ""))
+        if same_day:
+            merged = {str(v.get("id")): v for v in rows}
+            for v in same_day:
+                merged.setdefault(str(v.get("id")), v)
+            rows = list(merged.values())
+    for v in rows:
+        pid = str(v.get("product_id") or "")
+        if not pid:
+            continue
+        adv = str(v.get("advertiser_id") or "")
+        # 同时写入 (子账号,商品) 键与商品键：历史无子账号视频也能按 video_id/video_fp 跳过，
+        # 避免同一商品换子账号后重复下载已成功数据。
+        keys = [pid]
+        if adv:
+            keys.append(target_key(adv, pid))
+        vid = str(v.get("video_id") or "")
+        ref = str(v.get("video_ref") or "")
+        fp = str(v.get("video_fp") or "")
+        for key in keys:
+            slot = out.setdefault(key, {"video_ids": set(), "refs": set(), "fps": set(),
+                                        "unsupported_fps": set()})
+            if vid:
+                slot["video_ids"].add(vid)
+            if ref:
+                slot["refs"].add(ref)
+            if fp:
+                slot["fps"].add(fp)
+    # 终态「不支持下载」（如 play_url=aigc）记录在 downloads.issues_json：
+    # 下次下载按稳定指纹跳过，不再消耗额度重试；这不算成功视频，不计入下载数。
+    try:
+        for dl in storage.list_downloads(task_id):
+            pid = str(dl.get("product_id") or "")
+            if not pid:
+                continue
+            raw = dl.get("issues_json") or "[]"
+            try:
+                issues = json.loads(raw) if raw else []
+            except Exception:  # noqa: BLE001
+                issues = []
+            for it in issues if isinstance(issues, list) else []:
+                if not isinstance(it, dict) or str(it.get("status") or "") != "unsupported":
+                    continue
+                fp = str(it.get("video_fp") or "")
+                if not fp:
+                    continue
+                slot = out.setdefault(pid, {"video_ids": set(), "refs": set(), "fps": set(),
+                                            "unsupported_fps": set()})
+                slot.setdefault("unsupported_fps", set()).add(fp)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _persist_download_detail(task_id: str, detail: dict, round_targets: List, acc_name: str,
+                             per_product: int = 0, source: str = "",
+                             date_from: str = "", date_to: str = "",
+                             quota_limited: bool = False) -> None:
+    """把某账号一轮下载结果合并入库（跨账号续跑时保留其它/历史商品与已下载视频）。
+
+    归属维度是 **(子账号, 商品)**：同一商品在多个子账号下各有自己的视频记录
+    （videos.advertiser_id），历史无子账号的视频（advertiser_id 为空）原样保留。
+    同时写入下载闭环字段（target/expected/downloaded/missing/source/date/download_status）。
+    """
+    from .workers_py.download_videos import map_download_status
+    results = detail.get("results", []) or []
+    unprocessed = {str(p) for p in (detail.get("unprocessed_products") or [])}
+
+    def _key_of(adv, pid) -> Tuple[str, str]:
+        """(子账号, 商品) 归属键。"""
+        return (str(adv or ""), str(pid or ""))
+
+    # 本轮「确实处理过」的目标：未打开且无视频的（额度跳过）不覆盖旧状态/旧视频
+    handled: Set[Tuple[str, str]] = set()
+    for r in results:
+        pid = str(r.get("product_id"))
+        if pid in unprocessed and not (r.get("videos") or []):
+            continue
+        handled.add(_key_of(r.get("advertiser_id"), pid))
+
+    existing = storage.list_videos(task_id)
+    prior_by_key: Dict[Tuple[str, str], List[dict]] = {}
+    for v in existing:
+        prior_by_key.setdefault(
+            _key_of(v.get("advertiser_id"), v.get("product_id")), []).append(v)
+
+    def _norm_old(v: dict) -> dict:
+        return {
+            "product_id": v.get("product_id"),
+            "video_id": v.get("video_id"),
+            "author": v.get("author", ""),
+            "file": v.get("file_path", ""),
+            "size": v.get("file_size", 0),
+            "remaining_after": v.get("remaining_after"),
+            "watch_cnt": v.get("watch_cnt"),
+            "duration": v.get("duration"),
+            "account": v.get("account", ""),
+            "shop_id": v.get("shop_id", ""),
+            "ref": v.get("video_ref", ""),
+            "video_fp": v.get("video_fp", "") or "",
+            "advertiser_id": v.get("advertiser_id", "") or "",
+            "advertiser_name": v.get("advertiser_name", "") or "",
+        }
+
+    all_videos: List[dict] = []
+    # 保留「本轮未处理目标」的历史视频
+    for v in existing:
+        if _key_of(v.get("advertiser_id"), v.get("product_id")) not in handled:
+            all_videos.append(_norm_old(v))
+
+    target = int(per_product or 0)
+    pending_writes: List[Tuple[str, Dict[str, object]]] = []
+    # 下载异常/不支持项按商品聚合（终态 unsupported 保留，其余用本轮最新结果）
+    issues_acc: Dict[str, List[dict]] = {}
+    for r in results:
+        pid = str(r.get("product_id"))
+        adv = str(r.get("advertiser_id") or "")
+        key = _key_of(adv, pid)
+        if key not in handled:
+            continue
+        r_acct = str(r.get("account") or acc_name)
+        r_shop = _shop_id_for(r_acct)
+        new_vids = r.get("videos") or []
+        new_ids = {str(v.get("video_id")) for v in new_vids}
+        prior = [v for v in prior_by_key.get(key, []) if str(v.get("video_id")) not in new_ids]
+        for v in prior:
+            all_videos.append(_norm_old(v))
+        for v in new_vids:
+            v["product_id"] = pid
+            v["account"] = r_acct
+            v["shop_id"] = r_shop
+            # 子账号归属（来自 products 映射，取不到时为空串，不中断）
+            v["advertiser_id"] = adv
+            v["advertiser_name"] = str(r.get("advertiser_name") or "")
+            all_videos.append(v)
+        combined_count = len(prior) + len(new_vids)
+        if new_vids:
+            file_path = new_vids[0].get("file", "")
+            last_rem = new_vids[-1].get("remaining_after")
+        elif prior:
+            file_path = prior[0].get("file_path", "")
+            last_rem = prior[-1].get("remaining_after")
+        else:
+            file_path = ""
+            last_rem = None
+        vbytes = sum(int(v.get("size", 0) or 0) for v in new_vids) + \
+            sum(int(v.get("file_size", 0) or 0) for v in prior)
+
+        # ---- 下载闭环字段（按目标数判定状态）----
+        expected = int(r.get("expected_videos") or 0)
+        tgt = target if target > 0 else int(r.get("target_videos") or 0)
+        goal = tgt if tgt > 0 else expected
+        legacy_status = str(r.get("status") or "pending")
+        no_data = legacy_status == "no_data" and combined_count <= 0
+        failed = legacy_status == "failed" and combined_count <= 0
+        ql = bool(quota_limited and goal > 0 and combined_count < goal)
+        dl_status = map_download_status(
+            downloaded=combined_count, target=tgt, expected=expected,
+            quota_limited=ql, no_data=no_data, failed=failed,
+        )
+        missing = max(0, goal - combined_count) if goal > 0 else 0
+        # ---- 下载异常/不支持项（状态机制：unsupported 为终态，保留供前端追溯/下次跳过）----
+        prior_issues: List[dict] = []
+        try:
+            dl_prior = storage.get_download(task_id, pid) or {}
+            raw_p = dl_prior.get("issues_json") or "[]"
+            prior_issues = json.loads(raw_p) if raw_p else []
+            if not isinstance(prior_issues, list):
+                prior_issues = []
+        except Exception:  # noqa: BLE001
+            prior_issues = []
+        new_vid_set = {str(v.get("video_id") or "") for v in new_vids}
+        new_fp_set = {str(v.get("video_fp") or "") for v in new_vids}
+        kept_issues = [
+            it for it in prior_issues
+            if isinstance(it, dict) and str(it.get("status") or "") == "unsupported"
+            and str(it.get("video_id") or "") not in new_vid_set
+            and str(it.get("video_fp") or "") not in new_fp_set
+        ]
+        cur_issues = kept_issues + [x for x in (r.get("issues") or []) if isinstance(x, dict)]
+        acc = issues_acc.setdefault(pid, [])
+        seen_key = {(str(x.get("video_id") or ""), str(x.get("video_fp") or ""),
+                     str(x.get("status") or "")) for x in acc if isinstance(x, dict)}
+        for it in cur_issues:
+            norm_i = {k: str(it.get(k) or "") for k in
+                      ("video_id", "author", "video_fp", "status", "message")}
+            ikey_i = (norm_i["video_id"], norm_i["video_fp"], norm_i["status"])
+            if ikey_i in seen_key:
+                continue
+            seen_key.add(ikey_i)
+            acc.append(norm_i)
+
+        fields: Dict[str, object] = {
+            "status": legacy_status,
+            "file_path": file_path, "file_size": vbytes, "message": r.get("message", ""),
+            "mode": "video", "video_count": combined_count, "video_bytes": vbytes,
+            "quota_last": last_rem, "account": r_acct, "shop_id": r_shop,
+            "target_videos": (tgt if tgt > 0 else (expected or combined_count)),
+            "expected_videos": (expected or combined_count),
+            "downloaded_videos": combined_count,
+            "missing_videos": missing,
+            "source": source or str(r.get("source") or ""),
+            "date_from": date_from or "",
+            "date_to": date_to or "",
+            "download_status": dl_status,
+        }
+        if dl_status == "complete" and legacy_status not in ("done", "no_data"):
+            fields["status"] = "done" if combined_count > 0 else "no_data"
+        elif dl_status == "quota_limited" and legacy_status in ("pending", "running", "skipped"):
+            fields["status"] = "skipped"
+        # downloads 表按 (task_id, product_id) 唯一：同一商品多子账号时先暂存，最后统一写，
+        # 视频数/字节按商品汇总，避免后一条覆盖前一条。
+        pending_writes.append((pid, fields))
+
+    storage.replace_videos(task_id, all_videos)
+
+    agg_by_pid: Dict[str, Dict[str, int]] = {}
+    for v in all_videos:
+        pid_v = str(v.get("product_id") or "")
+        slot = agg_by_pid.setdefault(pid_v, {"n": 0, "bytes": 0})
+        slot["n"] += 1
+        slot["bytes"] += int(v.get("size") or v.get("file_size") or 0)
+    for pid, fields in pending_writes:
+        agg = agg_by_pid.get(pid)
+        if agg:
+            fields["video_count"] = agg["n"]
+            fields["video_bytes"] = agg["bytes"]
+            fields["downloaded_videos"] = agg["n"]
+        try:
+            fields["issues_json"] = json.dumps(issues_acc.get(pid, []), ensure_ascii=False)
+        except Exception:  # noqa: BLE001
+            fields["issues_json"] = "[]"
+        storage.upsert_download(task_id, pid, **fields)
+
+
+def _run_download_auto(task_id: str, account: Optional[str],
+                       begin_date: Optional[str] = None, end_date: Optional[str] = None,
+                       per_product: Optional[int] = None,
+                       product_ids: Optional[List] = None) -> None:
+    """多账号自动切换下载：视频额度耗尽时切下一个不同店铺的已登录 profile，续跑未完成目标。
+
+    目标维度是 (子账号, 商品)：同一商品在 N 个子账号下各下各的。
+    每轮先用 videos 表按子账号统计已下载数，计算 remaining = target - existing，
+    作为 remaining_by_product 传给 worker：切换账号后只补剩余数量，不重复消耗额度。
+    """
+    task = storage.get_task(task_id)
+    biz_date = task["date"] if task else (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    targets = _select_targets(task_id, product_ids)
+    # 本轮涉及的商品ID（去重）：下载状态行/闭环汇总只用它们，不牵连未选中的商品
+    pids = list(dict.fromkeys(t.get("product_id", "") for t in targets))
+    _per = per_product if per_product is not None else getattr(config, "VIDEOS_PER_PRODUCT", 0)
+    _per_txt = "不限" if not _per else str(_per)
+    src = "rank"
+    _src_txt = _source_label()
+    counts = storage.count_videos_by_product_adv(task_id)
+    targets = _pending_targets(task_id, targets, _per, counts)
+    if not targets:
+        storage.update_task(task_id, status="done", stage="download_done",
+                            message="所有商品均已达到目标数量，无需重复处理")
+        _set_job(task_id, stage="download_done", running=False,
+                 message="所有商品均已达到目标数量（跳过，未消耗额度）")
+        return
+
+    for pid in pids:
+        storage.upsert_download(task_id, pid, status="running", message="", mode="video")
+    _set_job(task_id, stage="download", running=True, total=len(targets), done=0,
+             progress=None, switches=[], current_profile=account, source=src,
+             message=f"{_src_txt}罗盘视频下载中（自动切换账号）… 共 {len(targets)} 个"
+                     f"（子账号×商品）目标，每个 {_per_txt} 个视频，"
+                     f"日期 {begin_date or end_date or biz_date}，"
+                     f"任务上限 {config.VIDEOS_MAX_PER_TASK}")
+
+    out_dir = str(_task_out_dir(task_id))
+    out_json = str((config.DATA_DIR / f"download_{task_id}.json").resolve())
+    from .workers_py.download_videos import download_videos, remaining_targets, target_key
+    from .browser.compass_accounts import (
+        build_profile_views, build_switch_plan, read_preview_remaining,
+        collect_retry_product_ids, remaining_video_budget, pending_after_round,
+    )
+
+    if end_date is None:
+        end_date = biz_date
+    if begin_date is None:
+        begin_date = end_date  # 默认单日（不再用固定 N 天）
+
+    progress_state: Dict[str, dict] = {}
+
+    def _on_progress(ev):
+        try:
+            if not isinstance(ev, dict):
+                return
+            progress_state["auto"] = ev
+            _set_job(task_id, progress={"multi": False,
+                                        "account": current_profile_name or account, **ev})
+        except Exception:
+            pass
+
+    current = _account_name(account)
+    current_profile_name: Optional[str] = current
+    views = build_profile_views(switch_current=current)
+    plan = build_switch_plan(current, views)
+    # 以 Chrome 实际存在的 profile 为准动态排队：计划优先，其余 profile 逐个探测，
+    # 不依赖写死的账号名/旧身份缓存；切换后以页面/接口读到的真实店铺为准。
+    try:
+        from . import chrome_profiles as _profiles
+        all_profiles = [str(p.get("name") or "") for p in _profiles.list_profiles()]
+    except Exception:
+        all_profiles = []
+    queue: List[str] = []
+    for nm in [current] + [it.profile for it in plan] + all_profiles:
+        if nm and nm not in queue:
+            queue.append(nm)
+
+    pending = list(targets)
+    videos_done = 0
+    skipped_existing_total = 0
+    max_videos = 0 if _per == 0 else int(config.VIDEOS_MAX_PER_TASK)
+    processed_pools: Set[str] = set()
+    switches: List[dict] = []
+    per_account: List[dict] = []
+    attempted: Set[str] = set()
+    # 罗盘搜索不到的商品：直接跳过，不再带到下一个账号重试
+    no_data_ids: Set[str] = set()
+    prev_profile: Optional[str] = None
+    prev_key: Optional[str] = None
+    prev_remaining: Optional[int] = None
+    prev_exhausted = False
+    budget_info: Dict[str, dict] = {}
+
+    def _record_switch(from_p: str, to_p: str, from_key: str, to_key: str,
+                       reason: str, rem_before: Optional[int], ok: bool, msg: str) -> None:
+        try:
+            storage.record_switch_event(
+                task_id, from_p, to_p, from_quota_key=from_key or "", to_quota_key=to_key or "",
+                reason=reason, remaining_before=rem_before, ok=ok, message=msg,
+            )
+        except Exception:
+            pass
+        switches.append({
+            "from_profile": from_p, "to_profile": to_p, "from_quota_key": from_key,
+            "to_quota_key": to_key, "reason": reason, "remaining_before": rem_before,
+            "ok": bool(ok), "message": msg,
+        })
+        _set_job(task_id, switches=list(switches))
+
+    idx = 0
+    while idx < len(queue) and pending:
+        if max_videos > 0 and videos_done >= max_videos:
+            break
+        prof = queue[idx]
+        idx += 1
+        if not prof or prof in attempted:
+            continue
+        attempted.add(prof)
+
+        with _BROWSER_BUSY:
+            # 切换 / 取得目标 profile 会话（串行；_BROWSER_BUSY 保证同一时刻仅一个会话）
+            try:
+                from .browser.session_factory import switch_to_profile
+                session = switch_to_profile(prof)
+            except Exception as e:  # noqa: BLE001
+                _record_switch(prev_profile or "", prof, prev_key or "", "", "switch_failed",
+                               prev_remaining, False, "切换失败：" + str(e).splitlines()[0][:200])
+                continue
+
+            from .browser.compass_identity import get_identity, identity_key
+            ident = get_identity(prof) or {}
+            qkey = identity_key(prof)
+            if not ident.get("ok") or not qkey:
+                _record_switch(prev_profile or "", prof, prev_key or "", "",
+                               "not_logged_in_or_store_unknown", prev_remaining, False,
+                               "切换后未识别到罗盘店铺，跳过（不猜测账号/店铺）")
+                continue
+
+            # 同店铺额度池已用过 → 跳过（不重复消耗视频地址额度）
+            if qkey in processed_pools:
+                _record_switch(prev_profile or "", prof, prev_key or "", qkey, "same_pool",
+                               prev_remaining, True, "同店铺共享额度，跳过")
+                continue
+
+            # 读取页面余量（不扣视频/详情额度）；读不到记未知，不虚构
+            remaining = read_preview_remaining(session)
+            if remaining is not None:
+                try:
+                    storage.record_quota(qkey, int(remaining), kind="preview",
+                                         note=f"source=page account={prof} task={task_id}")
+                except Exception:
+                    pass
+                if remaining <= 0:
+                    _record_switch(prev_profile or "", prof, prev_key or "", qkey,
+                                   "quota_zero", prev_remaining, True,
+                                   "页面显示剩余额度为 0，跳过")
+                    continue
+            budget_info[prof] = {"quota_key": qkey, "preview_remaining": remaining,
+                                 "source": ("page" if remaining is not None else "unknown")}
+
+            if prev_profile is not None and prof != prev_profile:
+                _record_switch(prev_profile, prof, prev_key or "", qkey,
+                               "preview_exhausted" if prev_exhausted else "continue_pending",
+                               prev_remaining, True, "切换成功")
+
+            budget = (0 if max_videos <= 0
+                      else remaining_video_budget(max_videos, videos_done))
+            if max_videos > 0 and budget <= 0:
+                break
+            # 每轮重新统计已下载数 → remaining = target - existing（按子账号×商品累计）
+            try:
+                _round_counts = storage.count_videos_by_product_adv(task_id)
+                _round_pid_counts = storage.count_videos_by_product(task_id)
+            except Exception:
+                _round_counts, _round_pid_counts = {}, {}
+            remaining_map = remaining_targets(_per, {
+                target_key(t.get("advertiser_id"), t.get("product_id")):
+                    _done_count_for(t, _round_counts, _round_pid_counts)
+                for t in pending
+            })
+            # 本账号仍无剩余额度的目标不再交给 worker（避免白扣额度）
+            if _per > 0:
+                round_pending = [
+                    t for t in pending
+                    if int(remaining_map.get(
+                        target_key(t.get("advertiser_id"), t.get("product_id")), 0)) > 0
+                ]
+                if not round_pending:
+                    pending = []
+                    break
+            else:
+                round_pending = list(pending)
+            try:
+                detail = download_videos(
+                    session, round_pending, begin_date, end_date, out_dir, out_json,
+                    per_product=_per, max_videos=budget,
+                    progress_cb=_on_progress,
+                    remaining_by_product=(remaining_map if _per > 0 else None),
+                    existing_by_target=_existing_video_skip_map(task_id),
+                )
+            except Exception as e:  # noqa: BLE001
+                _record_switch(prev_profile or "", prof, prev_key or "", qkey, "download_failed",
+                               prev_remaining, False, "下载异常：" + str(e).splitlines()[0][:200])
+                prev_profile, prev_key = prof, qkey
+                prev_remaining = remaining
+                continue
+
+        # 持久化本轮结果
+        current_profile_name = prof
+        _set_job(task_id, current_profile=prof)
+        processed_pools.add(qkey)
+        quota = detail.get("quota", {}) or {}
+        _persist_download_detail(
+            task_id, detail, round_pending, prof,
+            per_product=_per, source=src, date_from=begin_date, date_to=end_date,
+            quota_limited=bool(quota.get("exhausted")),
+        )
+
+        if quota.get("last_remaining") is not None:
+            try:
+                storage.record_quota(qkey, int(quota["last_remaining"]), kind="preview",
+                                     note=f"source=api account={prof} task={task_id} "
+                                          f"calls={quota.get('calls')} videos={detail.get('videos_downloaded')}")
+            except Exception:
+                pass
+        # 详情额度台账已移除；仅保留视频地址额度。
+
+        videos_done += int(detail.get("videos_downloaded") or 0)
+        skipped_existing_total += int(detail.get("skipped_existing") or 0)
+        retry_ids = set(collect_retry_product_ids(detail.get("results")))
+        # 本轮罗盘搜索不到（无结果）的商品：直接跳过，不再跨账号重试
+        for r in detail.get("results") or []:
+            if str(r.get("status") or "") == "no_data":
+                pid_nd = str(r.get("product_id") or "")
+                if pid_nd:
+                    no_data_ids.add(pid_nd)
+                    retry_ids.discard(pid_nd)
+        for p in detail.get("partial_products") or []:
+            pidp = str(p.get("product_id"))
+            if pidp:
+                retry_ids.add(pidp)
+        # 跨账号累计：未达目标数的目标带入下一个罗盘账号继续下载
+        # （额度跳过/失败/榜单耗尽未达标——只要累计 < 目标就续跑；搜索不到的直接跳过）
+        try:
+            _after_pair = storage.count_videos_by_product_adv(task_id)
+            _after_pid = storage.count_videos_by_product(task_id)
+        except Exception:
+            _after_pair, _after_pid = {}, {}
+        _after = {target_key(a, p): n for (a, p), n in _after_pair.items()}
+        _after.update(_after_pid)  # 商品级回退（历史数据无子账号）
+        pending = [
+            p for p in pending_after_round(pending, _after, _per, retry_ids)
+            if str(p.get("product_id") or "") not in no_data_ids
+        ]
+
+        per_account.append({
+            "profile": prof, "quota_key": qkey,
+            "videos": int(detail.get("videos_downloaded") or 0),
+            "skipped_existing": int(detail.get("skipped_existing") or 0),
+            "done": int(detail.get("done") or 0),
+            "failed": int(detail.get("failed") or 0),
+            "skipped": int(detail.get("skipped") or 0),
+            "preview_remaining": quota.get("last_remaining"),
+        })
+        _set_job(task_id, per_account=list(per_account),
+                 quota_budget=[dict(b, profile=k) for k, b in budget_info.items()])
+
+        prev_profile, prev_key = prof, qkey
+        prev_remaining = quota.get("last_remaining") if quota.get("last_remaining") is not None else remaining
+        prev_exhausted = bool(quota.get("exhausted"))
+
+    # 收尾：按 videos 表累计数重算每商品 download_status（quota_limited / complete / partial）
+    final_states = _finalize_download_statuses(
+        task_id, pids, _per, src, begin_date, end_date, quota_limited=True)
+    # 兼容旧 status 列：额度中断且未达标的商品标 skipped（保留真实失败/无数据原因）
+    done_now = {d["product_id"]: d for d in storage.list_downloads(task_id)}
+    for pid in pids:
+        st = (done_now.get(pid) or {}).get("status")
+        if st in (None, "running", "pending"):
+            if final_states.get(pid) == "quota_limited":
+                storage.upsert_download(task_id, pid, status="skipped",
+                                        message="视频额度用尽且无其它可用账号，商品跳过", mode="video")
+
+    downloads = storage.list_downloads(task_id)
+    done_cnt = sum(1 for d in downloads if d.get("status") == "done")
+    skipped_cnt = sum(1 for d in downloads if d.get("status") == "skipped")
+    nodata_cnt = sum(1 for d in downloads if d.get("status") == "no_data")
+    acc_brief = "；".join(
+        f"{a['profile']}: 视频 {a['videos']}，剩余 {a['preview_remaining'] if a['preview_remaining'] is not None else '未知'}"
+        for a in per_account
+    ) or "无"
+    total_videos_now = sum(int((storage.count_videos_by_product(task_id) or {}).get(p, 0))
+                           for p in pids)
+    # 0 个新视频不能显示“下载完成”：若已有成功数据（全部跳过）则保持 done，否则 no_data。
+    if int(videos_done or 0) <= 0 and total_videos_now > 0:
+        summary_msg = (f"{_src_txt}无新增视频（自动切换）：已下载成功 {total_videos_now} 个，"
+                       f"本次跳过已存在 {skipped_existing_total} 个（成功数据不重复处理）；"
+                       f"成功商品 {done_cnt}，额度跳过 {skipped_cnt}；账号消耗：{acc_brief}")
+        final_status = "done"
+    elif int(videos_done or 0) <= 0:
+        summary_msg = (f"{_src_txt}未下载到视频（自动切换）：成功商品 {done_cnt}，罗盘未搜到跳过 {nodata_cnt}，"
+                       f"额度跳过 {skipped_cnt}，累计视频 0；账号消耗：{acc_brief}")
+        final_status = "no_data"
+    else:
+        skip_note = (f"，已存在跳过 {skipped_existing_total}" if skipped_existing_total else "")
+        nodata_note = (f"，罗盘未搜到跳过 {nodata_cnt}" if nodata_cnt else "")
+        summary_msg = (f"{_src_txt}下载完成（自动切换）：成功商品 {done_cnt}，额度跳过 {skipped_cnt}{nodata_note}，"
+                       f"累计新增视频 {videos_done}{skip_note}；账号消耗：{acc_brief}")
+        final_status = "done"
+    closure = _closure_summary(task_id, pids, _per)
+    if closure:
+        summary_msg += f"；{closure}"
+    unknown_note = ""
+    if any(b.get("preview_remaining") is None for b in budget_info.values()):
+        unknown_note = "；部分账号初始额度未知（页面未展示余量，未虚构）"
+    storage.update_task(task_id, status=final_status, stage="download_done", done=done_cnt,
+                        message=summary_msg + unknown_note)
+    _set_job(task_id, stage="download_done", running=False, message=summary_msg + unknown_note,
+             total=len(targets), done=done_cnt,
+             current_profile=current_profile_name, switches=list(switches),
+             per_account=list(per_account), source=src,
+             detail={"done": done_cnt, "skipped": skipped_cnt, "videos_downloaded": videos_done,
+                     "skipped_existing": skipped_existing_total, "accounts": list(per_account)})
+
+
+def _run_download_by_shop(task_id: str, account: Optional[str] = None,
+                          begin_date: Optional[str] = None, end_date: Optional[str] = None,
+                          per_product: Optional[int] = None,
+                          product_ids: Optional[List[str]] = None,
+                          concurrency: Optional[int] = None) -> None:
+    """罗盘多标签并行分片下载：单 Chrome 内多个已登录罗盘标签各自一个下载通道。
+
+    业务口径：罗盘只作下载工具，不分店铺；账号/商品归属始终来自取数的
+    (advertiser_id, product_id) 映射。这里的通道发现只用于复用已登录标签与额度，
+    是纯下载调度手段，不按店铺拆分任务/账号/商品。
+
+    - 通道发现（任务开始时做一次，写入进度消息）：枚举全部标签 → 逐个在该标签自己的
+      页面上下文里识别罗盘登录身份（运行时可读，不依赖 profile 名/命令行参数）；
+    - 分片：每个罗盘登录身份一个下载通道，通道内串行、通道间并行，并发上限
+      = min(通道数, config.DOWNLOAD_CONCURRENCY)；
+    - 额度：单通道额度耗尽即停该通道，其未完成目标记为待处理，其它通道继续；
+    - 结果结构与旧版兼容（results/videos/quota/concurrency 等），额外给 channels[]。
+    """
+    try:
+        task = storage.get_task(task_id)
+        biz_date = task["date"] if task else (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        targets = _select_targets(task_id, product_ids)
+        pids = list(dict.fromkeys(t.get("product_id", "") for t in targets))
+        _per = per_product if per_product is not None else getattr(config, "VIDEOS_PER_PRODUCT", 0)
+        src = "rank"
+        _src_txt = _source_label()
+        counts = storage.count_videos_by_product_adv(task_id)
+        targets = _pending_targets(task_id, targets, _per, counts)
+        if not targets:
+            storage.update_task(task_id, status="done", stage="download_done",
+                                message="所有商品均已达到目标数量，无需重复处理")
+            _set_job(task_id, stage="download_done", running=False,
+                     message="所有商品均已达到目标数量（跳过，未消耗额度）")
+            return
+
+        if end_date is None:
+            end_date = biz_date
+        if begin_date is None:
+            begin_date = end_date
+
+        for pid in pids:
+            storage.upsert_download(task_id, pid, status="running", message="", mode="video")
+        _set_job(task_id, stage="download", running=True, total=len(targets), done=0,
+                 progress=None, channels=[], source=src,
+                 message=f"{_src_txt}多标签并行下载：正在发现罗盘下载通道…（共 {len(targets)} 个"
+                         f"（子账号×商品）目标，日期 {begin_date}~{end_date}）")
+
+        out_dir = str(_task_out_dir(task_id))
+        out_json = str((config.DATA_DIR / f"download_{task_id}.json").resolve())
+        from .browser.shop_channels import discover_shop_channels, format_discovery
+        from .workers_py.download_shards import resolve_concurrency, run_shop_shards
+        from .workers_py.download_videos import remaining_targets, target_key
+        acc_name = _account_name(account)
+
+        # 多 profile 并行必须 attach 到当前这个 Chrome（绝不能因切换 profile 而重开浏览器）
+        session = _get_session(None)
+        with _BROWSER_BUSY:
+            discovery = discover_shop_channels(session)
+        # 页面未展示额度时，用**今天**已登记的额度台账兜底（不导航、不扣额度；跨天旧值不用）
+        try:
+            today0 = int(datetime.now().replace(hour=0, minute=0, second=0,
+                                                microsecond=0).timestamp())
+            missing = [c.key for c in discovery.channels if c.remaining is None]
+            latest = storage.latest_quota_many(missing, kind="preview") if missing else {}
+            for c in discovery.channels:
+                if c.remaining is not None:
+                    continue
+                rec = latest.get(c.key) or {}
+                if rec and int(rec.get("observed_at") or 0) >= today0:
+                    c.remaining = int(rec["remaining"])
+                    if c.remaining <= 0:
+                        c.usable = False
+                        c.reason = "额度台账显示今日剩余额度为 0，本通道不参与分片"
+        except Exception:
+            pass
+        _set_job(task_id, channels=discovery.to_dict(), shops=len(discovery.channels),
+                 message=f"{_src_txt}多标签并行下载：{format_discovery(discovery)}")
+        usable = discovery.usable
+        if not usable:
+            raise RuntimeError(
+                "没有可用的罗盘下载通道（需各 profile 已登录罗盘且打开罗盘页面）："
+                + (discovery.error or format_discovery(discovery))
+            )
+
+        # 每目标剩余量（按子账号×商品累计：只补 target - existing）
+        _counts_now = storage.count_videos_by_product_adv(task_id)
+        _counts_now_pid = storage.count_videos_by_product(task_id)
+        _remaining = remaining_targets(_per, {
+            target_key(t.get("advertiser_id"), t.get("product_id")):
+                _done_count_for(t, _counts_now, _counts_now_pid)
+            for t in targets
+        })
+
+        conc = resolve_concurrency(len(usable), concurrency)
+        _set_job(task_id, concurrency=conc,
+                 message=f"{_src_txt}多标签并行下载中：可用罗盘通道 {len(usable)} 个，"
+                         f"并发 {conc}（min(通道数, DOWNLOAD_CONCURRENCY)）；"
+                         f"共 {len(targets)} 个目标")
+
+        # 每个店铺各自报进度（按店铺名分组，避免互相覆盖）
+        progress_state: Dict[str, dict] = {}
+
+        def _on_progress(ev):
+            try:
+                if not isinstance(ev, dict):
+                    return
+                who = str(ev.get("shop_name") or ev.get("shop_id") or ev.get("channel") or "")
+                if who:
+                    progress_state[who] = ev
+                    _set_job(task_id, progress={"multi": True,
+                                                "accounts": dict(progress_state)})
+                else:
+                    _set_job(task_id, progress={"multi": False, "account": acc_name, **ev})
+            except Exception:
+                pass
+
+        with _BROWSER_BUSY:
+            detail = run_shop_shards(
+                session, usable, targets, begin_date, end_date, out_dir, out_json,
+                per_product=_per,
+                max_videos=(0 if _per == 0 else config.VIDEOS_MAX_PER_TASK),
+                progress_cb=_on_progress,
+                remaining_by_product=(_remaining if _per > 0 else None),
+                concurrency=conc,
+                existing_by_target=_existing_video_skip_map(task_id),
+            )
+        if not detail:
+            with open(out_json, "r", encoding="utf-8") as f:
+                detail = json.load(f)
+
+        quota = detail.get("quota", {}) or {}
+        _ql = bool(quota.get("exhausted")) or bool(detail.get("skipped"))
+        _persist_download_detail(
+            task_id, detail, targets, acc_name,
+            per_product=_per, source=src, date_from=begin_date, date_to=end_date,
+            quota_limited=_ql,
+        )
+        _finalize_download_statuses(
+            task_id, pids, _per, src, begin_date, end_date, quota_limited=_ql,
+        )
+
+        # 额度台账：按店铺分别记账（同一店铺多个标签共享一份额度）
+        for ch in detail.get("channels") or []:
+            last = (ch.get("quota") or {}).get("last_remaining")
+            qk = str(ch.get("quota_key") or "")
+            if last is None or not qk:
+                continue
+            try:
+                storage.record_quota(
+                    qk, int(last), kind="preview",
+                    note=f"source=shards account={acc_name} task={task_id} "
+                         f"shop={ch.get('shop_name') or ch.get('shop_id')} "
+                         f"videos={ch.get('videos')}",
+                )
+            except Exception:
+                pass
+
+        # 每店铺统计（进度消息与 job 都带上，便于核对额度分配）
+        per_shop = "；".join(
+            "{name}: 目标 {tg}，视频 {v}，剩余 {rem}".format(
+                name=(c.get("shop_name") or c.get("shop_id") or str(c.get("tab_id") or "")[:8]),
+                tg=c.get("targets"),
+                v=c.get("videos"),
+                rem=("未知" if (c.get("quota") or {}).get("last_remaining") is None
+                     else (c.get("quota") or {}).get("last_remaining")),
+            )
+            for c in (detail.get("channels") or [])
+        ) or "无"
+        pending = detail.get("pending_targets") or []
+        nvids = int(detail.get("videos_downloaded") or 0)
+        skipped_existing = int(detail.get("skipped_existing") or 0)
+        total_videos_now = sum(int((storage.count_videos_by_product(task_id) or {}).get(p, 0))
+                               for p in pids)
+        if nvids <= 0 and total_videos_now > 0:
+            summary_msg = (f"{_src_txt}多标签并行下载无新增视频：已下载成功 {total_videos_now} 个，"
+                           f"本次跳过已存在 {skipped_existing} 个（成功数据不重复处理）；"
+                           f"罗盘通道 {len(usable)} 个；通道消耗：{per_shop}")
+            final_status = "done"
+        elif nvids <= 0:
+            summary_msg = (f"{_src_txt}多标签并行下载未下载到任何视频：罗盘通道 {len(usable)} 个；"
+                           f"通道消耗：{per_shop}")
+            final_status = "no_data"
+        else:
+            skip_note = f"，已存在跳过 {skipped_existing}" if skipped_existing else ""
+            summary_msg = (f"{_src_txt}多标签并行下载完成：罗盘通道 {len(usable)} 个，"
+                           f"并发 {detail.get('concurrency')}，新增视频 {nvids} 个{skip_note}；"
+                           f"通道消耗：{per_shop}")
+            final_status = "done"
+        if pending:
+            summary_msg += f"；待处理目标 {len(pending)} 个（额度不足/通道异常，未完成）"
+        closure = _closure_summary(task_id, pids, _per)
+        if closure:
+            summary_msg += f"；{closure}"
+        storage.update_task(task_id, status=final_status, stage="download_done",
+                            done=int(detail.get("done") or 0), message=summary_msg)
+        _set_job(task_id, stage="download_done", running=False, message=summary_msg,
+                 shops=len(usable), concurrency=detail.get("concurrency"), source=src,
+                 channels=list(detail.get("channels") or []),
+                 pending_targets=pending,
+                 detail={k: detail.get(k) for k in ("done", "no_data", "failed", "skipped",
+                                                     "videos_downloaded", "skipped_existing",
+                                                     "bytes", "quota", "concurrency", "shops")})
+    except Exception as e:
+        _LOG.exception("多标签并行下载失败 task=%s", task_id)
+        try:
+            for d in storage.list_downloads(task_id):
+                if d.get("status") == "running":
+                    storage.upsert_download(task_id, d["product_id"], status="failed",
+                                            message="任务中断：" + str(e).splitlines()[0][:120])
+        except Exception:
+            pass
+        storage.update_task(task_id, status="failed", message=str(e)[:300])
+        _set_job(task_id, stage="download", running=False,
+                 message="多标签并行下载失败：" + str(e).splitlines()[0][:120],
+                 error=str(e)[:500], trace=traceback.format_exc()[-1500:])
+
+
+def _run_download(task_id: str, account: Optional[str] = None,
+                  begin_date: Optional[str] = None, end_date: Optional[str] = None,
+                  per_product: Optional[int] = None,
+                  product_ids: Optional[List[str]] = None) -> None:
+    """下载入口：默认走多账号自动切换；关闭开关或启用多账号并行时走原有单账号路径。"""
+    if (not getattr(config, "AUTO_SWITCH_COMPASS", True)) or getattr(config, "ALLOW_MULTI_ACCOUNT", False):
+        return _run_download_single(task_id, account, begin_date, end_date, per_product,
+                                    product_ids)
+    try:
+        _run_download_auto(task_id, account, begin_date, end_date, per_product,
+                           product_ids)
+    except Exception as e:  # noqa: BLE001
+        _LOG.exception("视频下载失败 task=%s", task_id)
+        try:
+            for d in storage.list_downloads(task_id):
+                if d.get("status") == "running":
+                    storage.upsert_download(task_id, d["product_id"], status="failed",
+                                            message="任务中断：" + str(e).splitlines()[0][:120])
+        except Exception:
+            pass
+        storage.update_task(task_id, status="failed", message=str(e)[:300])
+        _set_job(task_id, stage="download", running=False,
+                 message="下载失败：" + str(e).splitlines()[0][:120],
+                 error=str(e)[:500], trace=traceback.format_exc()[-1500:])
+
+
+def _run_compass(task_id: str, account: Optional[str] = None) -> None:
+    """罗盘商品卡指标取数（后台线程）。需已登录罗盘；按商品ID 逐个调接口落 JSON + 入表。"""
+    try:
+        task = storage.get_task(task_id)
+        biz_date = task["date"] if task else (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        pids = _dedup_pids(task_id)
+        if not pids:
+            storage.update_task(task_id, status="no_data", stage="compass_done", message="无商品可查询商品卡指标")
+            _set_job(task_id, stage="compass_done", running=False, message="无商品可查询")
+            return
+
+        _set_job(task_id, stage="compass", running=True, total=len(pids), done=0,
+                 message=f"罗盘商品卡取数中… 共 {len(pids)} 个商品")
+        out_dir = str((config.DATA_DIR / "compass" / task_id).resolve())
+        out_json = str((config.DATA_DIR / f"compass_{task_id}.json").resolve())
+
+        from .workers_py.download_compass import download_compass
+        session = _get_session(account)
+        with _BROWSER_BUSY:
+            summary = download_compass(session, pids, biz_date, biz_date, out_dir, out_json)
+
+        # 逐商品读回落盘 JSON → 入 compass_cards 表
+        for rec in summary.get("results", []):
+            fp = rec.get("file") or ""
+            if rec.get("status") == "done" and fp and os.path.exists(fp):
+                try:
+                    with open(fp, "r", encoding="utf-8") as f:
+                        payload = json.load(f)
+                    item = payload.get("item") or {}
+                    storage.upsert_compass_card(task_id, rec["product_id"], item, file_path=fp)
+                except Exception as e:  # 单条落表失败不影响其它
+                    rec["message"] = (rec.get("message") or "") + f"（入表失败：{str(e)[:80]}）"
+        # 记录每个商品的 short status 到 job（不覆盖视频下载状态）
+        per_status = {r["product_id"]: r for r in summary.get("results", [])}
+        done = summary.get("done", 0)
+        nodata = summary.get("no_data", 0)
+        failed = summary.get("failed", 0)
+        msg = f"商品卡指标完成：成功 {done}，无数据 {nodata}（跨店铺不可见），失败 {failed}"
+        storage.update_task(task_id, status="done", stage="compass_done", message=msg)
+        _set_job(task_id, stage="compass_done", running=False, message=msg,
+                 detail={k: summary.get(k) for k in ("done", "no_data", "failed")},
+                 compass_status={pid: per_status[pid].get("status") for pid in per_status})
+    except Exception as e:
+        storage.update_task(task_id, status="failed", message=str(e)[:300])
+        _set_job(task_id, stage="compass", running=False,
+                 message="商品卡取数失败：" + str(e).splitlines()[0][:120],
+                 error=str(e)[:500], trace=traceback.format_exc()[-1500:])
+
+
+class DownloadBody(BaseModel):
+    account: Optional[str] = None  # 指定用哪个账号的登录态下载；None=默认账号
+    date_from: Optional[str] = None  # 视频统计起始日 YYYY-MM-DD（含）；未传=昨天
+    date_to: Optional[str] = None    # 视频统计结束日 YYYY-MM-DD（含）；未传=昨天
+    per_product: Optional[int] = None  # 每商品目标视频总数；0=不限（全部返回数据）
+    product_ids: Optional[List[str]] = None  # 只下载选中商品；None/空=任务全部商品
+    download_dir: Optional[str] = None  # 自定义下载根目录；实际文件在 <目录>/<task_id>/
+
+
+@app.post("/api/tasks/{task_id}/compass")
+def api_compass(task_id: str, body: Optional[DownloadBody] = None):
+    """罗盘商品卡指标取数（后台线程）：按商品ID 调商品卡列表接口，落 JSON 并写入 compass_cards。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    job = _get_job(task_id)
+    if job and job.get("running"):
+        raise HTTPException(409, "任务进行中")
+    from . import chrome_profiles as profiles
+    account = (body.account if body else None) or (profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
+    if not profiles.profile_exists(account):
+        raise HTTPException(400, f"未知账号 {account}")
+    _set_job(task_id, stage="compass", running=True, account=account)
+    _start_background(task_id, f"compass-{task_id[:8]}", _run_compass, task_id, account)
+    return {"ok": True, "account": account}
+
+
+@app.post("/api/tasks/{task_id}/download")
+def api_download(task_id: str, body: Optional[DownloadBody] = None):
+    task = storage.get_task(task_id)
+    if not task:
+        raise HTTPException(404, "task not found")
+    job = _get_job(task_id)
+    if job and job.get("running"):
+        raise HTTPException(409, "任务进行中")
+    from . import chrome_profiles as profiles
+    account = (body.account if body else None) or (profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
+    if not profiles.profile_exists(account):
+        raise HTTPException(400, f"未知账号 {account}")
+
+    # 日期范围：未传 → date_from = date_to = 昨天（业务日期单日），不再固定 N 天
+    try:
+        begin, end = resolve_download_range(
+            body.date_from if body else None,
+            body.date_to if body else None,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    # 每商品目标数：默认 config.VIDEOS_PER_PRODUCT，范围 0..100（0=不限）
+    if body is not None and body.per_product is not None:
+        try:
+            per_product = int(body.per_product)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "per_product 应为整数")
+        if per_product < 0 or per_product > 100:
+            raise HTTPException(400, "per_product 取值应为 0..100")
+    else:
+        per_product = int(getattr(config, "VIDEOS_PER_PRODUCT", 0))
+
+    # 下载文件夹：本次指定优先；否则沿用任务已保存目录；都没有则默认 files/<task_id>
+    chosen_dir = ""
+    if body is not None and str(body.download_dir or "").strip():
+        try:
+            chosen_dir = str(_normalize_dir(str(body.download_dir)))
+        except ValueError as e:
+            raise HTTPException(400, f"下载文件夹无效：{e}")
+        storage.update_task(task_id, download_dir=chosen_dir)
+    else:
+        chosen_dir = str((storage.get_task(task_id) or {}).get("download_dir") or "")
+    actual_out = str(_task_out_dir(task_id))
+
+    # 商品过滤：只下载选中商品；未传=任务全部商品
+    # 契约保留 product_ids（商品ID去重，前端仍按商品勾选），实际下载目标是
+    # (子账号, 商品) 对（同一商品在 N 个子账号下 = N 条，各下各的）。
+    all_pids = _dedup_pids(task_id)
+    selected, unknown = filter_download_pids(
+        all_pids, body.product_ids if body else None)
+    if unknown:
+        raise HTTPException(400, "选中商品不在任务商品中：" + ", ".join(unknown[:8]))
+    selected_targets = _select_targets(task_id, selected)
+
+    # 下载来源固定为罗盘短视频榜；类目固定「服饰内衣/服装/全部」，按商品 ID 搜索。
+    src = "rank"
+    category_path = [x.strip() for x in str(getattr(config, "RANK_CATEGORY_PATH", "")).split("/")
+                     if x.strip()]
+
+    from .workers_py.download_videos import date_type_for
+    date_type = date_type_for(begin, end)
+
+    download_range = {
+        "begin": begin, "end": end, "date_from": begin, "date_to": end,
+        "date_type": date_type, "per_product": per_product,
+        "product_ids": selected, "product_count": len(selected),
+        # 实际下载目标：(子账号, 商品) 对（同商品多子账号时条数 > 商品数）
+        "targets": selected_targets, "target_count": len(selected_targets),
+        "source": src, "category_path": category_path,
+        "download_dir": chosen_dir, "out_dir": actual_out,
+    }
+
+    _set_job(task_id, stage="download", running=True, account=account, source=src,
+             download_range=download_range,
+             message=f"{_source_label()}下载任务已启动（账号：{account}，"
+                     f"{begin}~{end}（{date_type}），{len(selected)} 个商品 / "
+                     f"{len(selected_targets)} 个（子账号×商品）目标，"
+                     f"每目标 {('不限' if per_product == 0 else per_product)} 个，"
+                     f"类目 {'/'.join(category_path)}，目录 {actual_out}）")
+    _start_background(task_id, f"download-{task_id[:8]}", _run_download,
+                      task_id, account, begin, end, per_product, selected_targets)
+    return {"ok": True, "account": account, "begin": begin, "end": end,
+            "per_product": per_product, "product_ids": selected,
+            "product_count": len(selected), "targets": selected_targets,
+            "target_count": len(selected_targets), "source": src,
+            "category_path": category_path, "download_dir": chosen_dir,
+            "out_dir": actual_out, "download_range": download_range}
+
+
+@app.post("/api/tasks/{task_id}/download-shards")
+def api_download_shards(task_id: str, body: Optional[DownloadBody] = None):
+    """罗盘多标签并行分片下载（单 Chrome · 多 profile · 各登录身份额度叠加）。
+
+    业务口径：罗盘只作下载工具，不分店铺；账号/商品归属以取数映射为准。
+    与 /download 的区别：不指定账号、不切换 profile，而是同时复用各 profile 窗口里
+    已登录罗盘的标签并行下载（每个罗盘登录身份一个下载通道，通道内串行、通道间并行）。
+    通道发现与分片在后台线程里完成，进度/每通道统计写到 job。
+    """
+    task = storage.get_task(task_id)
+    if not task:
+        raise HTTPException(404, "task not found")
+    job = _get_job(task_id)
+    if job and job.get("running"):
+        raise HTTPException(409, "任务进行中")
+
+    try:
+        begin, end = resolve_download_range(
+            body.date_from if body else None,
+            body.date_to if body else None,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    if body is not None and body.per_product is not None:
+        try:
+            per_product = int(body.per_product)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "per_product 应为整数")
+        if per_product < 0 or per_product > 100:
+            raise HTTPException(400, "per_product 取值应为 0..100")
+    else:
+        per_product = int(getattr(config, "VIDEOS_PER_PRODUCT", 0))
+
+    if body is not None and str(body.download_dir or "").strip():
+        try:
+            chosen_dir = str(_normalize_dir(str(body.download_dir)))
+        except ValueError as e:
+            raise HTTPException(400, f"下载文件夹无效：{e}")
+        storage.update_task(task_id, download_dir=chosen_dir)
+    actual_out = str(_task_out_dir(task_id))
+
+    all_pids = _dedup_pids(task_id)
+    selected, unknown = filter_download_pids(
+        all_pids, body.product_ids if body else None)
+    if unknown:
+        raise HTTPException(400, "选中商品不在任务商品中：" + ", ".join(unknown[:8]))
+    selected_targets = _select_targets(task_id, selected)
+
+    conc_cap = int(getattr(config, "DOWNLOAD_CONCURRENCY", 1))
+    _set_job(task_id, stage="download", running=True, source="rank", channels=[],
+             message=f"{_source_label()}多标签并行下载任务已启动：{begin}~{end}，"
+                     f"{len(selected)} 个商品 / {len(selected_targets)} 个（子账号×商品）目标，"
+                     f"每目标 {('不限' if per_product == 0 else per_product)} 个；"
+                     f"并发通道上限 ≤{conc_cap}（=min(通道数, DOWNLOAD_CONCURRENCY)），"
+                     f"正在发现罗盘下载通道…")
+    _start_background(task_id, f"download-shards-{task_id[:8]}", _run_download_by_shop,
+                      task_id, None, begin, end, per_product, selected_targets, None)
+    return {"ok": True, "begin": begin, "end": end, "per_product": per_product,
+            "product_ids": selected, "targets": selected_targets,
+            "target_count": len(selected_targets),
+            "concurrency_cap": conc_cap,
+            "out_dir": actual_out}
+
+
+@app.get("/api/tasks/{task_id}/stats/by-account")
+def api_stats_by_account(task_id: str):
+    """按账号聚合的下载/视频统计。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    return {"task_id": task_id, "accounts": storage.stats_by_account(task_id)}
+
+
+def _live_subaccounts(session) -> Tuple[Set[str], Dict[str, str], str]:
+    """运行时动态枚举当前 Chrome 登录主账号下的子账号（广告户）清单。
+
+    数据源：现有动态枚举能力（list_ebps 解析当前登录用户所属主体 →
+    list_org_accounts 读该主体下全部广告户），**不写死**任何 advertiser_id /
+    子账号名称 / profile 名。
+    返回 (advertiser_id 集合, advertiser_id→名称, 说明)；
+    枚举失败返回空集合 + 说明，调用方据此不阻断（按 jobs 原样执行）。
+    """
+    try:
+        from .browser.ebp import list_ebps
+        from .browser.org_accounts import list_org_accounts
+    except Exception as e:  # noqa: BLE001
+        return set(), {}, f"子账号清单枚举不可用：{str(e).splitlines()[0][:120]}"
+    try:
+        orgs = list_ebps(session)
+    except Exception as e:  # noqa: BLE001
+        return set(), {}, f"子账号清单枚举失败（主体解析异常）：{str(e).splitlines()[0][:120]}"
+    if not orgs:
+        return set(), {}, "子账号清单枚举失败：未解析到当前登录所属主体，按原计划执行"
+    ids: Set[str] = set()
+    names: Dict[str, str] = {}
+    err = ""
+    for org in orgs:
+        rid = str((org or {}).get("rootId") or "")
+        if not rid:
+            continue
+        try:
+            rows = list_org_accounts(session, rid)
+        except Exception as e:  # noqa: BLE001
+            err = str(e).splitlines()[0][:120]
+            continue
+        for a in rows or []:
+            aid = str(a.get("advertiser_id") or "")
+            if not aid:
+                continue
+            ids.add(aid)
+            nm = str(a.get("name") or "")
+            if nm and not names.get(aid):
+                names[aid] = nm
+    if not ids:
+        return set(), {}, f"子账号清单枚举失败（主体下未读到账户：{err or '空结果'}），按原计划执行"
+    return ids, names, f"运行时子账号清单 {len(ids)} 户"
+
+
+def _upload_batch_size() -> int:
+    """批量上传单批上限（默认 8，可用 JULIANG_UPLOAD_BATCH_SIZE 覆盖，范围 1..20）。"""
+    try:
+        n = int(str(os.environ.get("JULIANG_UPLOAD_BATCH_SIZE") or "8").strip())
+    except (TypeError, ValueError):
+        n = 8
+    return max(1, min(20, n))
+
+
+def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_dir: str) -> dict:
+    """按 docx 回传到计划素材：uni-prom → 计划 → 素材 → 添加视频 → 上传视频。
+
+    按「子账号」并发（config.UPLOAD_CONCURRENCY）：一个子账号 = 一个并发槽，
+    同户内的计划/视频全部由该槽串行处理并复用同一个标签；不同子账号之间才并发。
+    上传前先用运行时动态枚举的子账号清单对账，清单里没有的户不执行（逐条 failed）。
+
+    归属匹配（关键）：视频只回传到**它自己那个子账号**的计划上——
+    `videos.advertiser_id` 必须与 `plans.advertiser_id` 相同（再加 product_id 定位），
+    避免同一商品在多个子账号下时视频串户。
+    """
+    # 商品 → 子账号集合（来自取数结果，动态读取；用于历史视频 advertiser_id 为空时回退）
+    product_adv: Dict[str, set] = {}
+    adv_names: Dict[str, str] = {}
+    for p in storage.list_product_advertisers(task_id):
+        pid = str(p.get("product_id") or "")
+        adv = str(p.get("advertiser_id") or "")
+        if pid and adv:
+            product_adv.setdefault(pid, set()).add(adv)
+        if adv and str(p.get("advertiser_name") or "") and not adv_names.get(adv):
+            adv_names[adv] = str(p.get("advertiser_name") or "")
+
+    # 视频按 (子账号, 商品) 归组；历史空 advertiser_id 仅在「唯一归属」时回填
+    videos_by_key: Dict[Tuple[str, str], list] = {}
+    ambiguous: List[dict] = []
+    for v in storage.list_videos(task_id):
+        pid = str(v.get("product_id") or "")
+        fp = str(v.get("file_path") or "")
+        if not pid or not fp or not os.path.exists(fp):
+            continue
+        adv = str(v.get("advertiser_id") or "")
+        if not adv:
+            cand = product_adv.get(pid) or set()
+            if len(cand) == 1:
+                adv = next(iter(cand))  # 唯一归属：回填该子账号
+            elif len(cand) > 1:
+                # 多归属：不猜（否则可能串户），记为 skipped_ambiguous
+                ambiguous.append({
+                    "product_id": pid, "ad_id": "",
+                    "advertiser_id": "",
+                    "candidates": sorted(cand),
+                    "file": os.path.basename(fp),
+                    "video_id": str(v.get("video_id") or Path(fp).stem),
+                    "status": "skipped_ambiguous",
+                    "message": "历史视频未记录子账号且该商品对应多个子账号，跳过（不猜归属）",
+                })
+                continue
+        videos_by_key.setdefault((adv, pid), []).append(v)
+
+    all_pids = set(_dedup_pids(task_id))
+    plans_by_pid: Dict[str, list] = {}
+    for p in storage.list_plans(task_id):
+        pid = str(p.get("product_id") or "")
+        if pid:
+            plans_by_pid.setdefault(pid, []).append(p)
+
+    def _plans_for_key(key: Tuple[str, str]) -> list:
+        adv, pid = key
+        # 同时匹配子账号 + 商品：只取同户同商品的计划
+        plist = [p for p in plans_by_pid.get(pid, [])
+                 if str(p.get("advertiser_id") or "") == adv]
+        if body.aavid:
+            filtered = [p for p in plist if str(p.get("advertiser_id") or "") == str(body.aavid)]
+            if filtered:
+                plist = filtered
+        with_orders = [p for p in plist if int(p.get("orders") or 0) > 0]
+        return with_orders or plist
+
+    def _video_local_id(v: dict) -> str:
+        fp = str(v.get("file_path") or "")
+        return str(v.get("video_id") or Path(fp).stem)
+
+    def _key_pending(key: Tuple[str, str]) -> bool:
+        """该（子账号×商品）下是否还有未成功回传的（计划×视频）。"""
+        plist = _plans_for_key(key)
+        if not plist:
+            return True  # 无计划会记 failed，保留一次让用户看到原因
+        vids = videos_by_key.get(key, [])
+        for p in plist:
+            ad_id = str(p.get("ad_id") or "")
+            for v in vids:
+                if not storage.material_exists_for_plan(ad_id, _video_local_id(v)):
+                    return True
+        return False
+
+    def _key_existing_pairs(key: Tuple[str, str]) -> int:
+        """该组合下已存在的（计划×视频）成功回传条数（用于全量完成时的幂等跳过计数）。"""
+        plist = _plans_for_key(key)
+        vids = videos_by_key.get(key, [])
+        n = 0
+        for p in plist:
+            ad_id = str(p.get("ad_id") or "")
+            for v in vids:
+                if storage.material_exists_for_plan(ad_id, _video_local_id(v)):
+                    n += 1
+        return n
+
+    def _key_orders(key: Tuple[str, str]) -> int:
+        return sum(int(p.get("orders") or 0) for p in _plans_for_key(key))
+
+    # 按订单量优先排序（同订单按广告户/商品稳定排序），保证有限批次先传高价值商品
+    keys_all = sorted((k for k in videos_by_key if k[1] in all_pids),
+                      key=lambda k: (-_key_orders(k), k[0], k[1]))
+    if not keys_all:
+        raise HTTPException(400, "该任务没有可上传的视频文件，请先完成视频下载")
+
+    # 真实回传时跳过「全部视频都已存在」的组合，便于前端自动分批推进下一批
+    pending_keys = list(keys_all) if body.dry_run else [k for k in keys_all if _key_pending(k)]
+    if not pending_keys:
+        existing = sum(_key_existing_pairs(k) for k in keys_all)
+        return {
+            "ok": True, "dry_run": False, "page_recognized": True,
+            "planned": [], "planned_count": 0, "would_upload": 0,
+            "would_upload_videos": 0, "uploaded": 0, "failed": 0,
+            "skipped": existing, "rejected_spec": 0,
+            "skipped_ambiguous": len(ambiguous), "results": list(ambiguous),
+            "account": account, "limit": body.limit, "advertisers": {},
+            "page_note": "", "target": "plan",
+            "remaining_keys": 0, "pending_keys_total": 0, "batch_keys": 0,
+        }
+
+    keys = pending_keys[: body.limit]
+    remaining_keys = max(0, len(pending_keys) - len(keys))
+
+    targets: List[tuple] = []
+    for key in keys:
+        chosen = _plans_for_key(key)
+        if not chosen:
+            targets.append((key, None))
+        for p in chosen:
+            targets.append((key, p))
+
+    from .workers_py import upload_plan as upload_plan_mod
+    from .workers_py.upload_plan import upload_plan_video
+    results: List[dict] = list(ambiguous)
+    planned: List[dict] = []
+    jobs: List[dict] = []
+    uploaded = 0
+    failed = 0
+    skipped = 0
+    rejected = 0
+    skipped_ambiguous = len(ambiguous)
+
+    for key, plan in targets:
+        adv, pid = key
+        vids = videos_by_key.get(key, [])
+        if not plan:
+            msg_no_plan = "未找到该商品在该子账号下的计划"
+            results.append({"product_id": pid, "ad_id": "", "advertiser_id": adv,
+                            "advertiser_name": adv_names.get(adv, ""),
+                            "status": "failed", "message": msg_no_plan})
+            failed += 1
+            # 状态机制：把「未找到计划」按视频持久化，服务重启后前端仍可追溯
+            for v in vids:
+                fp_v = str(v.get("file_path") or "")
+                try:
+                    storage.record_uploaded_material(
+                        task_id, pid, fp_v, name=os.path.basename(fp_v),
+                        video_id=str(v.get("video_id") or Path(fp_v).stem),
+                        advertiser_id=adv, status="failed", message=msg_no_plan,
+                        ad_id="", target_kind="plan_creative", profile=account)
+                except Exception:  # noqa: BLE001
+                    pass
+            continue
+        ad_id = str(plan.get("ad_id") or "")
+        advertiser_id = adv
+        for v in vids:
+            fp = str(v.get("file_path") or "")
+            local_id = str(v.get("video_id") or Path(fp).stem)
+            item = {"product_id": pid, "ad_id": ad_id,
+                    "advertiser_id": advertiser_id,
+                    "advertiser_name": adv_names.get(advertiser_id, ""),
+                    "video_file": fp,
+                    "video_id": local_id, "would_upload": True}
+            planned.append(item)
+            if body.dry_run:
+                results.append({"product_id": pid, "ad_id": ad_id,
+                                "advertiser_id": advertiser_id,
+                                "file": os.path.basename(fp), "status": "planned",
+                                "message": "dry-run：未提交计划素材"})
+                continue
+            if storage.material_exists_for_plan(ad_id, local_id):
+                skipped += 1
+                r = {"product_id": pid, "ad_id": ad_id, "advertiser_id": advertiser_id,
+                     "file": os.path.basename(fp), "video_id": local_id,
+                     "status": "skipped_already_present",
+                     "message": "同计划已存在该视频，跳过（不重复上传）"}
+                results.append(r)
+                # 把「已存在跳过」也记为成功态，下次不再重复检查
+                try:
+                    storage.record_uploaded_material(
+                        task_id, pid, fp, name=os.path.basename(fp),
+                        video_id=local_id, advertiser_id=advertiser_id,
+                        status="skipped_already_present",
+                        message=str(r.get("message") or ""),
+                        ad_id=ad_id, target_kind="plan_creative", profile=account)
+                except Exception:  # noqa: BLE001
+                    pass
+                _set_job(task_id, upload={
+                    "target": "plan", "dry_run": False,
+                    "total_plans": len(planned), "done_plans": len(results),
+                    "uploaded": uploaded, "failed": failed, "skipped": skipped,
+                    "rejected_spec": rejected, "current": r,
+                })
+                continue
+            jobs.append(item)
+
+    used_account = account
+    session = None
+    if not body.dry_run and jobs:
+        # 简单模型：回传只使用当前账号，不跨 profile 切换。
+        # 当前账号千川不可用就直接报错，由用户登录后重试。
+        try:
+            session = _get_session(account)
+        except Exception as e:  # noqa: BLE001
+            msg = f"当前账号 {account} 无法取得 Chrome 会话：{str(e).splitlines()[0][:160]}"
+            for j in jobs:
+                results.append({"product_id": j["product_id"], "ad_id": j["ad_id"],
+                                "advertiser_id": j["advertiser_id"],
+                                "file": os.path.basename(j["video_file"]),
+                                "video_id": j["video_id"], "status": "failed",
+                                "message": msg})
+                failed += 1
+            jobs = []
+
+    # 运行时对账：用现有动态枚举能力读一次 Chrome 当前主账号下的子账号清单，
+    # 与本次 jobs 的 advertiser_id 集合核对（清单不写死，全部来自运行时页面/接口）。
+    # 枚举失败时 live_advs 为空 → 不阻断，按 jobs 原样执行。
+    live_advs: Set[str] = set()
+    live_names: Dict[str, str] = {}
+    live_note = ""
+    if session is not None and jobs:
+        live_advs, live_names, live_note = _live_subaccounts(session)
+
+    dropped: List[dict] = []  # 清单里找不到的子账号 → 其计划逐条记 failed，不静默跳过
+    if live_advs and jobs:
+        missing = {j["advertiser_id"] for j in jobs if j["advertiser_id"] not in live_advs}
+        if missing:
+            kept: List[dict] = []
+            for j in jobs:
+                (dropped if j["advertiser_id"] in missing else kept).append(j)
+            jobs = kept
+
+    # 按「子账号 → 计划」两层分片：同一子账号的全部计划由**同一个 worker 串行**处理
+    # （避免同户并发切户互踩），只有不同子账号之间才并发。
+    # 每个 worker 只开 1 个标签，在同一子账号内复用该标签跑完全部计划，用完即关。
+    adv_groups: Dict[str, Dict[str, List[dict]]] = {}
+    for j in jobs:
+        adv_groups.setdefault(j["advertiser_id"], {}).setdefault(j["ad_id"], []).append(j)
+
+    # 计数器 / results / 任务进度被多个上传线程共用，统一用一把锁保护，避免竞态丢结果。
+    stats_lock = threading.Lock()
+
+    def _record(j: dict, r: dict) -> None:
+        """单个视频结果落账：计数器 + 素材记账 + 任务进度（全程持锁）。"""
+        nonlocal uploaded, failed, skipped, rejected
+        fp = j["video_file"]
+        r["product_id"] = j["product_id"]
+        r["advertiser_id"] = j["advertiser_id"]
+        r["file"] = os.path.basename(fp)
+        with stats_lock:
+            results.append(r)
+            r_status = str(r.get("status") or "failed")
+            r_msg = str(r.get("message") or "")
+            material_id = str(r.get("material_id") or "")
+            if r_status == "uploaded":
+                uploaded += 1
+            elif r_status == "skipped_already_present":
+                skipped += 1
+            elif r_status == "rejected_spec":
+                rejected += 1
+            else:
+                failed += 1
+            # 状态机制：成功、已存在跳过、规格不符、失败都持久化，成功后不再处理，
+            # 失败/规格不符可在下次重试时更新为最新状态与原因。
+            if r_status in ("uploaded", "skipped_already_present", "rejected_spec", "failed"):
+                storage.record_uploaded_material(
+                    task_id, j["product_id"], fp, name=os.path.basename(fp),
+                    video_id=str(r.get("video_id") or j["video_id"]),
+                    advertiser_id=j["advertiser_id"],
+                    status=r_status, message=r_msg,
+                    ad_id=str(r.get("ad_id") or j["ad_id"]), target_kind="plan_creative",
+                    creative_id=(material_id if r_status == "uploaded" else ""),
+                    item_id=(material_id if r_status == "uploaded" else ""),
+                    profile=used_account,
+                )
+            _set_job(task_id, upload={
+                "target": "plan", "dry_run": False,
+                "total_plans": len(planned), "done_plans": len(results),
+                "uploaded": uploaded, "failed": failed, "skipped": skipped,
+                "rejected_spec": rejected, "current": r,
+            })
+
+    # 子账号对账结果落账：清单里找不到的户，其计划逐条 failed 并写清原因（不静默跳过）。
+    for j in dropped:
+        aid = j["advertiser_id"]
+        nm = adv_names.get(aid) or live_names.get(aid) or ""
+        label = f"{nm}（{aid}）" if nm else aid
+        _record(j, {"status": "failed", "ad_id": j["ad_id"], "video_id": j["video_id"],
+                    "message": f"当前主账号下未找到子账号 {label}，该计划未执行回传"})
+
+    def _run_advertiser_group(plan_groups: Dict[str, List[dict]]) -> None:
+        """一个并发槽 = 一个子账号：开 1 个专用上传标签，复用该标签顺序跑完本户全部计划，用完即关。
+
+        同户内串行（避免同一广告户并发切户/切页互相打断），不同户之间才并发；
+        标签按子账号复用，不为每个计划重开标签（减少导航/新开标签开销）。
+        上传只操作自己的标签、不调用 session.fetch_json，因此**不套 _BROWSER_BUSY 全局锁**，
+        否则并发会退化为串行。
+        """
+        my_tab = None
+        try:
+            try:
+                # 必须建在目标 profile 的 browserContext 内，避免落进其它未登录千川的 profile
+                my_tab = session.new_tab() if hasattr(session, "new_tab") else session.page.new_tab()
+            except Exception:  # noqa: BLE001
+                my_tab = None  # 取不到时退回会话工作标签（与旧版一致）
+            for plan_jobs in plan_groups.values():  # 本户内的各个计划（顺序）
+                # 同一计划多个视频时优先一次性批量提交（单次打开上传抽屉，多文件一起上传确认）；
+                # 单视频或测试替换了单条上传函数时仍走原路径，保持兼容。
+                batch_fn = getattr(upload_plan_mod, "upload_plan_batch", None)
+                if len(plan_jobs) > 1 and callable(batch_fn) and \
+                        getattr(upload_plan_video, "__module__", "") == "app.workers_py.upload_plan":
+                    batch_limit = _upload_batch_size()
+                    for bstart in range(0, len(plan_jobs), batch_limit):
+                        chunk = plan_jobs[bstart:bstart + batch_limit]
+                        batch_ok = False
+                        if len(chunk) > 1:
+                            try:
+                                brs = batch_fn(session, chunk[0]["advertiser_id"],
+                                               chunk[0]["ad_id"],
+                                               [j["video_file"] for j in chunk], tab=my_tab)
+                            except Exception:  # noqa: BLE001
+                                brs = None
+                            if isinstance(brs, list) and len(brs) == len(chunk):
+                                batch_ok = True
+                                for j, r in zip(chunk, brs):
+                                    _record(j, r)
+                        if batch_ok:
+                            continue
+                        # 批量异常/结果数量不符（含拆批剩余的单条）：逐视频回退单条上传
+                        for j in chunk:
+                            try:
+                                r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
+                                                      j["video_file"], tab=my_tab)
+                            except Exception as e:  # noqa: BLE001
+                                r = {"status": "failed", "ad_id": j["ad_id"],
+                                     "video_id": j["video_id"],
+                                     "message": f"上传异常：{type(e).__name__}: "
+                                                f"{str(e).splitlines()[0][:160]}"}
+                            _record(j, r)
+                    continue
+                for j in plan_jobs:  # 计划内的各个视频（顺序）
+                    try:
+                        r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
+                                              j["video_file"], tab=my_tab)
+                    except Exception as e:  # noqa: BLE001
+                        # 单个视频异常不能吞掉结果：转成 failed 记录，该计划剩余视频继续。
+                        r = {"status": "failed", "ad_id": j["ad_id"],
+                             "video_id": j["video_id"],
+                             "message": f"上传异常：{type(e).__name__}: "
+                                        f"{str(e).splitlines()[0][:160]}"}
+                    _record(j, r)
+        finally:
+            # 并发槽结束（正常或异常）都关闭自己的标签，不在 9223 里留后台标签占资源。
+            if my_tab is not None:
+                try:
+                    my_tab.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    if adv_groups:
+        # 并发度取运行期配置（/api/settings 可即时修改），且不超过实际**子账号**数
+        # （并发槽按子账号算，不按计划数）；并发度 1 时线程池等价于串行。
+        workers = max(1, min(int(getattr(config, "UPLOAD_CONCURRENCY", 2)), len(adv_groups)))
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="upload-plan") as pool:
+            futures = [pool.submit(_run_advertiser_group, grp) for grp in adv_groups.values()]
+            # result() 让 worker 内未捕获异常不被静默吞掉。
+            for f in futures:
+                f.result()
+
+    summary = {
+        "ok": failed == 0,
+        "dry_run": bool(body.dry_run),
+        "page_recognized": True,
+        "planned": planned,
+        "planned_count": len(planned),
+        "would_upload": len(planned),
+        "would_upload_videos": len(planned),
+        "uploaded": uploaded if not body.dry_run else 0,
+        "failed": failed if not body.dry_run else 0,
+        "skipped": skipped,
+        "rejected_spec": rejected,
+        # 历史视频未记录子账号且商品对应多个子账号：无法安全判定归属，跳过并在此说明
+        "skipped_ambiguous": skipped_ambiguous,
+        "results": results,
+        "account": account,
+        "limit": body.limit,
+        "advertisers": {},
+        # 运行时子账号清单对账说明（枚举失败/成功户数；无则空串）
+        "page_note": live_note,
+        "target": "plan",
+        # 本批未覆盖、仍待回传的（子账号×商品）组合数（供前端自动分批循环判断）
+        "remaining_keys": remaining_keys,
+        "pending_keys_total": len(pending_keys),
+        "batch_keys": len(keys),
+    }
+    return summary
+
+
+def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: str) -> None:
+    """后台线程：按 docx 回传到计划素材，并把进度/结果写入 _JOBS 与 tasks。"""
+    upload = {
+        "target": "plan",
+        "dry_run": bool(body.dry_run),
+        "total_plans": 0,
+        "done_plans": 0,
+        "uploaded": 0,
+        "failed": 0,
+        "skipped": 0,
+        "rejected": 0,
+        "skipped_ambiguous": 0,
+        "current": None,
+    }
+
+    def _sync_upload() -> None:
+        _set_job(task_id, upload=dict(upload))
+
+    try:
+        vl_result = _upload_plan_material(task_id, body, account, video_dir)
+        if isinstance(vl_result, dict):
+            results = vl_result.get("results") or []
+            upload["uploaded"] = int(vl_result.get("uploaded") or 0)
+            upload["failed"] = int(vl_result.get("failed") or 0)
+            upload["skipped"] = int(vl_result.get("skipped") or 0)
+            upload["rejected"] = int(vl_result.get("rejected_spec") or 0)
+            upload["skipped_ambiguous"] = int(vl_result.get("skipped_ambiguous") or 0)
+            upload["total_plans"] = int(vl_result.get("planned_count") or len(results))
+            upload["done_plans"] = len(results)
+            upload["current"] = results[-1] if results else None
+        summary = dict(vl_result or {})
+        summary["uploaded"] = upload["uploaded"]
+        summary["failed"] = upload["failed"]
+        summary["target"] = "plan"
+        if body.dry_run:
+            status = "done"
+            msg = f"dry-run 完成：计划 {upload['total_plans']} 条，未写入千川"
+        elif upload["uploaded"] > 0:
+            status = "done"
+            msg = (f"计划素材上传完成：成功 {upload['uploaded']}，"
+                   f"跳过已存在 {upload.get('skipped', 0)}，"
+                   f"规格不符 {upload.get('rejected', 0)}，失败 {upload['failed']}")
+        elif upload.get("rejected", 0) > 0 and upload["failed"] == 0:
+            status = "failed"
+            msg = (f"素材未回传：{upload['rejected']} 条被平台判定规格不符"
+                   f"（如 540×960 低于千川竖版要求 720×1280）")
+        elif upload["failed"] > 0:
+            status = "failed"
+            msg = f"计划素材上传失败：成功 0，失败 {upload['failed']}"
+        elif upload.get("skipped", 0) > 0:
+            status = "done"
+            msg = f"计划素材已存在，跳过 {upload['skipped']} 条（未重复上传）"
+        else:
+            status = "no_data"
+            msg = "未上传任何计划素材"
+        if upload.get("skipped_ambiguous", 0) > 0:
+            # 历史视频无子账号归属且商品对应多个子账号：不猜测，明确告知
+            msg += f"；另有 {upload['skipped_ambiguous']} 条历史视频子账号归属不明（商品对应多个子账号），已跳过"
+        _set_job(task_id, stage="upload_done", running=False, upload=summary,
+                 error=None, message=msg)
+        storage.update_task(task_id, status=status, stage="upload_done", message=msg[:300])
+    except HTTPException as e:
+        msg = f"HTTP {e.status_code}: {e.detail}"
+        _set_job(task_id, stage="upload", running=False, error=msg[:500],
+                 trace=traceback.format_exc()[:3000], upload=dict(upload))
+        storage.update_task(task_id, status="failed", message=msg[:300])
+    except Exception as e:  # noqa: BLE001
+        msg = f"{type(e).__name__}: {e}"
+        _set_job(task_id, stage="upload", running=False, error=msg[:500],
+                 trace=traceback.format_exc()[:3000], upload=dict(upload))
+        storage.update_task(task_id, status="failed", message=msg[:300])
+
+
+def _resolve_upload_account(account: Optional[str]) -> Tuple[str, str]:
+    """回传自动选择「巨量账号」（千川已登录 profile）。
+
+    - 前端指定且该 profile 千川已登录 → 直接用；
+    - 指定的是罗盘账号/未登录千川 → 自动切换到任一已登录千川的巨量账号；
+    - 未指定 → 自动选已登录千川的账号（没有则退回第一个 profile）。
+    返回 (实际账号, 切换说明)，不静默使用错误的罗盘账号去上传。
+    """
+    from .browser.session_factory import list_accounts
+    from . import chrome_profiles as profiles
+    try:
+        rows = list_accounts()
+    except Exception:
+        rows = []
+    names = [str(a.get("account") or a.get("name") or "") for a in rows if (a.get("account") or a.get("name"))]
+    if not names:
+        try:
+            names = [str(p.get("name") or "") for p in profiles.list_profiles() if p.get("name")]
+        except Exception:
+            names = []
+    qc_names = [nm for nm in names if bool(_qianchuan_cached(nm).get("ok"))]
+    req = str(account or "").strip()
+    if req and req not in names:
+        return req, ""  # 交给调用方现有的未知账号校验报错
+    if req:
+        if req in qc_names:
+            return req, ""
+        if qc_names:
+            return qc_names[0], f"账号 {req} 不是已登录千川的巨量账号，已自动切换到 {qc_names[0]}"
+        return req, "未检测到已登录千川的巨量账号，继续使用所选账号，请确认千川登录态"
+    if qc_names:
+        return qc_names[0], f"未指定账号，已自动选择巨量账号 {qc_names[0]}"
+    return (names[0] if names else "Default"), ""
+
+
+@app.post("/api/tasks/{task_id}/upload")
+def api_upload(task_id: str, body: UploadBody):
+    """按 docx 回传到「计划素材」：uni-prom → 计划 → 素材 → 添加视频 → 上传视频。
+
+    - 按商品对应计划（有单优先）上传，不再使用视频库。
+    - dry_run=true 只生成计划，不打开浏览器/不提交；真实提交需 confirmed=true 且 dry_run=false。
+    - 通过参数校验后立即返回 accepted，前端轮询 /api/tasks/{id} 的 job.upload 查看进度。
+    """
+    t = storage.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "task not found")
+    max_limit = int(getattr(config, "QC_UPLOAD_MAX", 20))
+    if body.limit is None or body.limit <= 0 or body.limit > max_limit:
+        raise HTTPException(400, f"limit 必须在 1..{max_limit} 之间（JULIANG_QC_UPLOAD_MAX 可调）")
+
+    target = "plan"
+
+    # 真实提交（非 dry-run）必须人工确认（保留 428 语义）。
+    if not body.dry_run and not body.confirmed:
+        raise HTTPException(428, "真实上传是写操作，需人工确认（confirmed=true 且 dry_run=false）")
+
+    from . import chrome_profiles as profiles
+    account, account_note = _resolve_upload_account(body.account)
+    if not profiles.profile_exists(account):
+        raise HTTPException(400, f"未知账号 {account}")
+
+    # 同一任务已有后台任务在跑（取数/下载/上传）时拒绝，避免并发占用浏览器。
+    running_job = _get_job(task_id)
+    if running_job and running_job.get("running"):
+        raise HTTPException(409, "任务进行中，请等待当前任务完成后再上传")
+
+    video_dir = str(_task_out_dir(task_id))
+
+    _set_job(
+        task_id,
+        stage="upload", running=True, error=None,
+        progress={"phase": "upload", "target": target, "dry_run": bool(body.dry_run),
+                  "message": "上传任务已提交，后台执行中…"},
+        upload={"target": target, "dry_run": bool(body.dry_run),
+                "total_plans": 0, "done_plans": 0, "uploaded": 0,
+                "failed": 0, "skipped": 0, "current": None},
+    )
+    storage.update_task(task_id, stage="upload", status="running")
+
+    _start_background(task_id, f"upload-{task_id[:8]}", _run_upload_task,
+                      task_id, body, account, video_dir)
+
+    return {"ok": True, "accepted": True, "task_id": task_id,
+            "target": target, "stage": "upload",
+            "account": account, "account_note": account_note}
+
+
+@app.get("/api/tasks/{task_id}/videos")
+def api_videos(task_id: str):
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    return {"videos": storage.list_videos(task_id)}
+
+
+@app.get("/api/tasks/{task_id}/videos/{video_id}/file")
+def api_video_file(task_id: str, video_id: str):
+    """下载落盘的视频文件（供前端播放/另存）。"""
+    for v in storage.list_videos(task_id):
+        if v["video_id"] == video_id:
+            fp = v.get("file_path", "")
+            if fp and os.path.exists(fp):
+                return FileResponse(fp, media_type="video/mp4", filename=f"{video_id}.mp4")
+            raise HTTPException(404, "视频文件不存在")
+    raise HTTPException(404, "视频不存在")
+
+
+# ---------------- 全局视频库（不按任务组织，便于统一预览/删除） ----------------
+
+@app.get("/api/videos")
+def api_all_videos():
+    """跨任务列出全部已下载视频；供视频库全局展示与删除。"""
+    rows = storage.list_all_videos()
+    for v in rows:
+        v["preview_url"] = f"/api/videos/record/{v['id']}/file"
+    save_dir = str(getattr(config, "VIDEO_SAVE_DIR", "") or "").strip()
+    return {
+        "videos": rows,
+        "video_save_dir": save_dir,
+        "default_video_save_dir": str(config.FILES_DIR.resolve()),
+    }
+
+
+@app.get("/api/videos/record/{record_id}/file")
+def api_global_video_file(record_id: int):
+    """全局视频库按 videos.id 播放文件。"""
+    rec = storage.get_video_record(record_id)
+    if not rec:
+        raise HTTPException(404, "视频不存在")
+    fp = str(rec.get("file_path") or "")
+    if fp and os.path.exists(fp):
+        return FileResponse(fp, media_type="video/mp4",
+                            filename=f"{rec.get('video_id') or record_id}.mp4")
+    raise HTTPException(404, "视频文件不存在")
+
+
+class VideoIdsBody(BaseModel):
+    ids: List[int] = []
+
+
+@app.post("/api/videos/delete")
+def api_global_delete_videos(body: VideoIdsBody):
+    """全局视频库批量删除：记录 + 磁盘文件（按 videos.id）。"""
+    removed = 0
+    files = 0
+    for rid in (body.ids or []):
+        try:
+            rec = storage.delete_video_record_by_id(int(rid))
+        except Exception:
+            rec = None
+        if not rec:
+            continue
+        removed += 1
+        fp = str(rec.get("file_path") or "")
+        if fp and _rm_file(fp, str(rec.get("task_id") or "")):
+            files += 1
+    return {"ok": True, "deleted_videos": removed, "removed_files": files}
+
+
+# ---------------- 删除（视频 / 整任务）----------------
+
+def _files_root() -> Path:
+    return config.FILES_DIR.resolve()
+
+
+def _under_files(p: str, task_id: str = "") -> bool:
+    """只允许删除任务下载目录之下的文件，防止误删/越权。"""
+    try:
+        rp = str(Path(p).resolve())
+        allowed = [str(_files_root())]
+        save_dir = str(getattr(config, "VIDEO_SAVE_DIR", "") or "").strip()
+        if save_dir:
+            allowed.append(str(Path(save_dir).expanduser().resolve()))
+        if task_id:
+            allowed.append(str(_task_out_dir(task_id)))
+        return any(rp == root or rp.startswith(root + os.sep) for root in allowed)
+    except Exception:
+        return False
+
+
+def _rm_file(p: str, task_id: str = "") -> bool:
+    if not p or not _under_files(p, task_id):
+        return False
+    try:
+        if os.path.isfile(p):
+            os.remove(p)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _rm_task_dir(task_id: str) -> bool:
+    d = _task_out_dir(task_id)
+    try:
+        rd = d.resolve()
+        allowed = str(_files_root())
+        stored = str((storage.get_task(task_id) or {}).get("download_dir") or "")
+        save_dir = str(getattr(config, "VIDEO_SAVE_DIR", "") or "").strip()
+        if stored:
+            allowed = str(Path(stored).expanduser().resolve())
+        elif save_dir:
+            allowed = str(Path(save_dir).expanduser().resolve())
+        if (rd == Path(allowed) or str(rd).startswith(allowed + os.sep)) and rd.is_dir():
+            shutil.rmtree(rd)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+@app.delete("/api/tasks/{task_id}")
+def api_delete_task(task_id: str):
+    """删除整个任务及其全部数据（取数/商品/下载/商品卡/视频/素材）+ 磁盘文件。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    job = _get_job(task_id)
+    if job and job.get("running"):
+        raise HTTPException(409, "任务进行中，无法删除")
+    removed_dir = _rm_task_dir(task_id)
+    info = storage.delete_task(task_id)
+    removed_files = sum(1 for fp in info.get("video_files", []) if _rm_file(fp, task_id))
+    with _JOBS_LOCK:
+        _JOBS.pop(task_id, None)
+    return {"ok": True, "deleted_task": task_id,
+            "removed_dir": removed_dir, "removed_video_files": removed_files}
+
+
+class TaskIdsBody(BaseModel):
+    ids: List[str] = []
+
+
+@app.post("/api/tasks/delete")
+def api_delete_tasks_bulk(body: TaskIdsBody):
+    """批量删除任务及其全部数据（取数/商品/下载/商品卡/视频/素材/计划/回传）+ 磁盘文件。
+
+    运行中的任务会被跳过并返回原因，避免删除正在写入的数据。
+    """
+    ids = list(dict.fromkeys(str(x) for x in (body.ids or []) if str(x)))
+    deleted: List[str] = []
+    skipped: List[Dict[str, str]] = []
+    removed_dirs = 0
+    removed_files = 0
+    for task_id in ids:
+        if not storage.get_task(task_id):
+            skipped.append({"id": task_id, "reason": "任务不存在"})
+            continue
+        job = _get_job(task_id)
+        if job and job.get("running"):
+            skipped.append({"id": task_id, "reason": "任务进行中"})
+            continue
+        if _rm_task_dir(task_id):
+            removed_dirs += 1
+        info = storage.delete_task(task_id)
+        removed_files += sum(1 for fp in info.get("video_files", []) if _rm_file(fp, task_id))
+        with _JOBS_LOCK:
+            _JOBS.pop(task_id, None)
+        deleted.append(task_id)
+    return {
+        "ok": True,
+        "deleted_ids": deleted,
+        "deleted_tasks": len(deleted),
+        "skipped": skipped,
+        "removed_dirs": removed_dirs,
+        "removed_video_files": removed_files,
+    }
+
+
+@app.delete("/api/tasks/{task_id}/videos")
+def api_delete_videos(task_id: str):
+    """清空某任务的全部罗盘视频（记录 + 磁盘文件）。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    paths = storage.delete_videos(task_id)
+    n = sum(1 for fp in paths if _rm_file(fp, task_id))
+    return {"ok": True, "deleted_videos": len(paths), "removed_files": n}
+
+
+@app.delete("/api/tasks/{task_id}/videos/{video_id}")
+def api_delete_video(task_id: str, video_id: str):
+    """删除单个视频（记录 + 磁盘文件）。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    paths = storage.delete_videos(task_id, video_id)
+    if not paths:
+        raise HTTPException(404, "视频不存在")
+    n = sum(1 for fp in paths if _rm_file(fp, task_id))
+    return {"ok": True, "deleted_videos": len(paths), "removed_files": n}
+
+
+@app.delete("/api/tasks/{task_id}/videos/record/{record_id}")
+def api_delete_video_record(task_id: str, record_id: int):
+    """按 videos.id 删除单条视频（允许同名 video_id 重复记录分别删除）。"""
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    paths = storage.delete_video_records(task_id, [record_id])
+    if not paths:
+        raise HTTPException(404, "视频记录不存在")
+    n = sum(1 for fp in paths if _rm_file(fp, task_id))
+    return {"ok": True, "deleted_videos": len(paths), "removed_files": n}
+
+
+@app.get("/api/tasks/{task_id}/videos/record/{record_id}/file")
+def api_video_file_record(task_id: str, record_id: int):
+    """按 videos.id 提供文件（重复 video_id 也能各自播放）。"""
+    for v in storage.list_videos(task_id):
+        if int(v.get("id") or 0) == int(record_id):
+            fp = v.get("file_path", "")
+            if fp and os.path.exists(fp):
+                return FileResponse(fp, media_type="video/mp4",
+                                    filename=f"{v.get('video_id') or record_id}.mp4")
+            raise HTTPException(404, "视频文件不存在")
+    raise HTTPException(404, "视频不存在")
+
+
+@app.get("/api/tasks/{task_id}/result")
+def api_result(task_id: str):
+    """结果表：商品 + 千川出单 + 罗盘视频下载 + 日对比。"""
+    t = storage.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "task not found")
+    products = storage.list_products(task_id)
+    downloads = {d["product_id"]: d for d in storage.list_downloads(task_id)}
+    cards_by_pid = {c["product_id"]: c for c in storage.list_compass_cards(task_id)}
+    adv_by_pid: Dict[str, list] = {}
+    for r in storage.list_product_advertisers(task_id):
+        adv_by_pid.setdefault(r.get("product_id", ""), []).append(r.get("advertiser_id", ""))
+    videos_by_pid: Dict[str, list] = {}
+    videos_by_adv: Dict[str, Dict[str, dict]] = {}
+    for v in storage.list_videos(task_id):
+        videos_by_pid.setdefault(v["product_id"], []).append(v)
+        adv = str(v.get("advertiser_id") or "")
+        slot = videos_by_adv.setdefault(v["product_id"], {}).setdefault(
+            adv, {"advertiser_id": adv, "advertiser_name": str(v.get("advertiser_name") or ""),
+                  "video_count": 0})
+        slot["video_count"] += 1
+        if not slot["advertiser_name"] and v.get("advertiser_name"):
+            slot["advertiser_name"] = str(v.get("advertiser_name") or "")
+    prev_date = (date_cls.fromisoformat(t["date"]) - timedelta(days=1)).isoformat()
+    prev = storage.get_daily(prev_date)
+    rows = []
+    for p in products:
+        pid = p.get("product_id", "")
+        d = downloads.get(pid, {})
+        card = cards_by_pid.get(pid, {})
+        prev_orders = prev.get(pid, {}).get("orders", 0)
+        vids = videos_by_pid.get(pid, [])
+        rows.append({
+            "product_id": pid,
+            "product_name": p.get("product_name", ""),
+            "account": p.get("account", ""),
+            "advertisers": adv_by_pid.get(pid, []),
+            "advertiser_count": len(adv_by_pid.get(pid, [])),
+            "orders": p.get("orders", 0),
+            "cost": p.get("cost", 0),
+            "gmv": p.get("gmv", 0),
+            # 下载闭环状态：download_status 优先（complete/partial/quota_limited/...），
+            # 旧库没有该列时回退 legacy status（done/skipped/...）。
+            "download_status": d.get("download_status") or d.get("status", "pending"),
+            "legacy_status": d.get("status", ""),
+            "target_videos": int(d.get("target_videos") or 0),
+            "expected_videos": int(d.get("expected_videos") or 0),
+            "downloaded_videos": int(d.get("downloaded_videos") or len(vids)),
+            "missing_videos": int(d.get("missing_videos") or 0),
+            "download_source": d.get("source") or "",
+            "download_date_from": d.get("date_from") or "",
+            "download_date_to": d.get("date_to") or "",
+            "download_file": d.get("file_path", ""),
+            "download_size": d.get("file_size", 0),
+            "download_message": d.get("message", ""),
+            # 以 videos 明细为准（删除视频后能立即反映），不再优先用 downloads 汇总值
+            "video_count": len(vids),
+            "video_bytes": sum(int(v.get("file_size", 0) or 0) for v in vids),
+            # 该商品在各子账号下的视频数（未记录的归 advertiser_id=''）
+            "videos_by_advertiser": sorted(
+                (videos_by_adv.get(pid) or {}).values(),
+                key=lambda x: (-int(x["video_count"] or 0), x["advertiser_id"])),
+            "quota_last": d.get("quota_last"),
+            "compass": {
+                "pay_cnt": card.get("pay_cnt"),
+                "pay_amt": card.get("pay_amt"),
+                "pay_ucnt": card.get("pay_ucnt"),
+                "show_ucnt": card.get("show_ucnt"),
+                "click_ucnt": card.get("click_ucnt"),
+                "click_rate": card.get("click_rate"),
+                "product_name": card.get("product_name"),
+                "detail_url": card.get("detail_url"),
+            } if card else None,
+            "videos": [
+                {"video_id": v["video_id"], "author": v["author"], "size": v["file_size"],
+                 "watch_cnt": v["watch_cnt"], "duration": v["duration"],
+                 "remaining_after": v["remaining_after"]}
+                for v in vids
+            ],
+            "prev_orders": prev_orders,
+            "orders_dod": (p.get("orders", 0) - prev_orders),
+        })
+    return {"task": t, "rows": rows, "quota": storage.latest_quota(config.QUOTA_LOGIN_NAME)}
+
+
+# ---------------- SPA 前端路由兜底 ----------------
+# 必须放在所有路由之后：只兜底"未被上面任何 GET 命中"的路径。
+# 新版前端使用 hash 路由（#/result?task=<id>），直接访问未知路径时返回 Vue 入口。
+@app.get("/{full_path:path}", include_in_schema=False)
+def spa_fallback(full_path: str):
+    first = (full_path or "").split("/", 1)[0]
+    if first in ("api", "vue", "static", "docs", "redoc", "openapi.json"):
+        raise HTTPException(404, "Not found")
+    return _new_ui_response()
