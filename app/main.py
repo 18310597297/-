@@ -2361,6 +2361,10 @@ def api_task(task_id: str):
     t = storage.get_task(task_id)
     if not t:
         raise HTTPException(404, "task not found")
+    try:
+        _recover_local_videos(task_id)
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("任务视频补录扫描失败 task=%s: %s", task_id, str(e)[:160])
     job = _get_job(task_id)
     adv_products = storage.video_stats_by_advertiser(task_id)
     return {
@@ -5711,9 +5715,133 @@ def api_video_file(task_id: str, video_id: str):
 
 # ---------------- 全局视频库（不按任务组织，便于统一预览/删除） ----------------
 
+def _recover_local_videos(task_id: Optional[str] = None) -> int:
+    """扫描任务保存目录，把已落盘但未入库的 MP4 补录到 videos 表。
+
+    处理旧版本中途结束/未增量入库导致的「磁盘有视频但前端视频库为空」；
+    只扫描该任务取数商品对应的 <任务目录>/<商品ID>/*.mp4，校验 ftyp 头。
+    """
+    tasks = []
+    if task_id:
+        t = storage.get_task(task_id)
+        if t:
+            tasks = [t]
+    else:
+        try:
+            tasks = storage.list_tasks(limit=200)
+        except Exception:
+            tasks = []
+    total_added = 0
+    for t in tasks:
+        tid = str(t.get("id") or "")
+        if not tid:
+            continue
+        job = _get_job(tid)
+        if job and job.get("running"):
+            continue  # 运行中由下载线程增量入库，避免并发覆盖
+        dirs: List[Path] = []
+        try:
+            dirs.append(_task_out_dir(tid))
+        except Exception:
+            pass
+        try:
+            fallback = (config.FILES_DIR / tid).resolve()
+            if fallback not in dirs:
+                dirs.append(fallback)
+        except Exception:
+            pass
+        padv: Dict[str, set] = {}
+        try:
+            for p in storage.list_product_advertisers(tid):
+                pid = str(p.get("product_id") or "")
+                adv = str(p.get("advertiser_id") or "")
+                if pid and adv:
+                    padv.setdefault(pid, set()).add(adv)
+        except Exception:
+            pass
+        if not padv:
+            try:
+                for p in storage.list_products(tid):
+                    pid = str(p.get("product_id") or "")
+                    if pid:
+                        padv.setdefault(pid, set())
+            except Exception:
+                pass
+        if not padv:
+            continue
+        old_rows = storage.list_videos(tid)
+        norm_rows: List[dict] = []
+        known_files = set()
+        for v in old_rows:
+            fp = str(v.get("file_path") or "")
+            if fp:
+                known_files.add(os.path.normcase(os.path.abspath(fp)))
+            norm_rows.append({
+                "product_id": v.get("product_id", ""), "video_id": v.get("video_id", ""),
+                "author": v.get("author", ""), "file": fp,
+                "size": int(v.get("file_size") or 0),
+                "remaining_after": v.get("remaining_after"),
+                "watch_cnt": v.get("watch_cnt"), "duration": v.get("duration"),
+                "account": v.get("account", ""), "shop_id": v.get("shop_id", ""),
+                "ref": v.get("video_ref", ""), "advertiser_id": v.get("advertiser_id", ""),
+                "advertiser_name": v.get("advertiser_name", ""),
+                "video_fp": v.get("video_fp", ""),
+            })
+        added = 0
+        for pid in sorted(padv.keys()):
+            cand_adv = padv.get(pid) or set()
+            infer_adv = next(iter(cand_adv)) if len(cand_adv) == 1 else ""
+            for base in dirs:
+                pdir = base / pid
+                if not pdir.is_dir():
+                    continue
+                try:
+                    names_f = sorted(os.listdir(str(pdir)))
+                except Exception:
+                    continue
+                for fn in names_f:
+                    low_fn = fn.lower()
+                    if not low_fn.endswith(".mp4"):
+                        continue
+                    if low_fn.endswith((".conv.mp4", ".v.mp4", ".a.mp4", ".merge.mp4")):
+                        continue
+                    fp = str(pdir / fn)
+                    norm_fp = os.path.normcase(os.path.abspath(fp))
+                    if norm_fp in known_files or not os.path.isfile(fp):
+                        continue
+                    try:
+                        size0 = os.path.getsize(fp)
+                        if size0 < 1024:
+                            continue
+                        with open(fp, "rb") as f0:
+                            head0 = f0.read(12)
+                        if len(head0) < 8 or head0[4:8] != b"ftyp":
+                            continue
+                    except Exception:
+                        continue
+                    norm_rows.append({
+                        "product_id": pid, "video_id": Path(fn).stem,
+                        "author": "", "file": fp, "size": size0,
+                        "remaining_after": None, "watch_cnt": None, "duration": None,
+                        "account": "", "shop_id": "", "ref": "",
+                        "advertiser_id": infer_adv, "advertiser_name": "", "video_fp": "",
+                    })
+                    known_files.add(norm_fp)
+                    added += 1
+        if added:
+            storage.replace_videos(tid, norm_rows)
+            total_added += added
+            _LOG.info("视频库补录本地未入库视频 task=%s added=%d", tid, added)
+    return total_added
+
+
 @app.get("/api/videos")
 def api_all_videos():
     """跨任务列出全部已下载视频；供视频库全局展示与删除。"""
+    try:
+        _recover_local_videos()
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("视频库补录扫描失败: %s", str(e)[:160])
     rows = storage.list_all_videos()
     for v in rows:
         v["preview_url"] = f"/api/videos/record/{v['id']}/file"
