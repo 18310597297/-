@@ -623,17 +623,19 @@ def _account_row(ad: dict, metrics: dict, goods: list, advertiser_id: str,
     }
 
 
-def _fetch_account_pages(session, advertiser_id: str, date: str) -> list[dict]:
-    """在已打开的子账户 /uni-prom 页面内分页拉取计划列表（返回原始页数据）。"""
-    aavid = str(advertiser_id or "")
-    if not aavid or not date:
-        raise ValueError("advertiser_id/date 必填")
-    api_url = ACCOUNT_LIST_API.format(aavid=aavid)
-    base_body = {
+class AccountPageSchemaError(RuntimeError):
+    """子账户计划接口返回结构不符合预期（页面改版/接口异常/未就绪）。"""
+
+
+def _account_page_body(aavid: str, date: str, page_no: int,
+                       page_size: int = 50) -> dict:
+    """构造子账户计划列表请求体（字段与千川 /uni-prom 页面一致）。"""
+    return {
         "_origin_ajax_": 1,
         "mar_goal": 1,
         "dataSetKey": "product_roi2_promotion",
-        "page_size": 50,
+        "page": page_no,
+        "page_size": page_size,
         "order_by_type": 2,
         "order_by_field": "create_time",
         "start_time": f"{date} 00:00:00",
@@ -650,45 +652,85 @@ def _fetch_account_pages(session, advertiser_id: str, date: str) -> list[dict]:
         "aavid": aavid,
     }
 
-    def _post_page(page_no: int) -> dict:
-        body = dict(base_body)
-        body["page"] = page_no
-        last_err = None
-        for attempt in (1, 2):
-            try:
-                jj = session.fetch_json(
-                    api_url, method="POST", body=body,
-                    headers={"content-type": "application/json"}, timeout=60000,
-                )
-                if isinstance(jj, dict):
-                    code = jj.get("status_code", jj.get("code"))
-                    if code in (0, "0", None):
-                        return jj
-                    last_err = RuntimeError(
-                        f"接口 status_code={code} message={jj.get('message') or jj.get('msg') or ''}"
-                    )
-                else:
-                    last_err = RuntimeError(f"接口返回非 JSON：{str(jj)[:120]}")
-            except Exception as e:  # noqa: BLE001
-                last_err = e
-            # 子账户接口正常串行低频请求；命中风控/频率限制时暂停较长时间再试一次
-            status = getattr(last_err, "status", None)
-            if status in (418, 429) or "-100" in str(last_err) or "频繁" in str(last_err):
-                time.sleep(20)
-            elif attempt == 1:
-                time.sleep(1.5)
-            else:
-                break
-        raise RuntimeError(
-            f"子账户 {aavid} 计划接口请求失败："
-            f"HTTP {getattr(last_err, 'status', '')} {str(last_err)[:180]}"
-        )
 
+def _validate_account_page(j) -> dict:
+    """校验子账户计划接口响应结构；不合法时抛出 AccountPageSchemaError。
+
+    校验点：status_code/code=0；data 为对象；adInfos 为列表；有数据时
+    adGoodsMap/adStatsMap 必须存在且为对象；分页 totalNum>0 时列表不能为空。
+    """
+    if not isinstance(j, dict):
+        raise AccountPageSchemaError(f"接口返回非 JSON 对象：{str(j)[:120]}")
+    code = j.get("status_code", j.get("code"))
+    if code not in (0, "0", None):
+        raise AccountPageSchemaError(
+            f"接口 status_code={code} message={j.get('message') or j.get('msg') or ''}"
+        )
+    data = j.get("data")
+    if not isinstance(data, dict):
+        raise AccountPageSchemaError("响应缺少 data 对象")
+    ads = data.get("adInfos")
+    if not isinstance(ads, list):
+        raise AccountPageSchemaError("响应缺少 adInfos 列表（可能页面/接口已改版）")
+    if ads:
+        if not isinstance(data.get("adGoodsMap"), dict):
+            raise AccountPageSchemaError("响应缺少 adGoodsMap 对象")
+        if not isinstance(data.get("adStatsMap"), dict):
+            raise AccountPageSchemaError("响应缺少 adStatsMap 对象")
+    pagination = data.get("pagination")
+    if pagination is None:
+        pagination = {}
+    if not isinstance(pagination, dict):
+        raise AccountPageSchemaError("pagination 字段结构异常")
+    try:
+        total_num = int(pagination.get("totalNum") or 0)
+    except (TypeError, ValueError):
+        total_num = 0
+    if total_num > 0 and not ads:
+        raise AccountPageSchemaError("pagination.totalNum>0 但 adInfos 为空")
+    return data
+
+
+def _post_account_page(session, api_url: str, body: dict, aavid: str) -> dict:
+    """直连通道：请求单页并做结构校验；风控时低频重试一次。"""
+    last_err = None
+    for attempt in (1, 2):
+        try:
+            jj = session.fetch_json(
+                api_url, method="POST", body=body,
+                headers={"content-type": "application/json"}, timeout=60000,
+            )
+            # 结构不合法直接抛出，交给页面监听通道兜底
+            return _validate_account_page(jj)
+        except AccountPageSchemaError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+        status = getattr(last_err, "status", None)
+        if status in (418, 429) or "-100" in str(last_err) or "频繁" in str(last_err):
+            time.sleep(20)
+        elif attempt == 1:
+            time.sleep(1.5)
+        else:
+            break
+    raise RuntimeError(
+        f"子账户 {aavid} 计划接口请求失败："
+        f"HTTP {getattr(last_err, 'status', '')} {str(last_err)[:180]}"
+    )
+
+
+def _fetch_account_pages(session, advertiser_id: str, date: str) -> list[dict]:
+    """通道 A：在已打开的子账户 /uni-prom 页面内直接分页请求计划列表。"""
+    aavid = str(advertiser_id or "")
+    if not aavid or not date:
+        raise ValueError("advertiser_id/date 必填")
+    api_url = ACCOUNT_LIST_API.format(aavid=aavid)
     pages: list[dict] = []
     page_no = 1
     while page_no <= MAX_PAGES:
-        j = _post_page(page_no)
-        data = j.get("data") or {}
+        data = _post_account_page(
+            session, api_url, _account_page_body(aavid, date, page_no, 50), aavid
+        )
         pages.append(data)
         ads = data.get("adInfos") or []
         pagination = data.get("pagination") or {}
@@ -696,7 +738,10 @@ def _fetch_account_pages(session, advertiser_id: str, date: str) -> list[dict]:
             total_pages = int(pagination.get("totalPage") or 0)
         except (TypeError, ValueError):
             total_pages = 0
-        page_size = int(pagination.get("pageSize") or base_body["page_size"] or 10)
+        try:
+            page_size = int(pagination.get("pageSize") or 50)
+        except (TypeError, ValueError):
+            page_size = 50
         if total_pages and page_no >= total_pages:
             break
         if not ads or (not total_pages and len(ads) < page_size):
@@ -706,9 +751,183 @@ def _fetch_account_pages(session, advertiser_id: str, date: str) -> list[dict]:
     return pages
 
 
+def _packet_json(pkt) -> dict | None:
+    """从监听到的请求包中取出 JSON 响应体（dict）。"""
+    resp = getattr(pkt, "response", None)
+    if resp is None:
+        return None
+    body = getattr(resp, "body", None)
+    if body is None:
+        body = getattr(resp, "text", None)
+    if isinstance(body, dict):
+        return body
+    if isinstance(body, (bytes, bytearray)):
+        try:
+            body = body.decode("utf-8", "replace")
+        except Exception:
+            return None
+    if isinstance(body, str) and body.strip():
+        try:
+            val = json.loads(body)
+            return val if isinstance(val, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _packet_post_text(pkt) -> str:
+    req = getattr(pkt, "request", None)
+    if req is None:
+        return ""
+    post = getattr(req, "postData", None)
+    if post is None:
+        post = getattr(req, "post_data", None)
+    if isinstance(post, (dict, list)):
+        try:
+            return json.dumps(post, ensure_ascii=False)
+        except Exception:
+            return str(post)
+    return str(post or "")
+
+
+def _click_next_page(tab) -> bool:
+    """页面监听通道兜底：点击当前页面的“下一页”触发页面自身请求。"""
+    js = """
+    var els = Array.from(document.querySelectorAll('button, li, a, span'));
+    var target = els.find(function(e) {
+      var t = (e.innerText || '').trim();
+      if (!t || t.length > 8) return false;
+      return t === '下一页' || t === '下页' || t === '>' || t === '下一页 >' || t === 'Next';
+    });
+    if (target) { target.click(); return true; }
+    return false;
+    """
+    try:
+        return bool(tab.run_js(js))
+    except Exception:
+        return False
+
+
+def _fetch_account_pages_via_page(session, advertiser_id: str, date: str) -> list[dict]:
+    """通道 B：重新打开页面并监听页面自身发出的 list-required 响应。
+
+    适用于直连接口失败/返回结构不合法（页面改版/未就绪）的情况：
+    先拿到页面自动触发的第 1 页响应，再补齐后续页（优先直接请求，失败则点击
+    “下一页”并继续监听）。
+    """
+    aavid = str(advertiser_id or "")
+    if not aavid or not date:
+        raise ValueError("advertiser_id/date 必填")
+    url = ACCOUNT_WORKBENCH_URL.format(aavid=aavid, date=date)
+    api_url = ACCOUNT_LIST_API.format(aavid=aavid)
+    tab = session.tab
+    try:
+        tab.listen.stop()
+    except Exception:
+        pass
+    try:
+        tab.listen.start("uni-promotion/ad/list-required", is_regex=False)
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"无法启动页面请求监听：{e}")
+
+    pages_by_no: dict[int, dict] = {}
+    try:
+        session.goto(url, timeout=60000)
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            try:
+                pkt = tab.listen.wait(timeout=2, count=1, fit_count=False)
+            except Exception:
+                pkt = None
+            if pkt is None:
+                continue
+            ps = _packet_post_text(pkt)
+            # 必须区分页面自身的按日期查询请求：顶层 dataSetKey=product_roi2_promotion
+            # 且带 start_time；页面初始化时还有空数据的 new-chain 请求，需忽略。
+            if "product_roi2_promotion" not in ps or "start_time" not in ps:
+                continue
+            body = _packet_json(pkt)
+            if not body:
+                continue
+            try:
+                data = _validate_account_page(body)
+            except AccountPageSchemaError:
+                continue
+            pag = data.get("pagination") or {}
+            pno = max(1, _to_int(pag.get("page") or 1, 1))
+            pages_by_no[pno] = data
+            if pno == 1:
+                break
+
+        first = pages_by_no.get(1)
+        if not first:
+            raise RuntimeError("页面监听超时或未捕获到有效的计划列表响应")
+
+        pagination = first.get("pagination") or {}
+        total_pages = _to_int(pagination.get("totalPage") or 0, 0)
+        page_size = _to_int(pagination.get("pageSize") or 10, 10) or 10
+        if total_pages <= 1 or not first.get("adInfos"):
+            return [first]
+
+        # 先尝试直连补齐后续页（此时页面已就绪且 SDK 已注入，通常可恢复）
+        for pno in range(2, total_pages + 1):
+            if pno in pages_by_no:
+                continue
+            try:
+                data = _post_account_page(
+                    session, api_url,
+                    _account_page_body(aavid, date, pno, page_size), aavid,
+                )
+                pages_by_no[pno] = data
+                time.sleep(1.2)
+                continue
+            except Exception:
+                pass
+            # 直连仍失败：点击页面“下一页”，继续监听页面自身响应
+            if not _click_next_page(tab):
+                continue
+            wait_until = time.time() + 10
+            while time.time() < wait_until:
+                try:
+                    pkt = tab.listen.wait(timeout=1.5, count=1, fit_count=False)
+                except Exception:
+                    pkt = None
+                if pkt is None:
+                    continue
+                ps2 = _packet_post_text(pkt)
+                if "product_roi2_promotion" not in ps2 or "start_time" not in ps2:
+                    continue
+                body = _packet_json(pkt)
+                if not body:
+                    continue
+                try:
+                    data = _validate_account_page(body)
+                except AccountPageSchemaError:
+                    continue
+                pag2 = data.get("pagination") or {}
+                pno2 = max(1, _to_int(pag2.get("page") or pno, pno))
+                pages_by_no[pno2] = data
+                if pno2 == pno:
+                    break
+
+        missing = [i for i in range(1, total_pages + 1) if i not in pages_by_no]
+        if missing:
+            raise RuntimeError(
+                f"页面监听兜底仅获取 {len(pages_by_no)}/{total_pages} 页"
+                f"（缺页 {missing[:5]}）"
+            )
+        return [pages_by_no[i] for i in range(1, total_pages + 1)]
+    finally:
+        try:
+            tab.listen.stop()
+        except Exception:
+            pass
+
+
 def _aggregate_account_result(all_rows: list[dict], date: str, advertiser_id: str,
                               account_name: str, out_json: str | None = None,
-                              all_pages: bool | None = None) -> dict:
+                              all_pages: bool | None = None,
+                              channel: str = "direct") -> dict:
     """按商品/账户聚合单子账户取数结果（输出结构与旧 fetch_qianchuan 兼容）。"""
     # 去重（同一计划翻页重复）与排序
     _seen: set[tuple] = set()
@@ -813,6 +1032,7 @@ def _aggregate_account_result(all_rows: list[dict], date: str, advertiser_id: st
     result = {
         "date": date,
         "advertiser_id": str(advertiser_id),
+        "channel": channel,
         "generatedAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
             "+00:00", "Z"
         ),
@@ -876,7 +1096,19 @@ def fetch_qianchuan_account(session, advertiser_id: str, date: str,
     except Exception:
         pass
 
-    pages = _fetch_account_pages(session, aavid, date)
+    # 双通道：先直连页面接口；结构不合法/请求失败时切换到“监听页面自身请求”兜底
+    channel = "direct"
+    try:
+        pages = _fetch_account_pages(session, aavid, date)
+    except Exception as primary_err:  # noqa: BLE001
+        try:
+            pages = _fetch_account_pages_via_page(session, aavid, date)
+            channel = "page_listen"
+        except Exception as fallback_err:  # noqa: BLE001
+            raise RuntimeError(
+                f"子账户 {aavid} 取数失败：直连接口({str(primary_err)[:160]})；"
+                f"页面监听兜底({str(fallback_err)[:160]})"
+            )
     rows: list[dict] = []
     for data in pages:
         ads = data.get("adInfos") or []
@@ -893,4 +1125,5 @@ def fetch_qianchuan_account(session, advertiser_id: str, date: str,
             metrics = ((stats_map.get(ad_id) or {}).get("metrics") or {})
             rows.append(_account_row(ad, metrics, goods, aavid, account_name))
     return _aggregate_account_result(rows, date, aavid, account_name,
-                                     out_json=out_json, all_pages=all_pages)
+                                     out_json=out_json, all_pages=all_pages,
+                                     channel=channel)
