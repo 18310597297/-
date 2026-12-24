@@ -2704,7 +2704,7 @@ def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> No
         for os_ in org_summaries:
             oname = os_.get("org_name") or os_.get("ebpid") or ""
             if os_.get("error"):
-                org_notes.append(f"{oname} 取数失败({os_['error'][:60]})")
+                org_notes.append(f"{oname} 取数失败({os_['error'][:200]})")
                 continue
             accs = [a for a in org_accounts if a.get("ebpid") == os_.get("ebpid")]
             parts = []
