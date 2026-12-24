@@ -264,7 +264,15 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
     from .session_factory import context_for_profile, _target_infos
 
     page = session.page
-    target_url = url or "https://compass.jinritemai.com/shop/chance/merchandise-product-rank"
+    target_url = url
+    if not target_url:
+        try:
+            from app import config as _config
+            target_url = getattr(_config, "COMPASS_QUOTA_PROBE_URL", "") or ""
+        except Exception:  # noqa: BLE001
+            target_url = ""
+    target_url = target_url or (
+        "https://compass.jinritemai.com/shop/chance/merchandise-product-rank?rank_type=3")
     out: List[dict] = []
     created_any = False
     for name in profile_names:
