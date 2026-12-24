@@ -57,10 +57,14 @@ if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
   set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
   goto :has_python
 )
+if exist "%ProgramFiles%\Python312\python.exe" (
+  set "PY=%ProgramFiles%\Python312\python.exe"
+  goto :has_python
+)
 
 echo [env] Python not found; trying winget to install Python 3.12 ...
 where winget >nul 2>nul
-if errorlevel 1 goto :no_python
+if errorlevel 1 goto :download_python
 winget install --id Python.Python.3.12 -e --source winget --silent --accept-package-agreements --accept-source-agreements
 echo.
 echo [env] Install finished; re-detecting Python...
@@ -79,6 +83,23 @@ if not defined PY (
     )
   )
 )
+if defined PY goto :has_python
+goto :download_python
+
+:download_python
+echo.
+echo [env] winget unavailable/failed; downloading Python 3.12 installer from python.org ...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; try { Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe' -OutFile (Join-Path $env:TEMP 'juliang_python312.exe') -UseBasicParsing } catch { exit 1 }"
+set "PYEXE=%TEMP%\juliang_python312.exe"
+if errorlevel 1 goto :no_python
+if not exist "%PYEXE%" goto :no_python
+echo [env] Installing Python 3.12 silently ...
+"%PYEXE%" /quiet InstallAllUsers=0 PrependPath=1 Include_pip=1 Include_launcher=1
+echo.
+echo [env] Install finished; re-detecting Python...
+set "PY="
+if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if not defined PY if exist "%ProgramFiles%\Python312\python.exe" set "PY=%ProgramFiles%\Python312\python.exe"
 if defined PY goto :has_python
 
 :no_python
@@ -142,6 +163,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -243,9 +265,8 @@ def run(cmd: list[str], cwd: Path | None = None, timeout: int = 900,
     full_env = dict(os.environ)
     full_env.setdefault("PYTHONUTF8", "1")
     full_env.setdefault("PYTHONIOENCODING", "utf-8")
-    # 避免 git 在无交互终端里卡在账号密码/GCM 弹窗
-    full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
-    full_env.setdefault("GCM_INTERACTIVE", "Never")
+    # 首次在新电脑拉取私有仓库时允许 Git Credential Manager 弹出 GitHub 登录
+    full_env.setdefault("GCM_INTERACTIVE", "auto")
     if env:
         full_env.update(env)
     proc = subprocess.Popen(
@@ -466,10 +487,13 @@ def refresh_path() -> None:
     extra = [
         r"C:\Program Files\Git\cmd",
         r"C:\Program Files\Git\bin",
-        r"C:\Program Files\nodejs",
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git", "cmd"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "nodejs"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "nodejs"),
         os.path.expandvars(r"%APPDATA%\npm"),
         os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python312"),
         os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python312\Scripts"),
+        os.path.expandvars(r"%ProgramFiles%\Python312"),
     ]
     parts = [os.environ.get("PATH", "")]
     if os.name == "nt":
@@ -528,12 +552,113 @@ def install_python_via_winget() -> bool:
     return winget_install("Python.Python.3.12", "Python 3.12")
 
 
+def _download(url: str, dest: Path, timeout: int = 600) -> bool:
+    """下载文件到 dest（禁用代理，带简单错误处理）。"""
+    log(f"[下载] {url}")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "juliang-launcher"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=60) as r, open(dest, "wb") as f:
+            while True:
+                chunk = r.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+        ok = dest.exists() and dest.stat().st_size > 0
+        if not ok:
+            log("[错误] 下载结果为空")
+        return ok
+    except Exception as e:  # noqa: BLE001
+        log(f"[错误] 下载失败：{e}")
+        return False
+
+
+def _winget_missing() -> bool:
+    return not shutil.which("winget")
+
+
+def install_git_fallback() -> bool:
+    """winget 不可用时，从 GitHub 官方发布页下载 Git for Windows 并静默安装。"""
+    if os.name != "nt":
+        return False
+    try:
+        import json
+        req = urllib.request.Request(
+            "https://api.github.com/repos/git-for-windows/git/releases/latest",
+            headers={"User-Agent": "juliang-launcher"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=30) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        url = ""
+        for a in data.get("assets") or []:
+            name = str(a.get("name") or "")
+            if name.startswith("Git-") and name.endswith("-64-bit.exe"):
+                url = str(a.get("browser_download_url") or "")
+                break
+        if not url:
+            log("[错误] 未找到 Git for Windows 安装包下载地址")
+            return False
+        dest = Path(os.environ.get("TEMP", str(ROOT))) / "juliang_git_installer.exe"
+        if not _download(url, dest):
+            return False
+        log("[安装] 静默安装 Git for Windows …")
+        try:
+            run([str(dest), "/VERYSILENT", "/NORESTART", "/SP-", "/CLOSEAPPLICATIONS"], timeout=900)
+        except Exception as e:  # noqa: BLE001
+            log(f"[错误] Git 安装器执行失败：{e}")
+        refresh_path()
+        return bool(shutil.which("git"))
+    except Exception as e:  # noqa: BLE001
+        log(f"[错误] 备用安装 Git 失败：{e}")
+        return False
+
+
+def install_node_fallback() -> bool:
+    """winget 不可用时，从 nodejs.org 下载 Node.js LTS 的 MSI 并静默安装。"""
+    if os.name != "nt":
+        return False
+    try:
+        import json
+        req = urllib.request.Request(
+            "https://nodejs.org/dist/index.json",
+            headers={"User-Agent": "juliang-launcher"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=30) as r:
+            rows = json.loads(r.read().decode("utf-8"))
+        ver = ""
+        for row in rows:
+            if row.get("lts"):
+                ver = str(row.get("version") or "")
+                break
+        if not ver:
+            log("[错误] 未获取到 Node.js LTS 版本号")
+            return False
+        url = f"https://nodejs.org/dist/{ver}/node-{ver}-x64.msi"
+        dest = Path(os.environ.get("TEMP", str(ROOT))) / "juliang_node_installer.msi"
+        if not _download(url, dest):
+            return False
+        log("[安装] 静默安装 Node.js LTS …")
+        try:
+            run(["msiexec", "/i", str(dest), "/qn", "/norestart"], timeout=900)
+        except Exception as e:  # noqa: BLE001
+            log(f"[错误] Node.js 安装器执行失败：{e}")
+        refresh_path()
+        return True
+    except Exception as e:  # noqa: BLE001
+        log(f"[错误] 备用安装 Node.js 失败：{e}")
+        return False
+
+
 def ensure_git() -> bool:
-    """确保 git 可用；缺失时自动用 winget 安装。"""
+    """确保 git 可用；缺失时自动安装（winget 优先，失败时官网下载安装包）。"""
     if shutil.which("git"):
         return True
     log("[缺失] 未找到 git，尝试自动安装 Git for Windows …")
-    winget_install("Git.Git", "Git for Windows")
+    if winget_install("Git.Git", "Git for Windows") and shutil.which("git"):
+        return True
+    log("[提示] winget 安装 Git 未成功，改用官网安装包 …")
+    if install_git_fallback():
+        return True
     return bool(shutil.which("git"))
 
 
@@ -558,6 +683,9 @@ def ensure_node() -> str:
         return _find_npm() or ""
     log("[缺失] 未找到可用的 Node.js(>=18)/npm，尝试自动安装 Node.js LTS …")
     winget_install("OpenJS.NodeJS.LTS", "Node.js LTS")
+    if not _node_ok():
+        log("[提示] winget 安装 Node.js 未成功，改用官网安装包 …")
+        install_node_fallback()
     npm = _find_npm()
     if not _node_ok() or not npm:
         raise RuntimeError(
