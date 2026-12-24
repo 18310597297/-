@@ -249,7 +249,11 @@ const selectedInfo = computed(() => mainAccounts.value.find((a) => accName(a) ==
 const compassAccount = computed(() => {
   const list = compassAccounts.value
   const logged = list.find((a) => a.compass_logged_in)
-  return accName(logged || list[0] || {})
+  if (logged) return accName(logged)
+  if (list.length) return accName(list[0] || {})
+  // 未人工分配罗盘账号时，兼容使用已登录罗盘的账号（如单账号同时登录千川+罗盘）
+  const dual = accounts.value.find((a) => a.compass_logged_in)
+  return dual ? accName(dual) : ''
 })
 const uploadMax = computed(() => Math.max(1, Number(status.value?.upload_max) || 20))
 

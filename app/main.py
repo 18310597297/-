@@ -742,7 +742,13 @@ def _save_account_classes(classes: Dict[str, str]) -> Dict[str, str]:
 
 
 def _compass_profile_names() -> List[str]:
-    """人工分类为「罗盘」且真实存在于 Chrome profile 列表的账号名（保持原顺序）。"""
+    """可用于罗盘下载/商品卡的 profile 列表。
+
+    1) 优先：人工分类为「罗盘」且真实存在于 Chrome profile 列表的账号；
+    2) 兼容回退：如果人工还没有分配任何「罗盘」账号（例如只有单账号同时登录
+       千川+罗盘），则使用已登录罗盘（身份已识别或最近检测 compass.ok）的 profile，
+       保证单账号环境也能跑通，同时不改变已有明确分类时的严格隔离。
+    """
     try:
         from . import chrome_profiles as profiles
         rows = [str(p.get("name") or "") for p in profiles.list_profiles()]
@@ -753,7 +759,31 @@ def _compass_profile_names() -> List[str]:
     for nm in rows:
         if nm and classes.get(nm) == "compass" and nm not in out:
             out.append(nm)
-    return out
+    if out:
+        return out
+    # 未人工分配罗盘账号时的兼容回退：只取确实已登录罗盘的 profile
+    try:
+        from .browser.compass_identity import load_map
+        idents = load_map() or {}
+    except Exception:  # noqa: BLE001
+        idents = {}
+    fallback: List[str] = []
+    for nm in rows:
+        if not nm:
+            continue
+        ident = idents.get(nm) or {}
+        if bool(ident.get("ok")):
+            fallback.append(nm)
+            continue
+        try:
+            fp = config.DATA_DIR / f"login_check_{nm}.json"
+            if fp.exists():
+                d = json.loads(fp.read_text(encoding="utf-8"))
+                if bool((d.get("compass") or {}).get("ok")):
+                    fallback.append(nm)
+        except Exception:  # noqa: BLE001
+            pass
+    return fallback
 
 
 def _resolve_compass_account(account: Optional[str] = None) -> str:
@@ -764,7 +794,7 @@ def _resolve_compass_account(account: Optional[str] = None) -> str:
     """
     names = _compass_profile_names()
     if not names:
-        raise ValueError("尚未分配罗盘账号：请先在「账号分配」页把用于罗盘下载/商品卡的 Chrome 账号设为「罗盘」")
+        raise ValueError("没有可用的罗盘账号：请先在「账号分配」页把用于下载/商品卡的 Chrome 账号设为「罗盘」，或确认该账号已登录罗盘")
     req = str(account or "").strip()
     if req and req in names:
         return req
@@ -3498,7 +3528,7 @@ def _run_download_auto(task_id: str, account: Optional[str],
     compass_profiles = _compass_profile_names()
     if not compass_profiles:
         raise RuntimeError(
-            "尚未分配罗盘账号：请先在「账号分配」页把用于下载的 Chrome 账号设为「罗盘」")
+            "没有可用的罗盘账号：请先在「账号分配」页把用于下载的 Chrome 账号设为「罗盘」，或确认该账号已登录罗盘")
     compass_set = set(compass_profiles)
     current = _account_name(account)
     if current not in compass_set:
