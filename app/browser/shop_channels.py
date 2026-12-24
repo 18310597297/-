@@ -477,6 +477,27 @@ def close_compass_tabs(session, tab_ids) -> List[str]:
 # ---------------------------------------------------------------------------
 # 发现主入口
 # ---------------------------------------------------------------------------
+_PERMISSION_DENIED_MARKS = (
+    "您当前没有权限查看",
+    "没有权限查看商品卡排行",
+    "无权限查看",
+)
+
+
+def _tab_permission_blocked(tab) -> str:
+    """罗盘账号被限制查看榜单时返回原因（空串=正常）。"""
+    try:
+        txt = str(tab.run_js(
+            "return document.body ? document.body.innerText.slice(0, 1500) : ''",
+            timeout=5) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    for mark in _PERMISSION_DENIED_MARKS:
+        if mark in txt:
+            return "该罗盘账号无权限查看商品榜单（需主账号在抖店后台授权），不参与分片"
+    return ""
+
+
 def _discover_shop_channels_once(session, read_remaining: bool = True,
                                  timeout_ms: int = 8000) -> DiscoveryResult:
     """枚举 9223 下所有标签，产出「已登录店铺通道」列表。
@@ -519,6 +540,14 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             item["shop_name"] = ident.get("shop_name")
             why = ident.get("msg") or ident.get("error") or "未登录罗盘"
             item["reason"] = "未登录罗盘/识别店铺失败：" + str(why)[:120]
+            res.ignored.append(item)
+            continue
+
+        blocked = _tab_permission_blocked(tab)
+        if blocked:
+            item["shop_id"] = ident.get("shop_id")
+            item["shop_name"] = ident.get("shop_name")
+            item["reason"] = blocked
             res.ignored.append(item)
             continue
 

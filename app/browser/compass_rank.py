@@ -172,13 +172,14 @@ def _page_date(value: str) -> str:
 
 def select_category(session, path=None, timeout: int = 30,
                     settle: float = 6.0, tab=None) -> dict:
-    """返回短视频榜请求参数，类目固定为「服饰内衣/服装/全部」。
+    """返回短视频榜请求参数；默认类目为主类目「服饰内衣/服装/全部」。
 
     实测（CDP 真实 Chrome）：
     - 必须切到「短视频榜」才会发 video_bring_good；
     - 类目是 aurora-cascader，需原生点击展开，JS click 不生效；
-    - 必须按「服饰内衣 → 服装 → 全部」三层点选，最后捕获页面实际请求参数；
-      该格式是唯一合法格式，传入 path 也不生效。
+    - 按三层点选（主类目「服饰内衣 → 服装 → 全部」；调用方可在主类目查不到
+      商品视频时传入其它三层类目兜底，如鞋靴「鞋靴箱包 → 鞋靴 → 全部」），
+      最后捕获页面实际请求参数，industry_id/category_id 一律不硬编码。
 
     返回 {"query": {...}, "industry_id": ..., "category_id": ...,
           "brand_type": ..., "price_bin": ..., "url": <完整URL>}
@@ -187,15 +188,43 @@ def select_category(session, path=None, timeout: int = 30,
     tab：可选，指定在哪个标签页操作（多店铺并行时每店铺用自己的标签）。
          不传 = 会话默认工作标签（旧行为）。
     """
-    labels = list(DEFAULT_CATEGORY_PATH)
+    labels = [str(x) for x in (path or DEFAULT_CATEGORY_PATH)]
+    if len(labels) != 3:
+        raise RuntimeError(f"类目路径必须为三层：{labels}")
     tab = tab if tab is not None else session.tab
     tab.listen.start(["video_bring_good"])
     try:
         tab.get(RANK_PAGE_URL, timeout=60000)
         time.sleep(settle)
+        # 并发多窗口时新标签页可能仍在加载，等待页面真正渲染出罗盘榜单/类目控件；
+        # 否则会误报“未能打开罗盘类目选择器”。
+        _deadline = time.time() + 15.0
+        while time.time() < _deadline:
+            try:
+                _ready = tab.run_js(
+                    "return {state: document.readyState, cascader: "
+                    "!!document.querySelector('.aurora-cascader,.aurora-select-content-value'), "
+                    "text: document.body ? document.body.innerText.slice(0,400) : ''}"
+                ) or {}
+            except Exception:  # noqa: BLE001
+                _ready = {}
+            _txt = str(_ready.get("text") or "")
+            if any(w in _txt for w in ("扫码登录", "请登录", "登录已过期")):
+                raise RuntimeError("NOT_LOGGED_IN: 罗盘未登录或已过期")
+            if _ready.get("cascader") or "短视频榜" in _txt:
+                break
+            time.sleep(0.5)
         body = str(tab.run_js("return document.body ? document.body.innerText : ''") or "")
         if any(w in body[:400] for w in ("扫码登录", "请登录", "登录已过期")):
             raise RuntimeError("NOT_LOGGED_IN: 罗盘未登录或已过期")
+        # 关闭可能遮挡类目控件的公告弹窗（例如“我知道了/知道了”）。
+        for _btn in ("我知道了", "知道了"):
+            try:
+                if _click_text(tab, _btn):
+                    time.sleep(0.4)
+                    break
+            except Exception:  # noqa: BLE001
+                pass
 
         def _drain(budget: float) -> str:
             last = ""
@@ -225,7 +254,12 @@ def select_category(session, path=None, timeout: int = 30,
         initial_url = tab_url or initial_url
 
         # 固定三层类目：服饰内衣 → 服装 → 全部。缺一层都不允许。
-        if not _open_cascader(tab):
+        _opened = _open_cascader(tab)
+        if not _opened:
+            # 页面刚切换/公告关闭后控件可能延迟渲染，重新等待后重试一次。
+            time.sleep(2.0)
+            _opened = _open_cascader(tab)
+        if not _opened:
             _dump_debug(tab, labels, "类目级联选择器未打开")
             raise RuntimeError("类目选择失败：未能打开罗盘类目选择器")
 
@@ -244,6 +278,9 @@ def select_category(session, path=None, timeout: int = 30,
         # keep_blank_values：页面真实请求带 activity_id=（空值），保留以保持参数一致
         q = {k: v[-1] for k, v in parse_qs(
             urlsplit(last_url).query, keep_blank_values=True).items()}
+        # 默认/兜底保证带 rank_data_type=1（短视频榜），否则接口返回空数据
+        if not str(q.get("rank_data_type") or "").strip():
+            q["rank_data_type"] = "1"
         if not q.get("industry_id") or not q.get("category_id"):
             _dump_debug(tab, labels, "未捕获到榜单接口参数")
             raise RuntimeError("类目选择后未捕获到榜单接口参数（industry_id/category_id）")
@@ -408,6 +445,9 @@ def _page_url(product_id: str, page_no: int, page_size: int,
     q["date_type"] = str(date_type_for(begin_date, end_date))
     # 页面真实请求固定带空值 activity_id，补齐以保持一致
     q.setdefault("activity_id", "")
+    # 短视频榜参数：页面偶发补发不带 rank_data_type 的旧请求，缺失时会导致接口返回空列表
+    if not str(q.get("rank_data_type") or "").strip():
+        q["rank_data_type"] = "1"
     ordered = [(k, q[k]) for k in _QUERY_ORDER if k in q]
     ordered += [(k, v) for k, v in q.items() if k not in _QUERY_ORDER]
     return RANK_API + "?" + urlencode(ordered)

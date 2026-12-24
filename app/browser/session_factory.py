@@ -353,8 +353,28 @@ def get_session(profile_name: str | None = None, headless: bool | None = None,
         if (_current is not None and _current_key == key
                 and _current_profile == name and _current.started):
             return _current
+        running = port_alive(config.CHROME_PORT)
+        # 需要可见窗口但当前 9223 是无头实例时，先优雅关闭，避免 attach 到看不见的 Chrome。
+        if running and not hl and _running_headless_9223():
+            _graceful_close_running(config.CHROME_PORT)
+            running = port_alive(config.CHROME_PORT)
+        # 未指定账户且允许 attach：直接连当前运行中的 Chrome。
+        # 必须在 quit 旧会话之前判断：/launch 打开的账号 Chrome 是「自己启动」的
+        # 非 attach 会话，若先 quit 会把它关掉并用第一个 profile 重开，导致
+        # 千川账号与罗盘窗口错位（回传找不到已登录千川标签）。
+        if running and prefer_attach and profile_name is None:
+            if (_current is not None and _current.attach and _current.started
+                    and _current_key == f"ATTACH@{config.CHROME_PORT}"):
+                return _current
+            s = BrowserSession(port=config.CHROME_PORT, attach=True,
+                               profile_dir=str(profiles.user_data_dir()))
+            _current = s
+            _current_key = f"ATTACH@{config.CHROME_PORT}"
+            _current_profile = None
+            return s
         # 关掉自己的旧会话（attach 的浏览器不会被关）
         if _current is not None:
+            was_attach = bool(getattr(_current, "attach", False))
             try:
                 _current.quit()
             except Exception:
@@ -362,12 +382,8 @@ def get_session(profile_name: str | None = None, headless: bool | None = None,
             _current = None
             _current_key = None
             _current_profile = None
-
-        running = port_alive(config.CHROME_PORT)
-        # 需要可见窗口但当前 9223 是无头实例时，先优雅关闭，避免 attach 到看不见的 Chrome。
-        if running and not hl and _running_headless_9223():
-            _graceful_close_running(config.CHROME_PORT)
-            running = port_alive(config.CHROME_PORT)
+            if not was_attach:
+                running = port_alive(config.CHROME_PORT)
         # 端口上已有 Chrome：
         if running:
             if prefer_attach and profile_name is None:

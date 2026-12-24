@@ -4128,11 +4128,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         counts = storage.count_videos_by_product_adv(task_id)
         targets = _pending_targets(task_id, targets, _per, counts)
         if not targets:
-            storage.update_task(task_id, status="done", stage="download_done",
-                                message="所有商品均已达到目标数量，无需重复处理")
-            _set_job(task_id, stage="download_done", running=False,
-                     message="所有商品均已达到目标数量（跳过，未消耗额度）")
-            return
+            # 已全部下载到目标数量：不重新消耗罗盘额度，但继续执行下方
+            # “重新执行补传队列”，补传上次失败/中断的回传目标。
+            _LOG.info("下载目标均已达成 task=%s，跳过下载仅处理待回传目标", task_id)
 
         if end_date is None:
             end_date = biz_date
@@ -4304,38 +4302,63 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             try:
                 acct, _note = _resolve_upload_account(None)
                 if not acct:
+                    _LOG.warning("自动回传未解析到可用千川账号 task=%s", task_id)
                     return None
                 upload_account_box["name"] = acct
-                from .browser.session_factory import _map_contexts, _open_profile_window, _target_infos
+                from .browser.session_factory import (
+                    _map_contexts, _open_profile_window, _running_profile, _target_infos)
                 page_obj = session.page
                 cmap = _map_contexts(page_obj) or {}
-                ctx = str(cmap.get(acct) or "")
+                # _map_contexts 返回 {browserContextId: profile}，这里要按账号反查 ctx
+                ctx = next((str(cid) for cid, prof in cmap.items()
+                            if str(prof) == acct), "")
+                is_primary = False
                 if not ctx:
+                    # 启动 Chrome 时的主 profile 窗口使用默认 browserContext，
+                    # TargetInfo 不带 browserContextId，_map_contexts 无法映射；
+                    # 若回传账号就是当前主 profile，则在默认上下文里找/建千川标签。
+                    primary = ""
                     try:
-                        _open_profile_window(acct)
+                        primary = str(_running_profile() or "")
                     except Exception:  # noqa: BLE001
                         pass
-                    for _ in range(8):
-                        time.sleep(1.0)
-                        cmap = _map_contexts(page_obj) or {}
-                        ctx = str(cmap.get(acct) or "")
-                        if ctx:
-                            break
-                if not ctx:
-                    return None
+                    is_primary = (primary == acct) or (not primary and acct == "Default")
+                    if not is_primary:
+                        try:
+                            _open_profile_window(acct)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        for _ in range(8):
+                            time.sleep(1.0)
+                            cmap = _map_contexts(page_obj) or {}
+                            ctx = next((str(cid) for cid, prof in cmap.items()
+                                        if str(prof) == acct), "")
+                            if ctx:
+                                break
+                    if not ctx and not is_primary:
+                        _LOG.warning(
+                            "自动回传找不到千川账号标签上下文 task=%s acct=%s primary=%s",
+                            task_id, acct, primary)
+                        return None
+                want_ctx = ctx or None
                 tid = ""
                 for tinfo in (_target_infos(page_obj) or []):
                     if str(tinfo.get("type") or "") != "page":
                         continue
-                    if str(tinfo.get("browserContextId") or "") != ctx:
+                    tctx = str(tinfo.get("browserContextId") or "")
+                    if want_ctx:
+                        if tctx != want_ctx:
+                            continue
+                    elif tctx:
                         continue
                     if "qianchuan.jinritemai.com" in str(tinfo.get("url") or "").lower():
                         tid = str(tinfo.get("targetId") or "")
                         break
                 if not tid:
-                    created = page_obj.run_cdp(
-                        "Target.createTarget", url="https://qianchuan.jinritemai.com/uni-prom",
-                        browserContextId=ctx) or {}
+                    create_args = {"url": "https://qianchuan.jinritemai.com/uni-prom"}
+                    if want_ctx:
+                        create_args["browserContextId"] = want_ctx
+                    created = page_obj.run_cdp("Target.createTarget", **create_args) or {}
                     tid = str((created or {}).get("targetId") or "")
                 if not tid:
                     return None
@@ -4715,7 +4738,10 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 rec = rec_by_tid.get(str(getattr(ch, "tab_id", "") or "")) or {}
                 rem_after = rec.get("remaining_after")
                 q_exh = bool((rec.get("quota") or {}).get("exhausted"))
-                if rec.get("error") or rec.get("skipped_reason"):
+                _skip_reason = str(rec.get("skipped_reason") or "")
+                # 首轮没有分到目标的空闲通道（“该通道分片为空”）仍可承接其它异常通道
+                # 转来的剩余目标；只有本身执行异常/额度耗尽的通道才排除。
+                if rec.get("error") or (_skip_reason and "分片为空" not in _skip_reason):
                     continue
                 if q_exh or (rem_after is not None and int(rem_after) <= 0):
                     _LOG.info(
