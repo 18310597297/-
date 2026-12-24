@@ -149,7 +149,7 @@ exit /b %RC%
 2. Git 自动同步：空目录自动从 GitHub 拉取项目代码；fetch 远端；本地落后且工作区干净时自动 pull --ff-only；
 3. 校验：前端生产构建，失败则不提交/不推送/不启动；
 4. 推送：校验通过后，有改动或未推送提交则自动 commit + push 到 GitHub；
-5. 启动后端（8765）与前端（5273），已在运行则复用。
+5. 重启后端（8765）与前端（5273），确保最新拉取的代码/前端真正生效。
 
 用法：直接双击项目根目录 start.bat
 """
@@ -1054,12 +1054,55 @@ def push_if_needed(can_push: bool, note: str) -> None:
 # 启动后端 / 前端
 # ---------------------------------------------------------------------------
 
+def _listening_pids(port: int) -> list:
+    """用 netstat 解析监听指定端口的进程 PID（Windows 通用，兼容 IPv4/IPv6）。"""
+    try:
+        cp = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
+                            errors="replace", timeout=15)
+        out = cp.stdout or ""
+    except Exception:
+        return []
+    pids = []
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        if parts[3].upper() != "LISTENING" or not parts[1].endswith(f":{port}"):
+            continue
+        pid = parts[4]
+        if pid.isdigit() and int(pid) > 0 and pid not in pids:
+            pids.append(pid)
+    return pids
+
+
+def _stop_port(port: int, label: str) -> bool:
+    """停止监听端口的旧进程，确保新拉取/新构建的代码真正生效。"""
+    pids = _listening_pids(port)
+    if not pids:
+        return False
+    log(f"[{label}] 发现旧进程（PID {', '.join(pids)}），正在重启以加载最新代码…")
+    for pid in pids:
+        try:
+            subprocess.run(["taskkill", "/PID", pid, "/T", "/F"],
+                           capture_output=True, timeout=15)
+        except Exception:
+            pass
+    end = time.time() + 10
+    while time.time() < end:
+        if not port_in_use(PROBE_HOST, port) and not port_in_use(FRONTEND_HOST, port):
+            break
+        time.sleep(0.5)
+    return True
+
+
 def start_backend() -> None:
     if port_in_use(PROBE_HOST, WEB_PORT):
         if service_alive(PROBE_HOST, WEB_PORT):
-            log(f"\n[后端] 已在运行：{BACKEND_URL}")
-            return
-        raise RuntimeError(f"端口 {WEB_PORT} 已被其它程序占用（不是本项目后端）")
+            _stop_port(WEB_PORT, "后端")
+        else:
+            raise RuntimeError(f"端口 {WEB_PORT} 已被其它程序占用（不是本项目后端）")
+    if port_in_use(PROBE_HOST, WEB_PORT):
+        raise RuntimeError(f"旧后端进程未能停止，端口 {WEB_PORT} 仍被占用")
     log(f"\n[后端] 启动 uvicorn：{BACKEND_URL}")
     logs = ROOT / "logs"
     logs.mkdir(parents=True, exist_ok=True)
@@ -1077,8 +1120,9 @@ def start_backend() -> None:
 
 def start_frontend() -> None:
     if port_in_use(FRONTEND_HOST, FRONTEND_PORT):
-        log(f"[前端] 已在运行：{FRONTEND_URL}")
-        return
+        _stop_port(FRONTEND_PORT, "前端")
+    if port_in_use(FRONTEND_HOST, FRONTEND_PORT):
+        raise RuntimeError(f"旧前端进程未能停止，端口 {FRONTEND_PORT} 仍被占用")
     log(f"[前端] 启动 Vite：{FRONTEND_URL}")
     npm = shutil.which("npm") or shutil.which("npm.cmd")
     if not npm:
