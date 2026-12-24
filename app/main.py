@@ -2100,31 +2100,71 @@ def _build_product_flows(task_id: str) -> dict:
             _account(item, known_advs[0])
 
         # 视频明细（全部，带预览 URL / 文件存在性 / 回传状态）
+        owner_advs = [a for a in known_advs if int((item["_accounts"].get(a) or {}).get("orders") or 0) > 0]
+        if not owner_advs:
+            owner_advs = list(known_advs)
         for v in item["_videos"]:
             adv = str(v.get("advertiser_id") or "")
-            if not adv and len(known_advs) == 1:
-                adv = known_advs[0]
             vid = str(v.get("video_id") or "")
             fp = str(v.get("file_path") or "")
             base = os.path.basename(fp)
-            ms = list(mat_by_key.get((adv, pid, vid), [])) + list(mat_by_key.get((adv, pid, base), []))
-            rs = (list(up_by_key.get((adv, pid, vid), [])) + list(up_by_key.get((adv, pid, base), []))
-                  + list(up_generic.get((adv, pid), [])))
-            sts = [str(m.get("status") or "") for m in ms] + [str(r.get("status") or "") for r in rs]
-            # 状态优先级：已上传 > 规格不符/失败（需关注）> 已存在跳过 > 仅规划 > 待处理。
-            # 成功态（uploaded/verified/skipped_already_present）在后续执行中不再处理。
-            if any(x in ("uploaded", "verified") for x in sts):
-                ustate = "uploaded"
-            elif any(x == "rejected_spec" for x in sts):
-                ustate = "rejected_spec"
-            elif any(x == "failed" for x in sts):
-                ustate = "failed"
-            elif any(x in ("skipped_already_present", "skipped") for x in sts):
-                ustate = "skipped_already_present"
-            elif any(x in ("planned", "dry_run") for x in sts):
-                ustate = "planned"
+            shared = (not adv) and len(owner_advs) > 0
+            if not adv and len(known_advs) == 1:
+                adv = known_advs[0]
+            if shared:
+                ms_all: list = []
+                rs_all: list = []
+                owner_states: List[str] = []
+                for oa in owner_advs:
+                    ms_o = (list(mat_by_key.get((oa, pid, vid), []))
+                            + list(mat_by_key.get((oa, pid, base), [])))
+                    rs_o = (list(up_by_key.get((oa, pid, vid), []))
+                            + list(up_by_key.get((oa, pid, base), []))
+                            + list(up_generic.get((oa, pid), [])))
+                    ms_all.extend(ms_o)
+                    rs_all.extend(rs_o)
+                    sts_o = [str(m.get("status") or "") for m in ms_o + rs_o]
+                    if any(x in ("uploaded", "verified", "skipped_already_present", "skipped") for x in sts_o):
+                        owner_states.append("ok_uploaded" if any(
+                            x in ("uploaded", "verified") for x in sts_o) else "ok_skipped")
+                    elif any(x == "rejected_spec" for x in sts_o):
+                        owner_states.append("rejected_spec")
+                    elif any(x == "failed" for x in sts_o):
+                        owner_states.append("failed")
+                    elif any(x in ("planned", "dry_run") for x in sts_o):
+                        owner_states.append("planned")
+                    else:
+                        owner_states.append("pending")
+                if "rejected_spec" in owner_states:
+                    ustate = "rejected_spec"
+                elif "failed" in owner_states:
+                    ustate = "failed"
+                elif owner_states and all(x.startswith("ok_") for x in owner_states):
+                    ustate = "uploaded" if any(x == "ok_uploaded" for x in owner_states) else "skipped_already_present"
+                elif "planned" in owner_states:
+                    ustate = "planned"
+                else:
+                    ustate = "pending"
+                ms, rs = ms_all, rs_all
             else:
-                ustate = "pending"
+                ms = list(mat_by_key.get((adv, pid, vid), [])) + list(mat_by_key.get((adv, pid, base), []))
+                rs = (list(up_by_key.get((adv, pid, vid), [])) + list(up_by_key.get((adv, pid, base), []))
+                      + list(up_generic.get((adv, pid), [])))
+                sts = [str(m.get("status") or "") for m in ms] + [str(r.get("status") or "") for r in rs]
+                # 状态优先级：已上传 > 规格不符/失败（需关注）> 已存在跳过 > 仅规划 > 待处理。
+                # 成功态（uploaded/verified/skipped_already_present）在后续执行中不再处理。
+                if any(x in ("uploaded", "verified") for x in sts):
+                    ustate = "uploaded"
+                elif any(x == "rejected_spec" for x in sts):
+                    ustate = "rejected_spec"
+                elif any(x == "failed" for x in sts):
+                    ustate = "failed"
+                elif any(x in ("skipped_already_present", "skipped") for x in sts):
+                    ustate = "skipped_already_present"
+                elif any(x in ("planned", "dry_run") for x in sts):
+                    ustate = "planned"
+                else:
+                    ustate = "pending"
             upload_msg = next((str(x.get("message") or "") for x in (ms + rs)
                                if str(x.get("status") or "") in (ustate, "rejected_spec", "failed")
                                and x.get("message")), "")
@@ -2144,6 +2184,7 @@ def _build_product_flows(task_id: str) -> dict:
                 "created_at": v.get("created_at"),
                 "account": str(v.get("account") or ""),
                 "advertiser_id": adv,
+                "advertiser_ids": (owner_advs if shared else ([adv] if adv else [])),
                 "advertiser_name": str(v.get("advertiser_name") or
                                        (item["_accounts"].get(adv) or {}).get("advertiser_name") or ""),
                 "file_exists": bool(fp and os.path.exists(fp)),
@@ -2156,13 +2197,23 @@ def _build_product_flows(task_id: str) -> dict:
                 "upload_message": upload_msg,
             }
             item.setdefault("_video_items", []).append(video_item)
-            acc = _account(item, adv)
-            acc["video_count"] += 1
-            acc["video_bytes"] += video_item["file_size"]
-            if ustate == "uploaded":
-                acc["uploaded_video_count"] += 1
-            elif ustate in ("failed", "rejected_spec"):
-                acc["failed_video_count"] += 1
+            if shared:
+                # 商品级共享视频：只计商品总视频数，不新增“未归属”账号行；
+                # 各子账号回传统计仍来自 materials/issues。
+                for oa in owner_advs:
+                    acc = _account(item, oa)
+                    if ustate == "uploaded":
+                        acc["uploaded_video_count"] += 1
+                    elif ustate in ("failed", "rejected_spec"):
+                        acc["failed_video_count"] += 1
+            else:
+                acc = _account(item, adv)
+                acc["video_count"] += 1
+                acc["video_bytes"] += video_item["file_size"]
+                if ustate == "uploaded":
+                    acc["uploaded_video_count"] += 1
+                elif ustate in ("failed", "rejected_spec"):
+                    acc["failed_video_count"] += 1
 
         video_items = item.pop("_video_items", [])
         # 账号汇总
@@ -2885,7 +2936,7 @@ def _run_download_single(task_id: str, account: Optional[str] = None,
             storage.upsert_download(task_id, pid, status="running", message="", mode="video")
         _set_job(task_id, stage="download", running=True, total=len(targets), done=0,
                  progress=None,
-                 message=f"{_src_txt}罗盘视频下载中… 共 {len(targets)} 个（子账号×商品）目标，"
+                 message=f"{_src_txt}罗盘视频下载中… 共 {len(targets)} 个商品目标，"
                          f"每个 {_per_txt} 个视频，"
                          f"日期 {begin_date or end_date or biz_date}，任务上限 {config.VIDEOS_MAX_PER_TASK}")
 
@@ -3072,7 +3123,13 @@ def _select_targets(task_id: str,
     out: List[Dict[str, str]] = []
     for t in targets:
         pid = t.get("product_id", "")
-        if pid in whole_pids or (t.get("advertiser_id", ""), pid) in pairs:
+        t_advs = {str(x) for x in (t.get("advertiser_ids") or [])}
+        if t.get("advertiser_id"):
+            t_advs.add(str(t.get("advertiser_id")))
+        matched_pair = any(
+            p_pid == pid and (not p_adv or p_adv in t_advs or not t_advs)
+            for p_adv, p_pid in pairs)
+        if pid in whole_pids or matched_pair or (t.get("advertiser_id", ""), pid) in pairs:
             out.append(t)
     return out
 
@@ -3268,29 +3325,40 @@ def _finalize_download_statuses(task_id: str, pids: List[str], per_product: int,
     return out
 
 
-def _dedup_targets(task_id: str) -> List[Dict[str, str]]:
-    """任务下载目标：每个 (子账号, 商品) 一条，**不做商品级去重**。
+def _dedup_targets(task_id: str) -> List[Dict[str, object]]:
+    """任务下载目标：**按商品ID去重，一个商品一条**。
 
-    同一商品在 N 个子账号下 = N 条（各自下载各自的）；advertiser_name 动态取自
-    products 表（取数阶段写入），不硬编码任何账号/商品。
+    同一商品即使关联多个有单子账号，也只下载一次（视频文件按商品保存一份）；
+    回传阶段再复用该视频分别上传到各子账号自己的有单计划。
+    advertiser_ids 仅作归属展示/核对，不参与下载拆分。
     """
-    out: List[Dict[str, str]] = []
-    seen: Set[Tuple[str, str]] = set()
+    out: List[Dict[str, object]] = []
+    by_pid: Dict[str, Dict[str, object]] = {}
     for p in storage.list_product_advertisers(task_id):
         pid = str(p.get("product_id") or "")
         if not pid or pid.startswith("(无"):
             continue
         adv = str(p.get("advertiser_id") or "")
-        key = (adv, pid)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append({
-            "product_id": pid,
-            "advertiser_id": adv,
-            "advertiser_name": str(p.get("advertiser_name") or ""),
-            "account": str(p.get("account") or ""),
-        })
+        row = by_pid.get(pid)
+        if row is None:
+            row = {
+                "product_id": pid,
+                "product_name": str(p.get("product_name") or ""),
+                "advertiser_id": "",          # 商品级下载目标不绑定单一子账号
+                "advertiser_ids": [],
+                "advertiser_names": [],
+                "advertiser_name": "",
+                "account": str(p.get("account") or ""),
+            }
+            by_pid[pid] = row
+            out.append(row)
+        if adv and adv not in row["advertiser_ids"]:
+            row["advertiser_ids"].append(adv)
+            nm = str(p.get("advertiser_name") or "")
+            if nm:
+                row["advertiser_names"].append(nm)
+        if not row["advertiser_name"]:
+            row["advertiser_name"] = str(p.get("advertiser_name") or "")
     return out
 
 
@@ -4254,54 +4322,89 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                           "auto": True}
             _set_job(task_id, upload=up_now)
 
-        def _upload_one_result(res: dict) -> None:
-            pid = str(res.get("product_id") or "")
-            adv = str(res.get("advertiser_id") or "")
-            vids = [
-                v for v in (res.get("videos") or [])
-                if isinstance(v, dict) and str(v.get("file") or "")
-                and os.path.exists(str(v.get("file") or ""))
-            ]
-            if not pid or not adv or not vids:
-                return
-            plans = [
-                p for p in storage.list_plans(task_id)
+        def _product_upload_owners(pid: str) -> List[dict]:
+            """商品回传归属：取数 products 中该商品的有单子账号；多账号时全部保留。"""
+            owners = [
+                p for p in storage.list_product_advertisers(task_id)
                 if str(p.get("product_id") or "") == pid
-                and str(p.get("advertiser_id") or "") == adv
+                and str(p.get("advertiser_id") or "")
             ]
-            with_orders = [p for p in plans if int(p.get("orders") or 0) > 0]
-            plans = with_orders or plans
-            if not plans:
+            with_orders = [p for p in owners if int(p.get("orders") or 0) > 0]
+            return with_orders or owners
+
+        def _upload_one_result(res: dict) -> None:
+            """商品下载完立即回传：同一份视频分别上传到所有有单子账号的有单计划。"""
+            pid = str(res.get("product_id") or "")
+            if not pid:
+                return
+            raw_vids = list(res.get("videos") or [])
+            if not raw_vids:
+                raw_vids = [
+                    {"file": v.get("file_path", ""), "video_id": v.get("video_id", "")}
+                    for v in storage.list_videos(task_id)
+                    if str(v.get("product_id") or "") == pid
+                ]
+            vids: List[dict] = []
+            seen_vid: Set[str] = set()
+            for v in raw_vids:
+                if not isinstance(v, dict):
+                    continue
+                fp = str(v.get("file") or v.get("file_path") or "")
+                if not fp or not os.path.exists(fp):
+                    continue
+                local_id = str(v.get("video_id") or Path(fp).stem)
+                if local_id in seen_vid:
+                    continue
+                seen_vid.add(local_id)
+                vids.append({"file": fp, "video_id": local_id})
+            if not vids:
+                return
+            owners = _product_upload_owners(pid)
+            if not owners:
                 for v in vids:
-                    fp = str(v.get("file") or "")
-                    local_id = str(v.get("video_id") or Path(fp).stem)
                     with upload_stats_lock:
                         upload_stats["no_plan"] += 1
                     _record_upload_result(
-                        pid, adv, "", fp, local_id,
-                        {"status": "failed", "message": "未找到该商品在该子账号下的计划"},
+                        pid, "", "", v["file"], v["video_id"],
+                        {"status": "failed", "message": "未找到该商品的有单子账号"},
                     )
                 return
-            # 先筛出确实还有未回传视频的计划；全部已存在时无需打开上传标签
-            plan_todos = []
-            for plan in plans:
-                ad_id = str(plan.get("ad_id") or "")
-                if not ad_id:
+            all_plans = [p for p in storage.list_plans(task_id)
+                         if str(p.get("product_id") or "") == pid]
+            plan_todos: List[Tuple[str, str, dict, List[Tuple[dict, str, str]]]] = []
+            for owner in owners:
+                adv = str(owner.get("advertiser_id") or "")
+                adv_name = str(owner.get("advertiser_name") or "")
+                plans = [p for p in all_plans if str(p.get("advertiser_id") or "") == adv]
+                with_orders = [p for p in plans if int(p.get("orders") or 0) > 0]
+                plans = with_orders or plans
+                if not plans:
+                    for v in vids:
+                        with upload_stats_lock:
+                            upload_stats["no_plan"] += 1
+                        _record_upload_result(
+                            pid, adv, "", v["file"], v["video_id"],
+                            {"status": "failed",
+                             "message": f"未找到该商品在子账号 {adv_name or adv} 下的有单计划"},
+                        )
                     continue
-                todo = []
-                for v in vids:
-                    fp = str(v.get("file") or "")
-                    local_id = str(v.get("video_id") or Path(fp).stem)
-                    if storage.material_exists_for_plan(ad_id, local_id):
+                for plan in plans:
+                    ad_id = str(plan.get("ad_id") or "")
+                    if not ad_id:
                         continue
-                    todo.append((v, fp, local_id))
-                if todo:
-                    plan_todos.append((plan, ad_id, todo))
+                    todo = []
+                    for v in vids:
+                        if storage.material_exists_for_plan(ad_id, v["video_id"]):
+                            continue
+                        todo.append((v, v["file"], v["video_id"]))
+                    if todo:
+                        plan_todos.append((adv, adv_name, plan, todo))
             if not plan_todos:
                 return
             tab_obj = _upload_tab()
             if tab_obj is None:
-                for _plan, ad_id, todo in plan_todos:
+                for adv, _an, _plan, todo in plan_todos:
+                    ad_id = str((_plan or {}).get("ad_id") or "")
                     for _v, fp, local_id in todo:
                         _record_upload_result(
                             pid, adv, ad_id, fp, local_id,
@@ -4311,7 +4414,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 return
             from .workers_py import upload_plan as upload_plan_mod
             from .workers_py.upload_plan import upload_plan_video
-            for plan, ad_id, todo in plan_todos:
+            for adv, _an, plan, todo in plan_todos:
+                ad_id = str(plan.get("ad_id") or "")
                 pairs = []
                 if len(todo) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
                     try:
@@ -4456,58 +4560,59 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     _LOG.info("补录本地已下载视频入库 task=%s added=%d", task_id, _added_n)
             except Exception as _e:  # noqa: BLE001
                 _LOG.warning("补录本地已下载视频失败 task=%s: %s", task_id, str(_e)[:160])
-            _groups: Dict[Tuple[str, str], list] = {}
+            _groups: Dict[str, list] = {}
             for _v in storage.list_videos(task_id):
                 _fp = str(_v.get("file_path") or "")
                 _pid0 = str(_v.get("product_id") or "")
-                _adv0 = str(_v.get("advertiser_id") or "")
                 if not _fp or not os.path.exists(_fp) or not _pid0:
                     continue
-                if not _adv0:
-                    _cand = _prod_adv.get(_pid0) or set()
-                    if len(_cand) == 1:
-                        _adv0 = next(iter(_cand))
-                    else:
-                        continue
-                _groups.setdefault((_adv0, _pid0), []).append({
-                    "file": _fp,
-                    "video_id": str(_v.get("video_id") or Path(_fp).stem),
-                })
+                _vid0 = str(_v.get("video_id") or Path(_fp).stem)
+                _slot = _groups.setdefault(_pid0, [])
+                if not any(x["video_id"] == _vid0 for x in _slot):
+                    _slot.append({"file": _fp, "video_id": _vid0})
+            _owner_by_pid: Dict[str, List[dict]] = {}
+            for _p in storage.list_product_advertisers(task_id):
+                _pid0 = str(_p.get("product_id") or "")
+                _adv0 = str(_p.get("advertiser_id") or "")
+                if _pid0 and _adv0:
+                    _owner_by_pid.setdefault(_pid0, []).append(_p)
             _plans_all = storage.list_plans(task_id)
-            _plans_pair: Dict[Tuple[str, str], list] = {}
-            for _pl in _plans_all:
-                _ppid = str(_pl.get("product_id") or "")
-                _padv = str(_pl.get("advertiser_id") or "")
-                if _ppid and _padv:
-                    _plans_pair.setdefault((_padv, _ppid), []).append(_pl)
             _pending_upload_items = []
-            for (_adv0, _pid0), _vids in _groups.items():
-                _plist = _plans_pair.get((_adv0, _pid0)) or []
-                if not _plist:
+            for _pid0, _vids in _groups.items():
+                _owners = _owner_by_pid.get(_pid0) or []
+                _orders_owners = [x for x in _owners if int(x.get("orders") or 0) > 0]
+                _owners = _orders_owners or _owners
+                if not _owners:
                     continue
-                _orders_pl = [p for p in _plist if int(p.get("orders") or 0) > 0]
-                _target_plans = _orders_pl or _plist
                 _need = False
-                for _pl in _target_plans:
-                    _aid = str(_pl.get("ad_id") or "")
-                    if not _aid:
-                        continue
-                    for _vv in _vids:
-                        if not storage.material_exists_for_plan(_aid, str(_vv.get("video_id") or "")):
-                            _need = True
+                for _own in _owners:
+                    _adv0 = str(_own.get("advertiser_id") or "")
+                    _plist = [p for p in _plans_all
+                              if str(p.get("product_id") or "") == _pid0
+                              and str(p.get("advertiser_id") or "") == _adv0]
+                    _orders_pl = [p for p in _plist if int(p.get("orders") or 0) > 0]
+                    _target_plans = _orders_pl or _plist
+                    for _pl in _target_plans:
+                        _aid = str(_pl.get("ad_id") or "")
+                        if not _aid:
+                            continue
+                        for _vv in _vids:
+                            if not storage.material_exists_for_plan(_aid, str(_vv.get("video_id") or "")):
+                                _need = True
+                                break
+                        if _need:
                             break
                     if _need:
                         break
                 if _need:
-                    _pending_upload_items.append({
-                        "product_id": _pid0, "advertiser_id": _adv0, "videos": _vids})
+                    _pending_upload_items.append({"product_id": _pid0, "videos": _vids})
             if _pending_upload_items:
                 upload_thread = threading.Thread(
                     target=_upload_worker, name=f"auto-upload-{task_id[:8]}", daemon=True)
                 upload_thread.start()
                 for _it in _pending_upload_items:
                     upload_queue.put(_it)
-                _LOG.info("重新执行补传队列 task=%s 商品组合=%d 视频数=%d",
+                _LOG.info("重新执行补传队列 task=%s 商品=%d 视频数=%d",
                           task_id, len(_pending_upload_items),
                           sum(len(x["videos"]) for x in _pending_upload_items))
         except Exception as _e:  # noqa: BLE001
@@ -5013,7 +5118,7 @@ def api_download(task_id: str, body: Optional[DownloadBody] = None):
              download_range=download_range,
              message=f"{_source_label()}下载任务已启动（账号：{account}，"
                      f"{begin}~{end}（{date_type}），{len(selected)} 个商品 / "
-                     f"{len(selected_targets)} 个（子账号×商品）目标，"
+                     f"{len(selected_targets)} 个商品目标，"
                      f"每目标 {('不限' if per_product == 0 else per_product)} 个，"
                      f"类目 {'/'.join(category_path)}，目录 {actual_out}）")
     _start_background(task_id, f"download-{task_id[:8]}", _run_download,
@@ -5078,7 +5183,7 @@ def api_download_shards(task_id: str, body: Optional[DownloadBody] = None):
     conc_cap = int(getattr(config, "DOWNLOAD_CONCURRENCY", 1))
     _set_job(task_id, stage="download", running=True, source="rank", channels=[],
              message=f"{_source_label()}多标签并行下载任务已启动：{begin}~{end}，"
-                     f"{len(selected)} 个商品 / {len(selected_targets)} 个（子账号×商品）目标，"
+                     f"{len(selected)} 个商品 / {len(selected_targets)} 个商品目标，"
                      f"每目标 {('不限' if per_product == 0 else per_product)} 个；"
                      f"并发通道上限 ≤{conc_cap}（=min(通道数, DOWNLOAD_CONCURRENCY)），"
                      f"正在发现罗盘下载通道…")
@@ -5175,23 +5280,14 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         if not pid or not fp or not os.path.exists(fp):
             continue
         adv = str(v.get("advertiser_id") or "")
-        if not adv:
-            cand = product_adv.get(pid) or set()
-            if len(cand) == 1:
-                adv = next(iter(cand))  # 唯一归属：回填该子账号
-            elif len(cand) > 1:
-                # 多归属：不猜（否则可能串户），记为 skipped_ambiguous
-                ambiguous.append({
-                    "product_id": pid, "ad_id": "",
-                    "advertiser_id": "",
-                    "candidates": sorted(cand),
-                    "file": os.path.basename(fp),
-                    "video_id": str(v.get("video_id") or Path(fp).stem),
-                    "status": "skipped_ambiguous",
-                    "message": "历史视频未记录子账号且该商品对应多个子账号，跳过（不猜归属）",
-                })
-                continue
-        videos_by_key.setdefault((adv, pid), []).append(v)
+        if adv:
+            videos_by_key.setdefault((adv, pid), []).append(v)
+            continue
+        # 商品级下载的视频（advertiser_id 为空）：同一份文件复用到该商品的所有有单子账号，
+        # 分别上传到各自有单计划；不再按“多归属不猜”跳过。
+        cand = product_adv.get(pid) or set()
+        for one_adv in sorted(cand):
+            videos_by_key.setdefault((one_adv, pid), []).append(v)
 
     all_pids = set(_dedup_pids(task_id))
     plans_by_pid: Dict[str, list] = {}
@@ -5918,8 +6014,30 @@ def api_all_videos():
     except Exception as e:  # noqa: BLE001
         _LOG.warning("视频库补录扫描失败: %s", str(e)[:160])
     rows = storage.list_all_videos()
+    # 商品级共享下载的视频 advertiser_id 为空：按任务取数归属补展示名，避免视频库显示未知账号
+    owner_names_cache: Dict[Tuple[str, str], List[str]] = {}
     for v in rows:
         v["preview_url"] = f"/api/videos/record/{v['id']}/file"
+        if str(v.get("advertiser_id") or "") or str(v.get("advertiser_name") or ""):
+            continue
+        key = (str(v.get("task_id") or ""), str(v.get("product_id") or ""))
+        if key not in owner_names_cache:
+            names: List[str] = []
+            try:
+                for p in storage.list_product_advertisers(key[0]):
+                    if str(p.get("product_id") or "") != key[1]:
+                        continue
+                    if int(p.get("orders") or 0) <= 0:
+                        continue
+                    nm = str(p.get("advertiser_name") or p.get("advertiser_id") or "")
+                    if nm and nm not in names:
+                        names.append(nm)
+            except Exception:
+                names = []
+            owner_names_cache[key] = names
+        names = owner_names_cache[key]
+        if names:
+            v["advertiser_name"] = ("共享账号：" + " / ".join(names[:4])) if len(names) > 1 else names[0]
     save_dir = str(getattr(config, "VIDEO_SAVE_DIR", "") or "").strip()
     return {
         "videos": rows,
