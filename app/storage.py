@@ -330,6 +330,9 @@ def find_task_by_date(date: str, account: str = "") -> dict | None:
         fallback = None
         for r in rows:
             task = dict(r)
+            # 失败任务不复用：允许同业务日重新取数（例如取数中途报错后重跑）
+            if str(task.get("status") or "") == "failed":
+                continue
             cnt = c.execute(
                 "SELECT COUNT(*) AS n FROM products WHERE task_id=?", (task["id"],)
             ).fetchone()
