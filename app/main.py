@@ -2167,8 +2167,9 @@ def _build_product_flows(task_id: str) -> dict:
         plan_count = sum(int(a.get("plan_count") or 0) for a in accounts)
         with_orders = sum(int(a.get("with_orders_plan_count") or 0) for a in accounts)
 
-        # 下载状态：优先 downloads.download_status，其次 status；有视频视为完成
+        # 下载状态：优先 downloads.download_status，其次 status；有视频视为已下载成功
         dl = dl_rows.get(pid) or {}
+        n_vid = len(video_items)
         dl_status = str(dl.get("download_status") or dl.get("status") or "").strip()
         if not dl_status:
             dl_status = "complete" if video_items else "pending"
@@ -2176,14 +2177,18 @@ def _build_product_flows(task_id: str) -> dict:
             dl_status = str(dl.get("download_status"))
         if dl_status in ("done",) and dl.get("download_status"):
             dl_status = str(dl.get("download_status"))
+        # 下载失败状态与「已有视频」矛盾时（旧版本中断/补录/回传失败误标）：有视频即下载成功，
+        # 按目标数显示 complete / partial，不再把回传失败显示成下载失败。
+        if n_vid > 0 and dl_status in ("failed", "error", "download_failed",
+                                        "pending", "running", ""):
+            _tgt = int(dl.get("target_videos") or dl.get("expected_videos") or 0)
+            dl_status = "complete" if (_tgt <= 0 or n_vid >= _tgt) else "partial"
         # 同一业务日已完成更早任务：显示沿用固定终态与累计视频数（重复执行/删除本地视频不回退）
         fixed_dl: Dict[str, object] = {}
         if dl_status not in _FIXED_DL_STATUSES:
             fixed_dl = _same_date_fixed_download(task_id, pid)
             if fixed_dl:
                 dl_status = str(fixed_dl.get("download_status") or dl_status)
-
-        n_vid = len(video_items)
         uploaded_cnt = sum(1 for v in video_items if v["upload_status"] == "uploaded")
         skipped_cnt = sum(1 for v in video_items if v["upload_status"] == "skipped_already_present")
         rejected_cnt = sum(1 for v in video_items if v["upload_status"] == "rejected_spec")
@@ -5832,6 +5837,43 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
             storage.replace_videos(tid, norm_rows)
             total_added += added
             _LOG.info("视频库补录本地未入库视频 task=%s added=%d", tid, added)
+        # 已有视频但 downloads 行仍标记 failed/pending 的（旧版本中断或补录后）纠正为下载成功
+        try:
+            cnt_pid: Dict[str, int] = {}
+            bytes_pid: Dict[str, int] = {}
+            for v in storage.list_videos(tid):
+                pid_v = str(v.get("product_id") or "")
+                if not pid_v:
+                    continue
+                cnt_pid[pid_v] = cnt_pid.get(pid_v, 0) + 1
+                bytes_pid[pid_v] = bytes_pid.get(pid_v, 0) + int(v.get("file_size") or 0)
+            for d in storage.list_downloads(tid):
+                pid_v = str(d.get("product_id") or "")
+                cnt = cnt_pid.get(pid_v, 0)
+                if cnt <= 0:
+                    continue
+                st = str(d.get("status") or "").lower()
+                dst = str(d.get("download_status") or "").lower()
+                if st in ("failed", "pending", "running", "") or \
+                        dst in ("failed", "error", "download_failed", ""):
+                    tgt = int(d.get("target_videos") or d.get("expected_videos") or 0)
+                    goal = max(tgt, cnt)
+                    new_dst = "complete" if (tgt <= 0 or cnt >= tgt) else "partial"
+                    storage.upsert_download(
+                        tid, pid_v, status="done", download_status=new_dst,
+                        file_path=str(d.get("file_path") or "") or (
+                            next((v.get("file_path") for v in storage.list_videos(tid)
+                                  if str(v.get("product_id") or "") == pid_v), "")),
+                        file_size=max(int(d.get("file_size") or 0), bytes_pid.get(pid_v, 0)),
+                        video_count=max(int(d.get("video_count") or 0), cnt),
+                        video_bytes=max(int(d.get("video_bytes") or 0), bytes_pid.get(pid_v, 0)),
+                        downloaded_videos=max(int(d.get("downloaded_videos") or 0), cnt),
+                        target_videos=max(tgt, cnt),
+                        expected_videos=max(int(d.get("expected_videos") or 0), cnt),
+                        missing_videos=max(0, goal - cnt) if tgt > 0 else 0,
+                    )
+        except Exception as e:  # noqa: BLE001
+            _LOG.warning("下载状态纠偏失败 task=%s: %s", tid, str(e)[:160])
     return total_added
 
 
