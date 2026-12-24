@@ -503,10 +503,12 @@ def ensure_repo() -> tuple[bool, str]:
 
 
 def preflight_git() -> tuple[bool, str]:
-    """校验 Git 与远端同步情况；本地落后时自动 pull --ff-only。
+    """校验 Git 与远端同步情况；本地落后时自动同步到远端最新代码。
 
-    返回 (can_push, note)。无远端/访问远端失败时返回 False（仅本地校验启动）；
-    分叉、有未提交改动无法拉取等情况直接抛出异常中止。
+    返回 (can_push, note)。无远端/访问远端失败时返回 False（仅本地校验启动）。
+    本地落后且工作区干净 → pull --ff-only；
+    本地落后且存在未提交改动/本地分叉提交 → 先自动提交并备份到
+    auto-backup-时间戳 分支（不丢本地改动），再切到远端最新代码继续执行。
     """
     is_repo, note = ensure_repo()
     if not is_repo:
@@ -531,32 +533,40 @@ def preflight_git() -> tuple[bool, str]:
         ahead = git("rev-list", "--count", f"{remote_ref}..HEAD").stdout.strip()
         if behind and behind != "0":
             dirty_tracked = git("status", "--porcelain", "--untracked-files=no").stdout.strip()
-            if dirty_tracked:
-                raise RuntimeError(
-                    f"本地落后远端 {remote_ref} {behind} 个提交，且本地有未提交改动，无法自动拉取。\n"
-                    "请先提交或暂存本地改动后再运行本脚本。"
-                )
-            if ahead and ahead != "0":
-                raise RuntimeError(
-                    f"本地与远端分支已分叉（本地领先 {ahead} 个提交，落后 {behind} 个提交），"
-                    "无法自动快进拉取。\n请先手动合并处理后再启动。"
-                )
-            log(f"[git] 检测到远端领先 {behind} 个提交，自动拉取 origin/{branch} …")
-            if via_mirror:
-                # 已通过镜像更新了 origin/main 引用，这里只需本地快进合并，无需再联网
-                try:
-                    pull = git("merge", "--ff-only", remote_ref, timeout=120)
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError("自动拉取超时，请稍后重试。")
+            if dirty_tracked or (ahead and ahead != "0"):
+                # 自动备份本地改动/本地提交到独立分支，再对齐远端最新代码（不阻塞启动）
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                backup_branch = f"auto-backup-{stamp}"
+                if dirty_tracked:
+                    git("add", "-A")
+                    git("commit", "-m", f"chore: auto local backup {stamp}")
+                git("branch", "-f", backup_branch, "HEAD")
+                log(f"[git] 本地有未提交改动/分叉提交，已备份到分支 {backup_branch}，"
+                    f"自动切换到远端最新代码（落后 {behind} 个提交）…")
+                rr = git("reset", "--hard", remote_ref, timeout=60)
+                if rr.returncode != 0:
+                    err = (rr.stderr or rr.stdout or "").strip()[:800]
+                    raise RuntimeError("自动切换到远端最新代码失败：\n" + err)
+                log("[git] 已更新到远端最新代码（原本地改动可在备份分支中找回）")
+                ahead = "0"
+                behind = "0"
             else:
-                try:
-                    pull = git("pull", "--ff-only", "origin", branch, timeout=120)
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError("自动拉取 GitHub 超时，请检查网络后重试。")
-            if pull.returncode != 0:
-                err = (pull.stderr or pull.stdout or "").strip()[:800]
-                raise RuntimeError("自动拉取失败（git pull --ff-only）：\n" + err)
-            log("[git] 自动拉取完成，已更新到远端最新代码")
+                log(f"[git] 检测到远端领先 {behind} 个提交，自动拉取 origin/{branch} …")
+                if via_mirror:
+                    # 已通过镜像更新了 origin/main 引用，这里只需本地快进合并，无需再联网
+                    try:
+                        pull = git("merge", "--ff-only", remote_ref, timeout=120)
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError("自动拉取超时，请稍后重试。")
+                else:
+                    try:
+                        pull = git("pull", "--ff-only", "origin", branch, timeout=120)
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError("自动拉取 GitHub 超时，请检查网络后重试。")
+                if pull.returncode != 0:
+                    err = (pull.stderr or pull.stdout or "").strip()[:800]
+                    raise RuntimeError("自动拉取失败（git pull --ff-only）：\n" + err)
+                log("[git] 自动拉取完成，已更新到远端最新代码")
         if ahead and ahead != "0":
             log(f"[git] 本地领先远端 {ahead} 个提交，校验通过后将自动推送")
         elif not (behind and behind != "0"):
