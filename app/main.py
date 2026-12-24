@@ -2029,6 +2029,9 @@ def _build_product_flows(task_id: str) -> dict:
             _account(item, str(m.get("advertiser_id") or ""))
 
     # 3) 计划明细：仅为范围内的商品统计计划数 / 有单计划数
+    #    关键：商品归属只以取数 products 的 (advertiser_id, product_id) 映射为准。
+    #    其它子账号的 0 单计划即使带了同一商品ID，也不能把该子账号追加成商品归属账号，
+    #    否则前端会误显示「一个商品ID对应多个子账号」。
     for pl in plans:
         pid = str(pl.get("product_id") or "")
         adv = str(pl.get("advertiser_id") or "")
@@ -2037,7 +2040,15 @@ def _build_product_flows(task_id: str) -> dict:
         item = flows[pid]
         if not item["product_name"] and pl.get("product_name"):
             item["product_name"] = str(pl.get("product_name") or "")
-        acc = _account(item, adv, str(pl.get("advertiser_name") or ""))
+        acc = item["_accounts"].get(adv)
+        if acc is None:
+            has_fetch_owner = bool(item.get("from_fetch")) and any(
+                k for k in item["_accounts"].keys() if k)
+            if has_fetch_owner:
+                continue  # 非该商品取数归属子账号的计划，仅统计计划明细，不追加为归属账号
+            acc = _account(item, adv, str(pl.get("advertiser_name") or ""))
+        elif not acc.get("advertiser_name") and pl.get("advertiser_name"):
+            acc["advertiser_name"] = str(pl.get("advertiser_name") or "")
         acc["plan_count"] += 1
         if int(pl.get("orders") or 0) > 0:
             acc["with_orders_plan_count"] += 1
