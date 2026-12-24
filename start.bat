@@ -61,12 +61,13 @@ if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
 echo [env] Python not found; trying winget to install Python 3.12 ...
 where winget >nul 2>nul
 if errorlevel 1 goto :no_python
-winget install --id Python.Python.3.12 -e --silent --accept-package-agreements --accept-source-agreements
+winget install --id Python.Python.3.12 -e --source winget --silent --accept-package-agreements --accept-source-agreements
 echo.
 echo [env] Install finished; re-detecting Python...
 set "PY="
 set "PATH=%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts;%PATH%"
 if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if not defined PY if exist "%ProgramFiles%\Python312\python.exe" set "PY=%ProgramFiles%\Python312\python.exe"
 if not defined PY (
   for %%C in (python py) do (
     if not defined PY (
@@ -511,8 +512,8 @@ def winget_install(pkg_id: str, label: str) -> bool:
         return False
     log(f"[安装] 正在用 winget 安装 {label}（{pkg_id}）…（可能需要几分钟）")
     try:
-        r = subprocess.run([winget, "install", "--id", pkg_id, "-e", "--silent",
-                            "--accept-package-agreements", "--accept-source-agreements"])
+        r = subprocess.run([winget, "install", "--id", pkg_id, "-e", "--source", "winget",
+                            "--silent", "--accept-package-agreements", "--accept-source-agreements"])
         ok = r.returncode == 0
     except Exception as e:  # noqa: BLE001
         log(f"[错误] winget 安装 {label} 失败：{e}")
