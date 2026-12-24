@@ -91,6 +91,12 @@ const filteredFlows = computed(() => {
     const hay = [
       f.product_id, f.product_name,
       ...(f.accounts || []).flatMap((a) => [a.advertiser_id, a.advertiser_name, a.account]),
+      // 商品级共享视频：advertiser_name 可能是「共享账号：店1 / 店2」或为空（多账号共用）
+      ...(f.videos || []).flatMap((v) => [
+        v.advertiser_name, v.account,
+        ...(Array.isArray(v.advertiser_ids) ? v.advertiser_ids : []),
+        (!v.advertiser_name && !v.account && !v.advertiser_id) ? '商品级共享/多账号' : '',
+      ]),
     ].filter(Boolean).join(' ').toLowerCase()
     return hay.includes(q)
   })
@@ -302,7 +308,7 @@ onMounted(async () => {
           <div class="col-video">
             <div class="row tight" style="gap: 8px">
               <span class="pill" :class="flowPill(f.download?.status)">{{ flowLabel(f.download?.status) }}</span>
-              <span v-if="f.download?.status === 'no_data'" class="small muted">已跳过（不换账号重试）</span>
+              <span v-if="f.download?.status === 'no_data'" class="small muted">已跳过（商品级只下载一次，不重复重试）</span>
               <span v-else class="small muted">{{ f.download?.video_count || 0 }} 个 · {{ fmtBytes(f.download?.video_bytes) }}</span>
             </div>
             <button
@@ -379,7 +385,7 @@ onMounted(async () => {
               </thead>
               <tbody>
                 <tr v-for="a in accountStats" :key="a.account">
-                  <td>{{ a.account || '未归属' }}</td>
+                  <td>{{ a.account || '商品级共享/多账号' }}</td>
                   <td class="num">{{ a.products || 0 }}</td>
                   <td class="num">{{ a.videos || 0 }}</td>
                   <td class="num">{{ fmtBytes(a.bytes) }}</td>

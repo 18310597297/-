@@ -60,6 +60,11 @@ UPLOAD_CONCURRENCY_MIN, UPLOAD_CONCURRENCY_MAX = 1, 6
 DOWNLOAD_CONCURRENCY_MIN, DOWNLOAD_CONCURRENCY_MAX = 1, 8
 UPLOAD_CONCURRENCY = max(UPLOAD_CONCURRENCY_MIN, min(UPLOAD_CONCURRENCY_MAX,
                                                     int(os.environ.get("JULIANG_UPLOAD_CONCURRENCY", "2"))))
+# 回传目标计划口径：默认只回传有单计划（plans.orders>0），不回退到 0 单计划。
+# 置 JULIANG_UPLOAD_INCLUDE_ZERO_PLANS=1 时，若该子账号/商品下没有有单计划，才回退到全部计划。
+UPLOAD_INCLUDE_ZERO_ORDER_PLANS = os.environ.get(
+    "JULIANG_UPLOAD_INCLUDE_ZERO_PLANS", "0"
+).strip().lower() not in ("0", "false", "no", "off")
 
 # 取数阶段是否逐户执行校验（对 0 计划的户 SSO 打开其千川全域投放页核实）。
 # 会临时多开 tab（每户约 1 个，读完即关）；追求少窗口可设 JULIANG_ACCOUNT_CHECK=0。

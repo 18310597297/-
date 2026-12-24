@@ -174,6 +174,25 @@ CREATE TABLE IF NOT EXISTS plan_products (
     PRIMARY KEY (task_id, ad_id, product_id)
 );
 CREATE INDEX IF NOT EXISTS idx_plan_products_task ON plan_products(task_id);
+
+-- 回传目标：商品视频 × 子账号 × 计划（一次下载、多子账号/多计划分别回传的持久化队列）
+CREATE TABLE IF NOT EXISTS upload_targets (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    product_id   TEXT NOT NULL,
+    advertiser_id TEXT DEFAULT '',
+    advertiser_name TEXT DEFAULT '',
+    ad_id        TEXT NOT NULL DEFAULT '',
+    video_id     TEXT NOT NULL DEFAULT '',
+    file_path    TEXT DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'pending', -- pending|running|uploaded|verified|skipped_already_present|rejected_spec|failed|no_plan
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    material_id  TEXT DEFAULT '',
+    error        TEXT DEFAULT '',
+    updated_at   INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(task_id, product_id, ad_id, video_id)
+);
+CREATE INDEX IF NOT EXISTS idx_upload_targets_task ON upload_targets(task_id);
 """
 
 
@@ -1024,6 +1043,215 @@ def list_materials(task_id: str) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+# ---------- upload_targets (持久化回传目标队列) ----------
+# 不再重试的终态：成功态 + 规格不符 + 无计划。upsert 不允许把它们降级回 pending/running/failed。
+_UPLOAD_TARGET_OK_STATUSES = _UPLOAD_SUCCESS_STATUSES
+_UPLOAD_TARGET_LOCKED_STATUSES = _UPLOAD_SUCCESS_STATUSES + ("rejected_spec", "no_plan")
+
+
+def _norm_upload_target_status(status: Any) -> str:
+    """状态归一（小写去空白）；空值默认 pending。"""
+    return str(status or "").strip().lower() or "pending"
+
+
+def upsert_upload_targets(rows: Iterable[dict]) -> int:
+    """按唯一键 (task_id, product_id, ad_id, video_id) 幂等 upsert 回传目标。
+
+    - 新行默认 status='pending'、attempts=0；
+    - 已有成功终态（uploaded/verified/skipped_already_present）不被后续写入降级/覆盖；
+      终态 rejected_spec/no_plan 也不会被降级为 pending/running/failed；
+    - 缺 task_id/product_id/video_id 的行直接跳过；
+    - 显式 SELECT + UPDATE/INSERT（不依赖 UPSERT 语法），兼容各版本 SQLite。
+    返回实际写入（插入 + 更新）的行数。
+    """
+    now = _now()
+    written = 0
+    with conn() as c:
+        for r in rows or []:
+            if not isinstance(r, dict):
+                continue
+            task_id = str(r.get("task_id") or "")
+            product_id = str(r.get("product_id") or "")
+            ad_id = str(r.get("ad_id") or "")
+            video_id = str(r.get("video_id") or "")
+            if not task_id or not product_id or not video_id:
+                continue
+            status = _norm_upload_target_status(r.get("status"))
+            advertiser_id = str(r.get("advertiser_id") or "")
+            advertiser_name = str(r.get("advertiser_name") or "")
+            file_path = str(r.get("file_path") or "")
+            material_id = str(r.get("material_id") or "")
+            error = str(r.get("error") or "")
+
+            hit = c.execute(
+                "SELECT id, status, advertiser_id, advertiser_name, file_path "
+                "FROM upload_targets WHERE task_id=? AND product_id=? AND ad_id=? AND video_id=?",
+                (task_id, product_id, ad_id, video_id),
+            ).fetchone()
+            if hit is None:
+                c.execute(
+                    "INSERT INTO upload_targets(task_id,product_id,advertiser_id,advertiser_name,"
+                    "ad_id,video_id,file_path,status,attempts,material_id,error,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (task_id, product_id, advertiser_id, advertiser_name, ad_id, video_id,
+                     file_path, status, int(r.get("attempts") or 0), material_id, error, now),
+                )
+                written += 1
+                continue
+
+            old_status = _norm_upload_target_status(hit["status"])
+            # 成功终态：永不被覆盖（不降级、不丢 material_id）
+            if old_status in _UPLOAD_TARGET_OK_STATUSES:
+                continue
+            # 其余终态（rejected_spec/no_plan）不被回写为过程态/失败态
+            if old_status in _UPLOAD_TARGET_LOCKED_STATUSES and status in (
+                "pending", "running", "failed",
+            ):
+                continue
+            c.execute(
+                "UPDATE upload_targets SET advertiser_id=?, advertiser_name=?, file_path=?, "
+                "status=?, material_id=?, error=?, updated_at=? WHERE id=?",
+                (advertiser_id or str(hit["advertiser_id"] or ""),
+                 advertiser_name or str(hit["advertiser_name"] or ""),
+                 file_path or str(hit["file_path"] or ""),
+                 status, material_id, error, now, hit["id"]),
+            )
+            written += 1
+    return written
+
+
+def list_upload_targets(task_id: str, product_id: str | None = None,
+                        statuses: Iterable[str] | None = None) -> list[dict]:
+    """列出某任务的回传目标（可按商品 / 状态集合过滤），按 id 升序。"""
+    sql = "SELECT * FROM upload_targets WHERE task_id=?"
+    args: list[Any] = [str(task_id)]
+    if product_id:
+        sql += " AND product_id=?"
+        args.append(str(product_id))
+    if statuses:
+        wanted = [_norm_upload_target_status(s) for s in statuses if str(s or "").strip()]
+        if wanted:
+            sql += " AND status IN (%s)" % ",".join("?" for _ in wanted)
+            args.extend(wanted)
+    sql += " ORDER BY id"
+    with conn() as c:
+        rows = c.execute(sql, tuple(args)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def reset_running_upload_targets(task_id: str | None = None) -> int:
+    """把 running 改回 pending（仅进程重启恢复用，不增加 attempts）；返回重置行数。
+
+    task_id 为空时重置全表。
+    """
+    now = _now()
+    with conn() as c:
+        if task_id:
+            cur = c.execute(
+                "UPDATE upload_targets SET status='pending', updated_at=? "
+                "WHERE status='running' AND task_id=?",
+                (now, str(task_id)),
+            )
+        else:
+            cur = c.execute(
+                "UPDATE upload_targets SET status='pending', updated_at=? WHERE status='running'",
+                (now,),
+            )
+        return int(cur.rowcount or 0)
+
+
+def claim_upload_targets(task_id: str, limit: int = 200, *, max_attempts: int = 3) -> list[dict]:
+    """原子领取待回传目标：状态置 running、attempts+1，返回领取到的行。
+
+    只领取 pending，或 failed 且 attempts < max_attempts 的行（rejected_spec 等终态不再领取）。
+    单事务内 BEGIN IMMEDIATE 先锁写再读改，避免多线程/多进程重复领取。
+    """
+    lim = max(1, int(limit))
+    now = _now()
+    with conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        rows = c.execute(
+            "SELECT * FROM upload_targets WHERE task_id=? "
+            "AND (status='pending' OR (status='failed' AND attempts<?)) "
+            "ORDER BY id LIMIT ?",
+            (str(task_id), int(max_attempts), lim),
+        ).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            c.execute(
+                "UPDATE upload_targets SET status='running', attempts=attempts+1, updated_at=? "
+                "WHERE id=?",
+                (now, r["id"]),
+            )
+            d = dict(r)
+            d["status"] = "running"
+            d["attempts"] = int(d.get("attempts") or 0) + 1
+            d["updated_at"] = now
+            out.append(d)
+        return out
+
+
+def mark_upload_target(id: int, status: str, error: str = "", material_id: str = "",
+                       update_attempts: bool = False) -> bool:
+    """更新单条回传目标的终态/错误/素材ID；行不存在或已是成功终态时返回 False。
+
+    - 已是成功终态（uploaded/verified/skipped_already_present）的行不再被改写（不降级）；
+    - update_attempts=True 时 attempts+1（默认 False，因为 claim 时已计数）。
+    """
+    status_norm = _norm_upload_target_status(status)
+    if not str(status or "").strip():
+        return False
+    with conn() as c:
+        hit = c.execute(
+            "SELECT id, status FROM upload_targets WHERE id=?", (int(id),)
+        ).fetchone()
+        if hit is None:
+            return False
+        old_status = _norm_upload_target_status(hit["status"])
+        if old_status in _UPLOAD_TARGET_OK_STATUSES:
+            return False
+        sets = "status=?, error=?, material_id=?, updated_at=?"
+        params: list[Any] = [status_norm, str(error or ""), str(material_id or ""), _now()]
+        if update_attempts:
+            sets += ", attempts=attempts+1"
+        params.append(int(id))
+        c.execute(f"UPDATE upload_targets SET {sets} WHERE id=?", tuple(params))
+        return True
+
+
+def upload_targets_summary(task_id: str, product_id: str | None = None) -> dict:
+    """按状态桶计数回传目标。
+
+    返回 dict，固定键：pending, running, uploaded, skipped, rejected_spec, failed, no_plan, total。
+    uploaded 含 uploaded/verified；skipped 含 skipped_already_present/skipped。
+    """
+    summary = {
+        "pending": 0, "running": 0, "uploaded": 0, "skipped": 0,
+        "rejected_spec": 0, "failed": 0, "no_plan": 0, "total": 0,
+    }
+    sql = "SELECT status, COUNT(*) AS n FROM upload_targets WHERE task_id=?"
+    args: list[Any] = [str(task_id)]
+    if product_id:
+        sql += " AND product_id=?"
+        args.append(str(product_id))
+    sql += " GROUP BY status"
+    with conn() as c:
+        rows = c.execute(sql, tuple(args)).fetchall()
+    for r in rows:
+        st = _norm_upload_target_status(r["status"])
+        n = int(r["n"] or 0)
+        summary["total"] += n
+        if st in ("uploaded", "verified"):
+            summary["uploaded"] += n
+        elif st in ("skipped_already_present", "skipped"):
+            summary["skipped"] += n
+        elif st in ("pending", "running", "rejected_spec", "failed", "no_plan"):
+            summary[st] += n
+        else:
+            summary["failed"] += n
+    return summary
+
+
 # ---------- quota ----------
 def record_quota(login_name: str, remaining: int, kind: str = "preview", note: str = "") -> None:
     with conn() as c:
@@ -1179,7 +1407,7 @@ def delete_task(task_id: str) -> dict:
             "SELECT file_path FROM videos WHERE task_id=?", (task_id,)
         ).fetchall()
         for tbl in ("videos", "products", "downloads", "compass_cards", "materials",
-                    "plans", "plan_products", "account_switch_events"):
+                    "plans", "plan_products", "upload_targets", "account_switch_events"):
             c.execute(f"DELETE FROM {tbl} WHERE task_id=?", (task_id,))
         c.execute("DELETE FROM tasks WHERE id=?", (task_id,))
         return {

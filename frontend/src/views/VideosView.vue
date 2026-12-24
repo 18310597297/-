@@ -23,13 +23,19 @@ const products = computed(() => {
   const set = new Set(videos.value.map((v) => v.product_id).filter(Boolean))
   return [...set].sort()
 })
+// 账号展示：商品级共享/多账号下载的视频 advertiser_id 为空，名称为「共享账号：店1 / 店2」或为空
+function accountLabel(v) {
+  return v?.advertiser_name || v?.account || (v?.advertiser_id ? v.advertiser_id : '商品级共享/多账号')
+}
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
   return videos.value.filter((v) => {
     if (productFilter.value && v.product_id !== productFilter.value) return false
     if (!q) return true
     const hay = [
-      v.video_id, v.author, v.product_id, v.advertiser_id, v.advertiser_name, v.task_id, v.account,
+      v.video_id, v.author, v.product_id, v.advertiser_id,
+      ...(Array.isArray(v.advertiser_ids) ? v.advertiser_ids : []),
+      v.advertiser_name, v.task_id, v.account, accountLabel(v),
     ].filter(Boolean).join(' ').toLowerCase()
     return hay.includes(q)
   })
@@ -234,7 +240,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           </div>
           <div class="field grow" style="min-width: 240px">
             <label>搜索</label>
-            <input v-model="search" class="input" placeholder="视频 ID / 作者 / 商品 ID / 子账号 / 任务 ID" />
+            <input v-model="search" class="input" placeholder="视频 ID / 作者 / 商品 ID / 账号（含共享账号）/ 任务 ID" />
           </div>
         </div>
       </div>
@@ -279,7 +285,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <label class="video-check" @click.stop>
             <input type="checkbox" :checked="selectedIds.includes(v.id)" @change="toggleVideo(v.id)" />
           </label>
-          <span class="acct">{{ v.advertiser_name || v.account || '未知账号' }}</span>
+          <span class="acct">{{ accountLabel(v) }}</span>
           <span class="play-badge"><Icon name="play" :size="20" /></span>
           <span class="dur">{{ fmtDuration(v.duration) }}</span>
         </div>
@@ -319,7 +325,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
               <span class="pill">{{ fmtDuration(playing.duration) }}</span>
               <span class="pill">{{ fmtBytes(playing.file_size) }}</span>
               <span class="pill">播放 {{ fmtInt(playing.watch_cnt) }}</span>
-              <span class="pill">账号 {{ playing.advertiser_name || playing.account || '-' }}</span>
+              <span class="pill">账号 {{ accountLabel(playing) }}</span>
               <span class="pill">任务 {{ String(playing.task_id || '').slice(0, 8) }}</span>
             </div>
           </div>

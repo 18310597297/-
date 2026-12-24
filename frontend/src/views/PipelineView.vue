@@ -25,6 +25,26 @@ const settings = ref({ upload_concurrency: 2, download_concurrency: 3 })
 // ② 一键流水线：业务日期 + 人工指定的巨量主账号
 const runDate = ref(ymd(new Date(Date.now() - 86400000)))
 const runAccount = ref('')
+// 业务日期不能晚于今天（YYYY-MM-DD）
+const todayMax = ymd(new Date())
+// 每商品下载视频数量：0=不限（范围 0..100）；同一商品只下载一次，供多个子账号有单计划共用
+const perProduct = ref(0)
+const PER_PRODUCT_OPTIONS = [
+  { value: 0, label: '不限（0）' },
+  { value: 5, label: '5 个' },
+  { value: 10, label: '10 个' },
+  { value: 20, label: '20 个' },
+  { value: 50, label: '50 个' },
+  { value: 100, label: '100 个' },
+]
+function onRunDateChange() {
+  if (!runDate.value) return
+  if (runDate.value > todayMax) {
+    runDate.value = todayMax
+    err.value = '业务日期不能晚于今天，已自动调整为今天'
+    msg.value = ''
+  }
+}
 
 // 流水线运行状态：取数 → 下载视频 → 回传千川（回传前确认）
 const pipeline = reactive({
@@ -171,7 +191,7 @@ function startResumePoll() {
       pipeline.steps = { fetch: 'done', download: 'done', upload: 'done' }
       pipeline.stage = 'done'
       pipeline.awaitUpload = false
-      pipeline.message = j.message || '下载并逐商品自动回传完成'
+      pipeline.message = j.message || '下载并自动回传完成'
     } else if (s === 'upload_done') {
       pipeline.steps = { fetch: 'done', download: 'done', upload: 'done' }
       pipeline.stage = 'downloaded'
@@ -545,9 +565,20 @@ async function waitJob(label) {
   throw new Error(`${label}等待超时`)
 }
 
-// 一键开始：检查账号 → 千川取数 → 多个罗盘账号并发在短视频榜按商品ID搜索下载 → 停下等待确认回传
+// 一键开始：检查账号 → 千川取数 → 短视频榜按商品ID下载一次（多子账号有单计划分别回传）→ 停下等待确认回传
 async function startPipeline() {
   if (pipeline.running) return
+  const today = ymd(new Date())
+  if (!runDate.value) {
+    msg.value = ''
+    err.value = '请先选择业务日期'
+    return
+  }
+  if (runDate.value > today) {
+    msg.value = ''
+    err.value = `业务日期不能晚于今天（${today}），请重新选择`
+    return
+  }
   if (!runAccount.value) {
     err.value = '还没有巨量账号：请先在上方把要跑的主账号设为「巨量」'
     return
@@ -593,14 +624,14 @@ async function startPipeline() {
     }
     pipeline.steps.fetch = 'done'
 
-    // 2. 下载视频：多个罗盘账号并发，各自在短视频榜按商品ID搜索并下载
+    // 2. 下载视频：按商品ID在短视频榜搜索并下载一次（同一商品只下载一次，多子账号有单计划共用）
     pipeline.stage = 'download'
     pipeline.steps.download = 'running'
-    pipeline.message = '正在准备罗盘多账号并发下载（短视频榜按商品ID搜索）…'
+    pipeline.message = '正在准备罗盘并发下载（短视频榜按商品ID搜索，每商品下载一次）…'
     await jpost(`/api/tasks/${pipeline.taskId}/download-shards`, {
       date_from: runDate.value,
       date_to: runDate.value,
-      per_product: 0,
+      per_product: Number(perProduct.value) || 0,
       product_ids: null,
       download_dir: null,
     })
@@ -618,7 +649,7 @@ async function startPipeline() {
         `规格不符 ${up.rejected_spec || 0}`,
         `失败 ${up.failed || 0}`,
       ].join('，')
-      pipeline.message = `全部流程完成：已下载 ${stat.value.downloaded} 个视频；逐商品自动回传（${parts}）`
+      pipeline.message = `全部流程完成：已下载 ${stat.value.downloaded} 个视频；已按有单子账号计划自动回传（${parts}）`
       msg.value = pipeline.message
       return
     }
@@ -838,14 +869,20 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div>
           <div class="card-title"><Icon name="spark" :size="16" />② 一键开始</div>
-          <div class="card-sub">选好日期和巨量主账号，自动完成 取数 → 下载视频 → 回传千川；回传前会再确认一次</div>
+          <div class="card-sub">选好日期和巨量主账号，自动完成 取数 → 下载视频（每商品下载一次）→ 按有单子账号计划回传千川；回传前会再确认一次</div>
         </div>
       </div>
       <div class="card-body stack" style="gap: 14px">
         <div class="run-row">
           <div class="field" style="min-width: 150px">
             <label>业务日期</label>
-            <input v-model="runDate" type="date" :disabled="pipeline.running" />
+            <input v-model="runDate" type="date" :max="todayMax" :disabled="pipeline.running" @change="onRunDateChange" />
+          </div>
+          <div class="field" style="min-width: 150px">
+            <label title="每个商品最多下载的视频数量；同一商品只下载一次，多子账号有单计划共用">每商品下载数量</label>
+            <select v-model.number="perProduct" :disabled="pipeline.running">
+              <option v-for="o in PER_PRODUCT_OPTIONS" :key="'pp-' + o.value" :value="o.value">{{ o.label }}</option>
+            </select>
           </div>
           <div class="field grow" style="min-width: 240px">
             <label>巨量主账号（名下子账号全部处理）</label>
@@ -896,7 +933,7 @@ onBeforeUnmount(() => {
         <div v-if="pipeline.awaitUpload" class="confirm-bar">
           <div>
             <div class="cell-strong">已下载 {{ stat.downloaded }} 个视频，确认回传千川？</div>
-            <div class="small muted">确认后会写入对应计划的素材；已上传或已存在的视频会自动跳过，不会重复上传。</div>
+            <div class="small muted">确认后会写入该商品有单子账号对应计划的素材；已上传或已存在的视频会自动跳过，不会重复上传。</div>
           </div>
           <div class="row tight">
             <button class="btn primary" :disabled="pipeline.running" @click="confirmUpload"><Icon name="upload" :size="15" />确认回传</button>
@@ -991,7 +1028,7 @@ onBeforeUnmount(() => {
               <div class="col-video">
                 <div class="row tight" style="gap: 8px">
                   <span class="pill" :class="flowPill(f.download?.status)">{{ flowLabel(f.download?.status) }}</span>
-                  <span v-if="f.download?.status === 'no_data'" class="small muted">已跳过（不换账号重试）</span>
+                  <span v-if="f.download?.status === 'no_data'" class="small muted">已跳过（商品级只下载一次，不重复重试）</span>
                   <span v-else class="small muted">{{ f.download?.video_count || 0 }} 个 · {{ fmtBytes(f.download?.video_bytes) }}</span>
                 </div>
                 <button

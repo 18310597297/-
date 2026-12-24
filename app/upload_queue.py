@@ -1,0 +1,307 @@
+"""持久化回传调度：upload_targets 目标生成 + 统一回传队列服务。
+
+目标模型：「商品ID一次下载」→ 每个 (子账号 × 计划 × 视频) 一条 upload_targets 记录。
+- build_product_upload_targets：把已下载视频展开成目标行（幂等 upsert）；
+- UploadQueueService.run_pending：重新领取 pending/failed 目标，按子账号并行、同计划批量上传，
+  结果落回 upload_targets，进程重启后不丢队列（running 恢复为 pending）。
+"""
+from __future__ import annotations
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Iterable
+
+from . import storage
+
+# ---- 目标状态常量 ----
+STATUS_PENDING = "pending"
+STATUS_RUNNING = "running"
+STATUS_UPLOADED = "uploaded"
+STATUS_VERIFIED = "verified"
+STATUS_SKIPPED = "skipped_already_present"
+STATUS_REJECTED_SPEC = "rejected_spec"
+STATUS_FAILED = "failed"
+STATUS_NO_PLAN = "no_plan"
+
+# 成功终态（不再重试）
+SUCCESS_STATUSES = frozenset((STATUS_UPLOADED, STATUS_VERIFIED, STATUS_SKIPPED))
+# 不再重试的终态（成功 + 规格不符 + 无计划）
+TERMINAL_STATUSES = SUCCESS_STATUSES | frozenset((STATUS_REJECTED_SPEC, STATUS_NO_PLAN))
+
+# batch_upload_fn 返回的 status 别名 → 内部状态
+_STATUS_ALIASES = {
+    "uploaded": STATUS_UPLOADED,
+    "ok": STATUS_UPLOADED,
+    "success": STATUS_UPLOADED,
+    "verified": STATUS_VERIFIED,
+    "skipped": STATUS_SKIPPED,
+    "skipped_already_present": STATUS_SKIPPED,
+    "rejected_spec": STATUS_REJECTED_SPEC,
+    "failed": STATUS_FAILED,
+    "error": STATUS_FAILED,
+}
+
+
+def _normalize_status(status: Any) -> str:
+    """把上传函数返回的 status 归一到内部状态；未知/空值按 failed 处理。"""
+    key = str(status or "").strip().lower()
+    return _STATUS_ALIASES.get(key, STATUS_FAILED)
+
+
+def _normalize_videos(videos: Iterable[dict]) -> list[dict]:
+    """把 videos 行归一为 [{video_id, file_path}]，按 video_id 去重（保留顺序）。"""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for v in videos or []:
+        if not isinstance(v, dict):
+            continue
+        fp = str(v.get("file") or v.get("file_path") or "")
+        vid = str(v.get("video_id") or "")
+        if not vid and fp:
+            vid = os.path.splitext(os.path.basename(fp))[0]
+        if not vid or not fp or vid in seen:
+            continue
+        seen.add(vid)
+        out.append({"video_id": vid, "file_path": fp})
+    return out
+
+
+def build_product_upload_targets(task_id: str, product_id: str, videos: Iterable[dict], *,
+                                 include_zero_order_plans: bool = False) -> dict:
+    """为某商品生成 (子账号 × 计划 × 视频) 回传目标并幂等写入 upload_targets。
+
+    - 归属子账号来自 storage.list_product_advertisers 中 products.orders > 0 的行；
+      一个都没有则直接返回全 0 统计（不产生任何目标）；
+    - 每个子账号取该子账号+该商品的 plans：默认只用 orders > 0 的计划；
+      include_zero_order_plans=True 时，若该子账号没有有单计划则回退使用其全部计划；
+    - 每个 plan × video 一条 target（status=pending）；已有成功素材
+      （storage.material_exists_for_plan）的标记为 skipped_already_present 终态；
+    - videos 元素取 file / file_path 作为 file_path，video_id 缺失时用文件名去后缀。
+
+    返回统计 dict：{task_id, product_id, advertisers, plans, targets, written, pending, skipped}。
+    """
+    task_id = str(task_id or "")
+    pid = str(product_id or "")
+    stats = {
+        "task_id": task_id, "product_id": pid, "advertisers": 0, "plans": 0,
+        "targets": 0, "written": 0, "pending": 0, "skipped": 0,
+    }
+    vids = _normalize_videos(videos)
+    if not task_id or not pid or not vids:
+        return stats
+
+    owners = [
+        a for a in storage.list_product_advertisers(task_id)
+        if str(a.get("product_id") or "") == pid
+        and str(a.get("advertiser_id") or "")
+        and int(a.get("orders") or 0) > 0
+    ]
+    if not owners:
+        return stats
+
+    all_plans = storage.list_plans(task_id)
+    rows: list[dict] = []
+    for owner in owners:
+        adv = str(owner.get("advertiser_id") or "")
+        adv_name = str(owner.get("advertiser_name") or "")
+        adv_plans = [
+            p for p in all_plans
+            if str(p.get("advertiser_id") or "") == adv
+            and str(p.get("product_id") or "") == pid
+        ]
+        with_orders = [p for p in adv_plans if int(p.get("orders") or 0) > 0]
+        plans = with_orders or (adv_plans if include_zero_order_plans else [])
+        stats["advertisers"] += 1
+        stats["plans"] += len(plans)
+        for p in plans:
+            ad_id = str(p.get("ad_id") or "")
+            if not ad_id:
+                continue
+            for v in vids:
+                exists = storage.material_exists_for_plan(ad_id, v["video_id"])
+                status = STATUS_SKIPPED if exists else STATUS_PENDING
+                if exists:
+                    stats["skipped"] += 1
+                else:
+                    stats["pending"] += 1
+                rows.append({
+                    "task_id": task_id,
+                    "product_id": pid,
+                    "advertiser_id": adv,
+                    "advertiser_name": adv_name,
+                    "ad_id": ad_id,
+                    "video_id": v["video_id"],
+                    "file_path": v["file_path"],
+                    "status": status,
+                })
+    stats["targets"] = len(rows)
+    stats["written"] = storage.upsert_upload_targets(rows)
+    return stats
+
+
+class UploadQueueService:
+    """统一回传调度服务：从 upload_targets 领取目标并驱动 batch_upload_fn。
+
+    batch_upload_fn 签名约定：
+        batch_upload_fn(advertiser_id, ad_id, items) -> list[dict]
+        - items: [{"video_id": ..., "file_path": ..., "product_id": ...}, ...]
+          （同一子账号、同一计划下的多个视频一次性批量传入）
+        - 返回每个视频的结果 dict：
+          {"status": "uploaded"|"skipped_already_present"|"rejected_spec"|"failed",
+           "message": ..., "material_id": ..., "video_id": ...}
+          （video_id 可省略，省略时按 items 顺序对齐；结果缺失按 failed 记录）
+
+    执行模型：
+    - run_pending 先把 running 重置为 pending（重启恢复），再原子领取
+      pending / failed(attempts < max_attempts) 的目标并置 running、attempts+1；
+    - 按 advertiser_id 分组，不同子账号用线程池并行，同一子账号内串行；
+    - 同一 ad_id 下多视频合并为一次 batch_upload_fn 调用；
+    - rejected_spec 为终态不再重试；failed 由下次 run_pending 重试，最多 max_attempts 次。
+    """
+
+    def __init__(self, task_id: str,
+                 batch_upload_fn: Callable[[str, str, list[dict]], list[dict]], *,
+                 max_workers: int = 2, max_attempts: int = 3) -> None:
+        self.task_id = str(task_id or "")
+        self.batch_upload_fn = batch_upload_fn
+        self.max_workers = max(1, int(max_workers or 1))
+        self.max_attempts = max(1, int(max_attempts or 1))
+
+    # ---- 内部工具 ----
+    @staticmethod
+    def _index_results(results: Any) -> tuple[dict, list[dict]]:
+        """把 batch_upload_fn 返回结果拆成 {video_id: result} 与无 video_id 的顺序列表。"""
+        by_vid: dict[str, dict] = {}
+        positional: list[dict] = []
+        if isinstance(results, dict):
+            results = [results]
+        for r in results or []:
+            if not isinstance(r, dict):
+                continue
+            vid = str(r.get("video_id") or "")
+            if vid:
+                by_vid.setdefault(vid, r)
+            else:
+                positional.append(r)
+        return by_vid, positional
+
+    def _mark(self, target_id: int, status: str, *, error: str = "",
+              material_id: str = "") -> None:
+        """写回单条目标结果；写库异常不让线程崩溃（该行保持 running，下次重置重试）。"""
+        try:
+            storage.mark_upload_target(target_id, status, error=error, material_id=material_id)
+        except Exception:  # noqa: BLE001 - 单条落库失败不拖垮整批
+            pass
+
+    def _run_ad_id(self, advertiser_id: str, ad_id: str, rows: list[dict]) -> dict:
+        """处理同一子账号同一计划下的所有目标：一次 batch_upload_fn 调用并逐条落库。"""
+        cnt = {"uploaded": 0, "skipped": 0, "rejected_spec": 0, "failed": 0}
+        items = [
+            {
+                "video_id": str(r.get("video_id") or ""),
+                "file_path": str(r.get("file_path") or ""),
+                "product_id": str(r.get("product_id") or ""),
+            }
+            for r in rows
+        ]
+        try:
+            results = self.batch_upload_fn(advertiser_id, ad_id, items)
+        except Exception as e:  # noqa: BLE001 - 上传异常记录 failed，线程不崩
+            msg = f"批量上传异常: {e}"[:300]
+            for r in rows:
+                self._mark(r["id"], STATUS_FAILED, error=msg)
+                cnt["failed"] += 1
+            return cnt
+
+        by_vid, positional = self._index_results(results)
+        for i, r in enumerate(rows):
+            vid = str(r.get("video_id") or "")
+            res = by_vid.get(vid)
+            if res is None and i < len(positional):
+                res = positional[i]
+            if res is None:
+                self._mark(r["id"], STATUS_FAILED, error="上传结果缺失")
+                cnt["failed"] += 1
+                continue
+            status = _normalize_status(res.get("status"))
+            message = str(res.get("message") or res.get("error") or "")
+            material_id = str(res.get("material_id") or "")
+            if status == STATUS_FAILED:
+                error = message or "上传失败"
+            elif status == STATUS_REJECTED_SPEC:
+                error = message or "规格不符"
+            else:
+                error = ""
+            self._mark(r["id"], status, error=error, material_id=material_id)
+            if status in (STATUS_UPLOADED, STATUS_VERIFIED):
+                cnt["uploaded"] += 1
+            elif status == STATUS_SKIPPED:
+                cnt["skipped"] += 1
+            elif status == STATUS_REJECTED_SPEC:
+                cnt["rejected_spec"] += 1
+            else:
+                cnt["failed"] += 1
+        return cnt
+
+    def _run_advertiser(self, advertiser_id: str, ad_groups: dict[str, list[dict]]) -> dict:
+        """同一子账号内串行处理其各计划；异常兜底保证不向上抛。"""
+        total = {"uploaded": 0, "skipped": 0, "rejected_spec": 0, "failed": 0}
+        for ad_id, rows in ad_groups.items():
+            try:
+                cnt = self._run_ad_id(advertiser_id, ad_id, rows)
+            except Exception as e:  # noqa: BLE001 - 兜底：整组记 failed
+                msg = f"回传处理异常: {e}"[:300]
+                for r in rows:
+                    self._mark(r["id"], STATUS_FAILED, error=msg)
+                cnt = {"uploaded": 0, "skipped": 0, "rejected_spec": 0, "failed": len(rows)}
+            for k in total:
+                total[k] += int(cnt.get(k) or 0)
+        return total
+
+    # ---- 对外入口 ----
+    def run_pending(self) -> dict:
+        """执行一轮待回传目标，返回本轮统计 dict。
+
+        返回键：task_id, reset(重置 running 数), claimed(领取数),
+        uploaded, skipped, rejected_spec, failed, summary(执行后 upload_targets_summary)。
+        """
+        reset = storage.reset_running_upload_targets(self.task_id)
+        rows = storage.claim_upload_targets(
+            self.task_id, max_attempts=self.max_attempts
+        )
+        stats = {
+            "task_id": self.task_id,
+            "reset": reset,
+            "claimed": len(rows),
+            "uploaded": 0,
+            "skipped": 0,
+            "rejected_spec": 0,
+            "failed": 0,
+        }
+        if rows:
+            groups: dict[str, dict[str, list[dict]]] = {}
+            for r in rows:
+                adv = str(r.get("advertiser_id") or "")
+                ad = str(r.get("ad_id") or "")
+                groups.setdefault(adv, {}).setdefault(ad, []).append(r)
+
+            results: list[dict] = []
+            if len(groups) <= 1 or self.max_workers <= 1:
+                for adv, ad_groups in groups.items():
+                    results.append(self._run_advertiser(adv, ad_groups))
+            else:
+                with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                    futures = [
+                        pool.submit(self._run_advertiser, adv, ad_groups)
+                        for adv, ad_groups in groups.items()
+                    ]
+                    for f in futures:
+                        try:
+                            results.append(f.result())
+                        except Exception:  # noqa: BLE001 - 线程异常不影响其它子账号
+                            continue
+            for cnt in results:
+                for k in ("uploaded", "skipped", "rejected_spec", "failed"):
+                    stats[k] += int(cnt.get(k) or 0)
+        stats["summary"] = storage.upload_targets_summary(self.task_id)
+        return stats
