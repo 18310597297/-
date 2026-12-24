@@ -741,6 +741,36 @@ def _save_account_classes(classes: Dict[str, str]) -> Dict[str, str]:
     return classes
 
 
+def _compass_profile_names() -> List[str]:
+    """人工分类为「罗盘」且真实存在于 Chrome profile 列表的账号名（保持原顺序）。"""
+    try:
+        from . import chrome_profiles as profiles
+        rows = [str(p.get("name") or "") for p in profiles.list_profiles()]
+    except Exception:  # noqa: BLE001
+        rows = []
+    classes = _load_account_classes()
+    out: List[str] = []
+    for nm in rows:
+        if nm and classes.get(nm) == "compass" and nm not in out:
+            out.append(nm)
+    return out
+
+
+def _resolve_compass_account(account: Optional[str] = None) -> str:
+    """解析下载/商品卡要使用的罗盘账号：必须是人工分类为「罗盘」的 profile。
+
+    显式指定且属于罗盘 → 用它；指定了非罗盘账号或未指定 → 按分类顺序取第一个罗盘账号。
+    没有任何罗盘账号时抛出明确错误，绝不回退到未分类/巨量账号。
+    """
+    names = _compass_profile_names()
+    if not names:
+        raise ValueError("尚未分配罗盘账号：请先在「账号分配」页把用于罗盘下载/商品卡的 Chrome 账号设为「罗盘」")
+    req = str(account or "").strip()
+    if req and req in names:
+        return req
+    return names[0]
+
+
 class AccountClassBody(BaseModel):
     account: Optional[str] = None
     account_class: Optional[str] = None
@@ -3438,20 +3468,23 @@ def _run_download_auto(task_id: str, account: Optional[str],
         except Exception:
             pass
 
+    compass_profiles = _compass_profile_names()
+    if not compass_profiles:
+        raise RuntimeError(
+            "尚未分配罗盘账号：请先在「账号分配」页把用于下载的 Chrome 账号设为「罗盘」")
+    compass_set = set(compass_profiles)
     current = _account_name(account)
+    if current not in compass_set:
+        current = compass_profiles[0]
     current_profile_name: Optional[str] = current
-    views = build_profile_views(switch_current=current)
-    plan = build_switch_plan(current, views)
-    # 以 Chrome 实际存在的 profile 为准动态排队：计划优先，其余 profile 逐个探测，
-    # 不依赖写死的账号名/旧身份缓存；切换后以页面/接口读到的真实店铺为准。
-    try:
-        from . import chrome_profiles as _profiles
-        all_profiles = [str(p.get("name") or "") for p in _profiles.list_profiles()]
-    except Exception:
-        all_profiles = []
+    views = [v for v in build_profile_views(switch_current=current)
+             if v.profile in compass_set]
+    plan = build_switch_plan(current, views, switch_order=compass_profiles)
+    # 只允许人工分配为「罗盘」的 profile 参与下载与切换，按分配顺序排队；
+    # 巨量/待分配账号即使登录了罗盘也不会被切换使用。
     queue: List[str] = []
-    for nm in [current] + [it.profile for it in plan] + all_profiles:
-        if nm and nm not in queue:
+    for nm in [current] + [it.profile for it in plan] + compass_profiles:
+        if nm and nm in compass_set and nm not in queue:
             queue.append(nm)
 
     pending = list(targets)
@@ -3569,9 +3602,28 @@ def _run_download_auto(task_id: str, account: Optional[str],
                     break
             else:
                 round_pending = list(pending)
+            # 同商品跨子账号去重：同一商品ID 只向罗盘取榜/下载一次，再按子账号分发结果，
+            # 避免 N 个子账号重复搜索、重复下载、重复消耗 N 份视频地址额度。
+            round_groups: Dict[str, List[dict]] = {}
+            for t in round_pending:
+                round_groups.setdefault(str(t.get("product_id") or ""), []).append(t)
+
+            def _rem_for_target(t: dict) -> int:
+                if _per <= 0:
+                    return 0
+                return int(remaining_map.get(
+                    target_key(t.get("advertiser_id"), t.get("product_id")), 0) or 0)
+
+            unique_round: List[dict] = []
+            for _pid_grp, _grp in round_groups.items():
+                if len(_grp) == 1:
+                    unique_round.append(_grp[0])
+                else:
+                    # 取该商品剩余目标数最大的子账号作为代表，一次下载补足所有子账号所需最大值
+                    unique_round.append(max(_grp, key=_rem_for_target))
             try:
                 detail = download_videos(
-                    session, round_pending, begin_date, end_date, out_dir, out_json,
+                    session, unique_round, begin_date, end_date, out_dir, out_json,
                     per_product=_per, max_videos=budget,
                     progress_cb=_on_progress,
                     remaining_by_product=(remaining_map if _per > 0 else None),
@@ -3583,6 +3635,46 @@ def _run_download_auto(task_id: str, account: Optional[str],
                 prev_profile, prev_key = prof, qkey
                 prev_remaining = remaining
                 continue
+
+            # 把商品级结果按 (子账号, 商品) 分发；视频字典逐个深拷贝，避免各子账号互相覆盖归属
+            if any(len(g) > 1 for g in round_groups.values()):
+                expanded_results: List[dict] = []
+                for r in (detail.get("results") or []):
+                    pid_r = str(r.get("product_id") or "")
+                    group = round_groups.get(pid_r) or []
+                    if len(group) <= 1:
+                        expanded_results.append(r)
+                        continue
+                    base_videos = list(r.get("videos") or [])
+                    for t in group:
+                        adv_t = str(t.get("advertiser_id") or "")
+                        cp = dict(r)
+                        cp["advertiser_id"] = adv_t
+                        cp["advertiser_name"] = str(t.get("advertiser_name") or "")
+                        if _per > 0:
+                            rem_t = int(remaining_map.get(target_key(adv_t, pid_r), 0) or 0)
+                            picked_v = base_videos[:max(0, rem_t)]
+                        else:
+                            picked_v = base_videos
+                        cp["videos"] = [dict(v) for v in picked_v]
+                        expanded_results.append(cp)
+                detail["results"] = expanded_results
+                detail["total"] = len(expanded_results)
+                for _k in ("done", "no_data", "failed", "skipped"):
+                    detail[_k] = sum(1 for x in expanded_results
+                                     if str(x.get("status") or "") == _k)
+                partial_exp: List[dict] = []
+                for p in detail.get("partial_products") or []:
+                    pid_p = str(p.get("product_id") or "")
+                    group_p = round_groups.get(pid_p) or []
+                    if len(group_p) <= 1:
+                        partial_exp.append(p)
+                        continue
+                    for t in group_p:
+                        cp = dict(p)
+                        cp["advertiser_id"] = str(t.get("advertiser_id") or "")
+                        partial_exp.append(cp)
+                detail["partial_products"] = partial_exp
 
         # 持久化本轮结果
         current_profile_name = prof
@@ -3946,7 +4038,11 @@ def _run_download(task_id: str, account: Optional[str] = None,
 
 
 def _run_compass(task_id: str, account: Optional[str] = None) -> None:
-    """罗盘商品卡指标取数（后台线程）。需已登录罗盘；按商品ID 逐个调接口落 JSON + 入表。"""
+    """罗盘商品卡指标取数（后台线程）：仅使用已分配「罗盘」账号，跨账号自动切换补查。
+
+    某商品在当前罗盘账号返回 no_data（跨店铺不可见）或失败时，自动切换到下一个
+    已分配「罗盘」的 profile 继续补查，直到成功或全部罗盘账号用尽。
+    """
     try:
         task = storage.get_task(task_id)
         biz_date = task["date"] if task else (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -3956,37 +4052,78 @@ def _run_compass(task_id: str, account: Optional[str] = None) -> None:
             _set_job(task_id, stage="compass_done", running=False, message="无商品可查询")
             return
 
+        compass_profiles = _compass_profile_names()
+        if not compass_profiles:
+            raise RuntimeError(
+                "尚未分配罗盘账号：请先在「账号分配」页把用于查询商品卡的 Chrome 账号设为「罗盘」")
+        start = _resolve_compass_account(account)
+        order = [start] + [x for x in compass_profiles if x != start]
+
         _set_job(task_id, stage="compass", running=True, total=len(pids), done=0,
                  message=f"罗盘商品卡取数中… 共 {len(pids)} 个商品")
         out_dir = str((config.DATA_DIR / "compass" / task_id).resolve())
         out_json = str((config.DATA_DIR / f"compass_{task_id}.json").resolve())
 
         from .workers_py.download_compass import download_compass
-        session = _get_session(account)
-        with _BROWSER_BUSY:
-            summary = download_compass(session, pids, biz_date, biz_date, out_dir, out_json)
+        from .browser.session_factory import switch_to_profile
 
-        # 逐商品读回落盘 JSON → 入 compass_cards 表
-        for rec in summary.get("results", []):
-            fp = rec.get("file") or ""
-            if rec.get("status") == "done" and fp and os.path.exists(fp):
+        remaining: List[str] = list(pids)
+        final_status: Dict[str, str] = {}
+        used_profiles: List[str] = []
+        for prof in order:
+            if not remaining:
+                break
+            with _BROWSER_BUSY:
                 try:
-                    with open(fp, "r", encoding="utf-8") as f:
-                        payload = json.load(f)
-                    item = payload.get("item") or {}
-                    storage.upsert_compass_card(task_id, rec["product_id"], item, file_path=fp)
-                except Exception as e:  # 单条落表失败不影响其它
-                    rec["message"] = (rec.get("message") or "") + f"（入表失败：{str(e)[:80]}）"
-        # 记录每个商品的 short status 到 job（不覆盖视频下载状态）
-        per_status = {r["product_id"]: r for r in summary.get("results", [])}
-        done = summary.get("done", 0)
-        nodata = summary.get("no_data", 0)
-        failed = summary.get("failed", 0)
+                    session = switch_to_profile(prof)
+                except Exception as e:  # noqa: BLE001
+                    _LOG.warning("商品卡切换罗盘账号失败 profile=%s: %s", prof, str(e)[:160])
+                    continue
+                try:
+                    summary = download_compass(session, remaining, biz_date, biz_date,
+                                               out_dir, out_json)
+                except Exception as e:  # noqa: BLE001
+                    _LOG.warning("商品卡取数失败 profile=%s: %s", prof, str(e)[:160])
+                    summary = {"results": []}
+            used_profiles.append(prof)
+            for rec in summary.get("results", []) or []:
+                pid = str(rec.get("product_id") or "")
+                if not pid or pid not in remaining:
+                    continue
+                st = str(rec.get("status") or "failed")
+                if st == "done":
+                    fp = rec.get("file") or ""
+                    if fp and os.path.exists(fp):
+                        try:
+                            with open(fp, "r", encoding="utf-8") as f:
+                                payload = json.load(f)
+                            item = payload.get("item") or {}
+                            storage.upsert_compass_card(task_id, pid, item, file_path=fp)
+                            final_status[pid] = "done"
+                            remaining.remove(pid)
+                            continue
+                        except Exception as e:  # noqa: BLE001
+                            rec["message"] = (rec.get("message") or "") + f"（入表失败：{str(e)[:80]}）"
+                    final_status[pid] = "failed"
+                elif st == "failed":
+                    final_status[pid] = "failed"
+                elif final_status.get(pid) != "failed":
+                    final_status[pid] = "no_data"
+            _set_job(task_id, done=len(pids) - len(remaining),
+                     message=f"罗盘商品卡取数中… 已完成 {len(pids) - len(remaining)}/{len(pids)}"
+                             f"（账号：{prof}）")
+
+        for pid in remaining:
+            final_status.setdefault(pid, "no_data")
+        done = sum(1 for pid in pids if final_status.get(pid) == "done")
+        nodata = sum(1 for pid in pids if final_status.get(pid) == "no_data")
+        failed = sum(1 for pid in pids if final_status.get(pid) == "failed")
         msg = f"商品卡指标完成：成功 {done}，无数据 {nodata}（跨店铺不可见），失败 {failed}"
         storage.update_task(task_id, status="done", stage="compass_done", message=msg)
         _set_job(task_id, stage="compass_done", running=False, message=msg,
-                 detail={k: summary.get(k) for k in ("done", "no_data", "failed")},
-                 compass_status={pid: per_status[pid].get("status") for pid in per_status})
+                 detail={"done": done, "no_data": nodata, "failed": failed},
+                 compass_status={pid: final_status.get(pid, "no_data") for pid in pids},
+                 compass_profiles_used=used_profiles)
     except Exception as e:
         storage.update_task(task_id, status="failed", message=str(e)[:300])
         _set_job(task_id, stage="compass", running=False,
@@ -4012,7 +4149,10 @@ def api_compass(task_id: str, body: Optional[DownloadBody] = None):
     if job and job.get("running"):
         raise HTTPException(409, "任务进行中")
     from . import chrome_profiles as profiles
-    account = (body.account if body else None) or (profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
+    try:
+        account = _resolve_compass_account(body.account if body else None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     if not profiles.profile_exists(account):
         raise HTTPException(400, f"未知账号 {account}")
     _set_job(task_id, stage="compass", running=True, account=account)
@@ -4029,7 +4169,10 @@ def api_download(task_id: str, body: Optional[DownloadBody] = None):
     if job and job.get("running"):
         raise HTTPException(409, "任务进行中")
     from . import chrome_profiles as profiles
-    account = (body.account if body else None) or (profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
+    try:
+        account = _resolve_compass_account(body.account if body else None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     if not profiles.profile_exists(account):
         raise HTTPException(400, f"未知账号 {account}")
 

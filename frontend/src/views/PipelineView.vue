@@ -520,6 +520,10 @@ async function startPipeline() {
     err.value = '还没有巨量账号：请先在上方把要跑的主账号设为「巨量」'
     return
   }
+  if (!compassAccount.value) {
+    err.value = '还没有罗盘账号：请先在「账号分配」页把用于下载的账号设为「罗盘」'
+    return
+  }
   err.value = ''
   msg.value = ''
   pipeline.running = true
@@ -569,7 +573,7 @@ async function startPipeline() {
     pipeline.steps.download = 'running'
     pipeline.message = '正在下载视频…'
     await jpost(`/api/tasks/${pipeline.taskId}/download`, {
-      account: null,
+      account: compassAccount.value || null,
       date_from: runDate.value,
       date_to: runDate.value,
       per_product: 0,
