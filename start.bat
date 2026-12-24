@@ -366,28 +366,38 @@ def ensure_repo() -> tuple[bool, str]:
     """当前目录还没有项目代码时，自动从 GitHub 拉取到当前目录。
 
     返回 (is_repo, note)：
-    - 已是本目录的 Git 仓库 → (True, "")；
-    - 已有项目代码但不是 Git 仓库 → (False, 说明)；
-    - 只有启动脚本的空目录 → 自动 init + fetch + checkout 拉取；失败抛异常中止。
+    - 已是本目录 Git 仓库且已有项目代码 → (True, "")；
+    - 已有项目代码但不是本目录 Git 仓库 → (False, 说明)；
+    - 空目录/只有启动脚本/空仓库（上次拉取未完成）→ 自动 init + remote + fetch + checkout 拉取。
     """
     if not shutil.which("git") and not ensure_git():
         return False, "未找到 git 且自动安装失败，跳过远端拉取/校验/推送"
+    has_code = (ROOT / "app" / "main.py").exists()
     top = git("rev-parse", "--show-toplevel")
+    same_repo = False
     if top.returncode == 0:
         root_norm = os.path.normcase(str(ROOT))
         top_norm = os.path.normcase(str(Path(top.stdout.strip()).resolve()))
-        if top_norm == root_norm:
-            return True, ""
-    if (ROOT / "app" / "main.py").exists():
+        same_repo = top_norm == root_norm
+    if same_repo and has_code:
+        return True, ""
+    if not same_repo and has_code:
         return False, "当前目录是本地项目代码（非 Git 仓库），跳过远端拉取/校验/推送"
     if not REPO_URL:
         return False, "未配置仓库地址，跳过自动拉取代码"
 
     log(f"[git] 当前目录尚无项目代码，自动从 GitHub 拉取：{REPO_URL}")
-    init = git("init")
-    if init.returncode != 0:
-        raise RuntimeError("git init 失败：" + (init.stderr or init.stdout or "").strip()[:400])
-    git("remote", "add", "origin", REPO_URL)
+    if not same_repo:
+        init = git("init")
+        if init.returncode != 0:
+            raise RuntimeError("git init 失败：" + (init.stderr or init.stdout or "").strip()[:400])
+    # 确保 origin 指向配置的仓库地址（已有但不同则更新）
+    probe = git("remote", "get-url", "origin")
+    cur_url = probe.stdout.strip() if probe.returncode == 0 else ""
+    if not cur_url:
+        git("remote", "add", "origin", REPO_URL)
+    elif cur_url != REPO_URL:
+        git("remote", "set-url", "origin", REPO_URL)
     try:
         fetch = git("fetch", "origin", timeout=180)
     except subprocess.TimeoutExpired:
@@ -395,10 +405,26 @@ def ensure_repo() -> tuple[bool, str]:
     if fetch.returncode != 0:
         err = (fetch.stderr or fetch.stdout or "").strip()[:600]
         raise RuntimeError("从 GitHub 拉取代码失败（首次使用需完成 GitHub 登录授权）：\n" + err)
-    checkout = git("checkout", "-f", "-B", "main", "origin/main")
+    branch = "main"
+    checkout = git("checkout", "-f", "-B", branch, f"origin/{branch}")
+    if checkout.returncode != 0:
+        # 远端默认分支可能不叫 main：从远端分支里找 main/master/第一个分支
+        refs = [x.strip() for x in git("branch", "-r").stdout.splitlines() if x.strip()]
+        refs = [r for r in refs if r != "origin/HEAD" and "->" not in r]
+        pick = next((r for r in refs if r.endswith("/main")), "")
+        if not pick:
+            pick = next((r for r in refs if r.endswith("/master")), refs[0] if refs else "")
+        if not pick:
+            raise RuntimeError(
+                "远端仓库没有可用分支，无法拉取项目代码：\n"
+                + (checkout.stderr or checkout.stdout or "").strip()[:400])
+        branch = pick.split("/", 1)[-1]
+        checkout = git("checkout", "-f", "-B", branch, pick)
     if checkout.returncode != 0:
         err = (checkout.stderr or checkout.stdout or "").strip()[:600]
         raise RuntimeError("检出项目代码失败：\n" + err)
+    if not (ROOT / "app" / "main.py").exists():
+        raise RuntimeError("已从远端检出，但当前目录仍缺少 app/main.py，请确认仓库内容完整后重试。")
     log("[git] 项目代码已拉取到当前目录")
     return True, ""
 
