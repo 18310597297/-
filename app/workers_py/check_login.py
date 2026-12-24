@@ -47,8 +47,25 @@ def check_login(session, ebpid: str, out_json: str) -> dict:
 
     # ---- 千川 ----
     qianchuan = {"ok": False, "user": ""}
+    root_ok = False
+    fallback_user = ""
     try:
-        session.goto(_qc_url(ebpid), timeout=45000)
+        # 没有组织 ID 时先到组织选择页解析：能拿到组织列表即说明已登录
+        if not ebpid:
+            session.goto("https://business.oceanengine.com/org-select", timeout=45000)
+            time.sleep(2)
+            rj = session.fetch_json("/api/ebp/ebp_info/get_root_ebp", timeout=15000)
+            if isinstance(rj, dict) and rj.get("code") == 0:
+                arr = rj.get("data") or []
+                if isinstance(arr, list) and arr:
+                    root_ok = True
+                    first = arr[0] or {}
+                    ebpid = str(first.get("rootId") or "")
+                    fallback_user = str(first.get("rootName") or first.get("userName") or "")
+        if ebpid:
+            session.goto(_qc_url(ebpid), timeout=45000)
+        else:
+            session.goto("https://business.oceanengine.com/", timeout=45000)
         time.sleep(2.5)  # 对应 waitForTimeout(2500)
         j = session.fetch_json("/api/ebp/ebp_info/get_global_info", timeout=15000)
         if isinstance(j, dict) and j.get("code") == 0:
@@ -56,6 +73,21 @@ def check_login(session, ebpid: str, out_json: str) -> dict:
             core_user = data.get("coreUser")
             if core_user:
                 qianchuan = {"ok": True, "user": (core_user.get("name") or "")}
+        if not qianchuan.get("ok") and root_ok:
+            qianchuan = {"ok": True, "user": fallback_user}
+        # 接口都未判定成功时，再直接看千川页面是否为登录态（排除登录/扫码文案）
+        if not qianchuan.get("ok"):
+            try:
+                session.goto("https://qianchuan.jinritemai.com/", timeout=45000)
+                time.sleep(2.5)
+                txt = str(session.text() or "")
+                head = txt[:800]
+                neg = ("扫码登录", "请登录", "验证码", "立即登录", "账号登录")
+                pos = ("千川", "推广", "工作台", "计划", "广告")
+                if txt and not any(w in head for w in neg) and any(w in txt for w in pos):
+                    qianchuan = {"ok": True, "user": fallback_user}
+            except Exception:
+                pass
     except Exception as e:  # noqa: BLE001
         qianchuan["error"] = str(e)[:160]
 
@@ -107,7 +139,8 @@ def probe_login(session) -> dict:
     # 只认「真正的登录会话」cookie。注意 ttwid / s_v_web_id / csrf / bd_ticket 等都是
     # 游客态也会有的防伪 cookie，绝不能当登录依据——否则未登录也会误判为已登录。
     _LOGIN_COOKIES = ("sessionid", "sessionid_ss", "sid_guard", "sid_tt",
-                      "passport_auth_status", "passport_auth_status_ss", "sessionid_guard")
+                      "passport_auth_status", "passport_auth_status_ss", "sessionid_guard",
+                      "sso_uid_tt", "sso_uid_tt_ss", "uid_tt", "uid_tt_ss")
     compass_hosts = ("jinritemai.com",)
     qc_hosts = ("oceanengine.com", "bytedance.com", "toutiao.com")
 

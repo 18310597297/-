@@ -825,6 +825,10 @@ def api_accounts():
     except Exception:
         views = {}
     manual_classes = _load_account_classes()
+    try:
+        from .browser.session_factory import get_login_state
+    except Exception:  # noqa: BLE001
+        get_login_state = None  # type: ignore[assignment]
     for a in acc:
         name = str(a.get("account") or "")
         v = views.get(name)
@@ -837,9 +841,24 @@ def api_accounts():
             a["switch_block_reason"] = v.switch_block_reason
             a["preview_remaining"] = v.preview_remaining
         qc = _qianchuan_cached(name)
-        a["qianchuan_logged_in"] = bool(qc.get("ok"))
-        a["qianchuan_user"] = qc.get("user") or ""
-        a["qianchuan_checked_at"] = qc.get("checked_at") or ""
+        qc_ok = bool(qc.get("ok"))
+        qc_user = qc.get("user") or ""
+        qc_checked = qc.get("checked_at") or ""
+        # 后台登录监控已实时探测到的登录态优先（避免只读旧缓存文件一直显示未登录）
+        if get_login_state is not None:
+            try:
+                st = get_login_state(name) or {}
+                if st.get("qianchuan"):
+                    qc_ok = True
+                    qc_user = qc_user or str(st.get("user") or "")
+                    qc_checked = qc_checked or str(st.get("checkedAt") or "")
+                if st.get("compass"):
+                    a["compass_logged_in"] = True
+            except Exception:  # noqa: BLE001
+                pass
+        a["qianchuan_logged_in"] = qc_ok
+        a["qianchuan_user"] = qc_user
+        a["qianchuan_checked_at"] = qc_checked
         # 智能识别（只作为建议，不自动生效）：严格按真实登录态判断，不使用 has_login 猜测
         qc_on = bool(a["qianchuan_logged_in"])
         cp_on = bool(a.get("compass_logged_in"))
@@ -1497,19 +1516,24 @@ def api_env_verify(account: Optional[str] = None):
         if not ok:
             errors.append(f"{name}: {detail or '未通过'}")
 
+    port_was_alive = False
+    try:
+        from .browser.session_factory import port_alive
+        port_was_alive = bool(port_alive())
+    except Exception:  # noqa: BLE001
+        port_was_alive = False
     try:
         session = _get_session(chosen)
         with _BROWSER_BUSY:
             from .workers_py.check_login import probe_login, check_login
             probe = probe_login(session)
             ebpid = _ebpid_for(session)
-            detail = {}
-            if ebpid:
-                out_json = str((config.DATA_DIR / f"login_check_{chosen}.json").resolve())
-                try:
-                    detail = check_login(session, ebpid, out_json) or {}
-                except Exception as e:  # noqa: BLE001
-                    detail = {"error": str(e)[:200]}
+            out_json = str((config.DATA_DIR / f"login_check_{chosen}.json").resolve())
+            try:
+                # 即使没解析到 ebpid 也要执行登录检测（check_login 内部会自行解析/页面兜底）
+                detail = check_login(session, ebpid, out_json) or {}
+            except Exception as e:  # noqa: BLE001
+                detail = {"error": str(e)[:200]}
             qc = (detail.get("qianchuan") or {})
             cp = (detail.get("compass") or {})
             qianchuan = {
@@ -1562,7 +1586,10 @@ def api_env_verify(account: Optional[str] = None):
     _chk("Chrome 会话", bool(current or chosen), f"当前 profile: {current or chosen}")
     qc_detail = qianchuan.get("user") or ""
     if not qianchuan.get("ok"):
-        qc_detail = f"未登录或未读取到用户（请在 Chrome 9223 的「{chosen}」窗口完成千川登录）"
+        qc_detail = f"未登录或未读取到用户（请在 Chrome 9223 的「{chosen}」窗口完成千川登录"
+        if not port_was_alive:
+            qc_detail += "；当前未检测到 9223 专用 Chrome 在运行，若你是在普通 Chrome 登录的，程序无法读取该登录态"
+        qc_detail += "）"
     _chk("千川登录", bool(qianchuan.get("ok")), qc_detail)
     if compass.get("ok"):
         cp_name = compass.get("profile") or chosen
