@@ -1,7 +1,7 @@
 """一键启动（唯一入口脚本，由 start.bat 调用）：
 
-1. Git 自动同步：空目录自动从 GitHub 拉取项目代码；fetch 远端；本地落后且工作区干净时自动 pull --ff-only；
-2. 环境自检：Python、pip 依赖、Node/npm、数据目录、Chrome，缺失时自动安装；
+1. 环境自检/自动安装：Python、Git、pip 依赖、Node.js/npm、Chrome、前端依赖，缺失自动安装；
+2. Git 自动同步：空目录自动从 GitHub 拉取项目代码；fetch 远端；本地落后且工作区干净时自动 pull --ff-only；
 3. 校验：前端生产构建，失败则不提交/不推送/不启动；
 4. 推送：校验通过后，有改动或未推送提交则自动 commit + push 到 GitHub；
 5. 启动后端（8765）与前端（5273），已在运行则复用，并自动打开浏览器。
@@ -188,8 +188,8 @@ def ensure_repo() -> tuple[bool, str]:
     - 已有项目代码但不是 Git 仓库 → (False, 说明)；
     - 只有启动脚本的空目录 → 自动 init + fetch + checkout 拉取；失败抛异常中止。
     """
-    if not shutil.which("git"):
-        return False, "未找到 git 命令，跳过远端拉取/校验/推送"
+    if not shutil.which("git") and not ensure_git():
+        return False, "未找到 git 且自动安装失败，跳过远端拉取/校验/推送"
     top = git("rev-parse", "--show-toplevel")
     if top.returncode == 0:
         root_norm = os.path.normcase(str(ROOT))
@@ -300,21 +300,109 @@ def ensure_pip() -> bool:
     return True
 
 
-def install_python_via_winget() -> bool:
-    """Python 版本过低时，尝试用 winget 联网安装 Python 3.12。"""
+def refresh_path() -> None:
+    """自动安装工具后刷新 PATH：合并注册表系统/用户 PATH 与常见安装目录。"""
+    extra = [
+        r"C:\Program Files\Git\cmd",
+        r"C:\Program Files\Git\bin",
+        r"C:\Program Files\nodejs",
+        os.path.expandvars(r"%APPDATA%\npm"),
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python312"),
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\Python\Python312\Scripts"),
+    ]
+    parts = [os.environ.get("PATH", "")]
+    if os.name == "nt":
+        try:
+            import winreg
+            for root, sub in (
+                (winreg.HKEY_LOCAL_MACHINE,
+                 r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                (winreg.HKEY_CURRENT_USER, "Environment"),
+            ):
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        val, _ = winreg.QueryValueEx(k, "Path")
+                        parts.append(str(val))
+                except OSError:
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+    parts.extend(extra)
+    seen = set()
+    merged: list[str] = []
+    for chunk in parts:
+        for item in str(chunk).split(os.pathsep):
+            item = item.strip().strip('"')
+            if not item:
+                continue
+            key = os.path.normcase(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+    os.environ["PATH"] = os.pathsep.join(merged)
+
+
+def winget_install(pkg_id: str, label: str) -> bool:
+    """用 winget 静默安装指定软件；安装后刷新 PATH。"""
     winget = shutil.which("winget")
     if not winget:
-        log("[跳过] 未找到 winget，无法自动安装 Python。")
+        log(f"[跳过] 未找到 winget，无法自动安装 {label}。")
         return False
-    log("[安装] 正在用 winget 安装 Python 3.12 …（可能需要几分钟）")
+    log(f"[安装] 正在用 winget 安装 {label}（{pkg_id}）…（可能需要几分钟）")
     try:
-        r = subprocess.run([winget, "install", "--id", "Python.Python.3.12", "-e",
-                            "--silent", "--accept-package-agreements",
-                            "--accept-source-agreements"])
-        return r.returncode == 0
+        r = subprocess.run([winget, "install", "--id", pkg_id, "-e", "--silent",
+                            "--accept-package-agreements", "--accept-source-agreements"])
+        ok = r.returncode == 0
     except Exception as e:  # noqa: BLE001
-        log(f"[错误] winget 安装 Python 失败：{e}")
-        return False
+        log(f"[错误] winget 安装 {label} 失败：{e}")
+        ok = False
+    refresh_path()
+    time.sleep(2)
+    return ok
+
+
+def install_python_via_winget() -> bool:
+    """Python 版本过低时，尝试用 winget 联网安装 Python 3.12。"""
+    return winget_install("Python.Python.3.12", "Python 3.12")
+
+
+def ensure_git() -> bool:
+    """确保 git 可用；缺失时自动用 winget 安装。"""
+    if shutil.which("git"):
+        return True
+    log("[缺失] 未找到 git，尝试自动安装 Git for Windows …")
+    winget_install("Git.Git", "Git for Windows")
+    return bool(shutil.which("git"))
+
+
+def ensure_node() -> str:
+    """确保 Node.js(>=18) 与 npm 可用；缺失/过低时自动用 winget 安装 LTS。"""
+    def _find_npm() -> str | None:
+        return shutil.which("npm") or shutil.which("npm.cmd") or shutil.which("npm.exe")
+
+    def _node_ok() -> bool:
+        node = shutil.which("node") or shutil.which("node.exe")
+        if not node or not _find_npm():
+            return False
+        try:
+            cp = run([node, "-v"], timeout=15)
+            ver = (cp.stdout or "").strip().lstrip("v")
+            major = int(ver.split(".")[0]) if ver else 0
+            return major >= 18
+        except Exception:  # noqa: BLE001
+            return False
+
+    if _node_ok():
+        return _find_npm() or ""
+    log("[缺失] 未找到可用的 Node.js(>=18)/npm，尝试自动安装 Node.js LTS …")
+    winget_install("OpenJS.NodeJS.LTS", "Node.js LTS")
+    npm = _find_npm()
+    if not _node_ok() or not npm:
+        raise RuntimeError(
+            "Node.js/npm 不可用且自动安装未成功，请手动安装 Node.js 18+"
+            "（https://nodejs.org/）后重新双击 start.bat")
+    return npm
 
 
 def check_dirs() -> tuple[bool, str]:
@@ -369,53 +457,69 @@ def find_chrome() -> str | None:
 def pip_install(specs: list[str]) -> bool:
     if not specs:
         return True
-    log(f"[安装] pip install {' '.join(specs)}")
-    cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *specs]
-    try:
-        r = subprocess.run(cmd)
-        return r.returncode == 0
-    except Exception as e:  # noqa: BLE001
-        log(f"[错误] pip 安装失败：{e}")
-        return False
+    cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+           "--no-input", *specs]
+    for attempt in (1, 2):
+        log(f"[安装] pip install {' '.join(specs)}" + ("（重试）" if attempt > 1 else ""))
+        try:
+            r = subprocess.run(cmd)
+            if r.returncode == 0:
+                return True
+        except Exception as e:  # noqa: BLE001
+            log(f"[错误] pip 安装失败：{e}")
+        time.sleep(1)
+    return False
 
 
 def try_install_chrome() -> str | None:
-    winget = shutil.which("winget")
-    if not winget:
-        log("[跳过] 未找到 winget，无法自动安装 Chrome。")
-        return None
-    log("[安装] 正在用 winget 安装 Google Chrome …（可能需要几分钟）")
-    try:
-        subprocess.run([winget, "install", "--id", "Google.Chrome", "-e",
-                        "--silent", "--accept-package-agreements", "--accept-source-agreements"])
-    except Exception as e:  # noqa: BLE001
-        log(f"[错误] winget 安装 Chrome 失败：{e}")
-    time.sleep(2)
+    winget_install("Google.Chrome", "Google Chrome")
     return find_chrome()
 
 
-def ensure_node_deps() -> None:
-    """确保前端依赖存在；缺失时自动 npm install。"""
-    npm = shutil.which("npm") or shutil.which("npm.cmd")
+def node_deps_ready(frontend: Path) -> bool:
+    """前端依赖是否完整：关键包都在、且 package.json 没比安装记录更新。"""
+    nm = frontend / "node_modules"
+    if not nm.is_dir():
+        return False
+    for rel in ("vite", "vue", "vue-router", "echarts", "@vitejs/plugin-vue"):
+        if not (nm / rel).exists():
+            return False
+    lock = nm / ".package-lock.json"
+    pkg = frontend / "package.json"
+    try:
+        if lock.exists() and pkg.exists() and pkg.stat().st_mtime > lock.stat().st_mtime:
+            return False
+    except OSError:
+        pass
+    return True
+
+
+def ensure_node_deps(npm: str | None = None) -> None:
+    """确保前端依赖完整；缺失/不完整时自动 npm install。"""
+    npm = npm or shutil.which("npm") or shutil.which("npm.cmd")
     if not npm:
-        raise RuntimeError("未找到 npm，请先安装 Node.js（https://nodejs.org/）后重试")
+        npm = ensure_node()
     frontend = ROOT / "frontend"
-    if (frontend / "node_modules").exists():
+    if node_deps_ready(frontend):
         log("[检查] 前端依赖齐全。")
         return
-    log("[安装] 未找到 frontend/node_modules，正在执行 npm install …")
+    log("[安装] 前端依赖缺失或不完整，正在执行 npm install …")
     cp = run([npm, "install"], cwd=frontend, timeout=900)
     if cp.returncode != 0:
         tail = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip().splitlines()
         raise RuntimeError("npm install 失败\n" + "\n".join(tail[-20:]))
+    if not node_deps_ready(frontend):
+        raise RuntimeError("npm install 已执行但前端依赖仍不完整，请检查网络后重试")
     log("[完成] 前端依赖已安装。")
 
 
-def bootstrap() -> bool:
+def ensure_tools() -> bool:
+    """环境工具/安装包校验与自动安装（不依赖项目代码，可在同步代码前执行）。"""
     log("=" * 52)
     log(" 巨量引擎自动化 —— 启动前环境自检")
     log("=" * 52)
 
+    # 1) Python
     ok, desc = check_python()
     log(f"[检查] {desc}")
     if not ok:
@@ -426,33 +530,35 @@ def bootstrap() -> bool:
             log("       请手动安装 Python 3.10+（https://www.python.org/downloads/）后重试。")
         return False
 
-    dir_ok, dir_msg = check_dirs()
-    if dir_ok:
-        log("[检查] 数据/文件目录可写。")
+    # 2) Git
+    if ensure_git():
+        log("[检查] git 可用。")
     else:
-        log("[错误] 目录不可写： " + dir_msg)
-        log("       请检查磁盘权限，或用环境变量 JULIANG_DB / 项目路径指向可写位置后重试。")
-        return False
+        log("[警告] 未找到 git 且自动安装失败；无法自动同步代码，仅本地运行。")
 
+    # 3) Python 依赖包
     miss = missing_packages()
     if miss:
-        log("[缺失] 依赖包：" + ", ".join(m[0] for m in miss))
+        log("[缺失] Python 依赖包：" + ", ".join(m[0] for m in miss))
         if not ensure_pip():
             return False
         specs = [m[1] for m in miss]
         if not pip_install(specs):
-            log("[错误] 依赖安装失败，请检查网络后重试。")
+            log("[错误] Python 依赖安装失败，请检查网络后重试。")
             return False
         still = missing_packages()
         if still:
             log("[错误] 安装后仍缺少：" + ", ".join(m[0] for m in still))
             return False
-        log("[完成] 依赖已安装。")
+        log("[完成] Python 依赖已安装。")
     else:
         log("[检查] Python 依赖齐全。")
 
-    ensure_node_deps()
+    # 4) Node.js / npm
+    npm = ensure_node()
+    log("[检查] Node.js/npm 可用。")
 
+    # 5) 浏览器
     chrome = find_chrome()
     if not chrome:
         log("[缺失] 未找到 Chrome / Edge，尝试自动安装 Chrome…")
@@ -463,6 +569,20 @@ def bootstrap() -> bool:
         log("[警告] 未找到 Chrome / Edge。浏览器相关功能将不可用；")
         log("       请手动安装 Chrome（https://www.google.com/chrome/）后重启本程序。")
 
+    return True
+
+
+def bootstrap() -> bool:
+    """项目级校验：数据目录可写 + 前端依赖安装（需在代码同步之后执行）。"""
+    dir_ok, dir_msg = check_dirs()
+    if dir_ok:
+        log("[检查] 数据/文件目录可写。")
+    else:
+        log("[错误] 目录不可写： " + dir_msg)
+        log("       请检查磁盘权限，或用环境变量 JULIANG_DB / 项目路径指向可写位置后重试。")
+        return False
+
+    ensure_node_deps()
     log("[检查] 环境就绪。")
     return True
 
@@ -589,9 +709,12 @@ def open_browser(url: str) -> None:
 def main() -> int:
     os.chdir(ROOT)
     log("=" * 52)
-    log(" 巨量引擎：自动拉取 → 环境自检 → 校验 → 推送 → 启动")
+    log(" 巨量引擎：环境自检/安装 → 同步代码 → 校验 → 推送 → 启动")
     log("=" * 52)
     try:
+        if not ensure_tools():
+            log("\n启动已中止。请处理上述问题后重试。")
+            return 1
         can_push, note = preflight_git()
         if not bootstrap():
             log("\n启动已中止。请处理上述问题后重试。")

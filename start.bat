@@ -9,7 +9,7 @@ title Juliang Engine Automation
 
 echo ============================================
 echo  Juliang Engine - one-click launcher (all-in-one)
-echo  Pull GitHub -^> check env -^> test/build -^> push -^> start
+echo  Check env/install -^> pull GitHub -^> build -^> push -^> start
 echo ============================================
 echo.
 
@@ -88,45 +88,56 @@ start /wait "" "%~dp0vc_redist.x64.exe" /install /quiet /norestart
 echo.
 
 REM ---------- 2) bootstrap project code if this folder only contains the launcher ----------
-if not exist "%~dp0scripts\start_service.py" (
-  where git >nul 2>nul
-  if errorlevel 1 (
-    echo [error] Project code is missing and git is not installed.
-    echo         Install Git for Windows first: https://git-scm.com/download/win
-    echo.
-    pause
-    exit /b 1
-  )
-  if not defined JULIANG_REPO_URL set "JULIANG_REPO_URL=https://github.com/18310597297/-.git"
-  echo [env] Project code not found in this folder; downloading from GitHub ...
-  echo       %JULIANG_REPO_URL%
-  git init
-  git remote add origin "%JULIANG_REPO_URL%" >nul 2>nul
-  git fetch origin
-  if errorlevel 1 (
-    echo [error] git fetch failed. Check network / GitHub login and try again.
-    echo.
-    pause
-    exit /b 1
-  )
-  git checkout -f -B main origin/main
-  if errorlevel 1 (
-    echo [error] git checkout failed.
-    echo.
-    pause
-    exit /b 1
-  )
-  if not exist "%~dp0scripts\start_service.py" (
-    echo [error] Download finished but scripts\start_service.py is still missing.
-    echo.
-    pause
-    exit /b 1
-  )
-  echo [env] Project code downloaded.
-  echo.
-)
+if exist "%~dp0scripts\start_service.py" goto :code_ready
 
-REM ---------- 3) delegate to Python: dependency/Chrome check + resident service ----------
+where git >nul 2>nul
+if not errorlevel 1 goto :git_ready
+echo [env] git not found; trying winget to install Git for Windows ...
+where winget >nul 2>nul
+if errorlevel 1 goto :no_git
+winget install --id Git.Git -e --silent --accept-package-agreements --accept-source-agreements
+set "PATH=%ProgramFiles%\Git\cmd;%ProgramFiles%\Git\bin;%PATH%"
+where git >nul 2>nul
+if errorlevel 1 goto :no_git
+
+:git_ready
+if not defined JULIANG_REPO_URL set "JULIANG_REPO_URL=https://github.com/18310597297/-.git"
+echo [env] Project code not found in this folder; downloading from GitHub ...
+echo       %JULIANG_REPO_URL%
+git init
+git remote add origin "%JULIANG_REPO_URL%" >nul 2>nul
+git fetch origin
+if errorlevel 1 goto :fetch_failed
+git checkout -f -B main origin/main
+if errorlevel 1 goto :checkout_failed
+if not exist "%~dp0scripts\start_service.py" goto :checkout_failed
+echo [env] Project code downloaded.
+echo.
+goto :code_ready
+
+:no_git
+echo [error] Project code is missing and git is not installed.
+echo         Install Git for Windows first: https://git-scm.com/download/win
+echo.
+pause
+exit /b 1
+
+:fetch_failed
+echo [error] git fetch failed. Check network / GitHub login and try again.
+echo.
+pause
+exit /b 1
+
+:checkout_failed
+echo [error] git checkout failed \(scripts\start_service.py missing\).
+echo.
+pause
+exit /b 1
+
+:code_ready
+echo.
+
+REM ---------- 3) delegate to Python: env check/install + sync + validate + push + start ----------
 "%PY%" -I scripts\start_service.py
 set "RC=%ERRORLEVEL%"
 
