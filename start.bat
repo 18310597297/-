@@ -42,12 +42,21 @@ if defined PY (
   echo [env] Bundled runtime: %PY%
   goto :has_python
 )
+REM Validate candidate really runs: skip Windows Store alias stubs (exit 9009)
 for %%C in (python py) do (
   if not defined PY (
-    where %%C >nul 2>nul && set "PY=%%C"
+    where %%C >nul 2>nul
+    if not errorlevel 1 (
+      %%C -c "import sys" >nul 2>nul
+      if not errorlevel 1 set "PY=%%C"
+    )
   )
 )
 if defined PY goto :has_python
+if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
+  set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+  goto :has_python
+)
 
 echo [env] Python not found; trying winget to install Python 3.12 ...
 where winget >nul 2>nul
@@ -57,9 +66,16 @@ echo.
 echo [env] Install finished; re-detecting Python...
 set "PY="
 set "PATH=%LOCALAPPDATA%\Programs\Python\Python312;%LOCALAPPDATA%\Programs\Python\Python312\Scripts;%PATH%"
-for %%C in (python py) do (
-  if not defined PY (
-    where %%C >nul 2>nul && set "PY=%%C"
+if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" set "PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+if not defined PY (
+  for %%C in (python py) do (
+    if not defined PY (
+      where %%C >nul 2>nul
+      if not errorlevel 1 (
+        %%C -c "import sys" >nul 2>nul
+        if not errorlevel 1 set "PY=%%C"
+      )
+    )
   )
 )
 if defined PY goto :has_python
