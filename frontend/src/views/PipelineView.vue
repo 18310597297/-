@@ -656,6 +656,8 @@ async function confirmUpload() {
     pipeline.stage = 'done'
     pipeline.message = '全部流程完成'
     msg.value = `流程完成：已下载 ${stat.value.downloaded} 个视频，已回传 ${stat.value.uploaded} 条`
+    // 全流程完成后自动关闭 Chrome（登录态已持久化，下次运行会自动重新打开/复用）
+    try { await jpost('/api/chrome/close', {}) } catch { /* 关闭失败不影响流程结果 */ }
   } catch (e) {
     err.value = e.message || String(e)
     pipeline.message = err.value

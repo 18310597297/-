@@ -3953,6 +3953,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
     - 额度：单通道额度耗尽即停该通道，其未完成目标记为待处理，其它通道继续；
     - 结果结构与旧版兼容（results/videos/quota/concurrency 等），额外给 channels[]。
     """
+    session = None
+    prep: List[dict] = []
+    prepared_created_ids: List[str] = []
     try:
         task = storage.get_task(task_id)
         biz_date = task["date"] if task else (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -3984,7 +3987,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         out_dir = str(_task_out_dir(task_id))
         out_json = str((config.DATA_DIR / f"download_{task_id}.json").resolve())
-        from .browser.shop_channels import discover_shop_channels, format_discovery
+        from .browser.shop_channels import (
+            close_compass_tabs, discover_shop_channels, format_discovery)
         from .workers_py.download_shards import resolve_concurrency, run_shop_shards
         from .workers_py.download_videos import remaining_targets, target_key
         acc_name = _account_name(account)
@@ -4045,9 +4049,20 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         c.reason = "额度台账显示今日剩余额度为 0，本通道不参与分片"
         except Exception:
             pass
+        _LOG.info("罗盘通道发现 task=%s %s", task_id, format_discovery(discovery))
         _set_job(task_id, channels=discovery.to_dict(), shops=len(discovery.channels),
                  message=f"{_src_txt}多标签并行下载：{format_discovery(discovery)}")
         usable = discovery.usable
+        prepared_created_ids = [
+            str(p.get("tab_id")) for p in (prep or [])
+            if p.get("ok") and p.get("action") == "created" and p.get("tab_id")
+        ]
+        usable_ids = {str(c.tab_id) for c in usable}
+        unused_created = [tid for tid in prepared_created_ids if tid not in usable_ids]
+        if unused_created:
+            closed_unused = close_compass_tabs(session, unused_created)
+            _LOG.info("关闭未使用罗盘标签/窗口 task=%s closed=%d/%d",
+                      task_id, len(closed_unused), len(unused_created))
         if not usable:
             raise RuntimeError(
                 "没有可用的罗盘下载通道（需各 profile 已登录罗盘且打开罗盘页面）："
@@ -4071,6 +4086,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         # 每个店铺各自报进度（按店铺名分组，避免互相覆盖）
         progress_state: Dict[str, dict] = {}
+        dl_stats = {"downloaded": 0, "failed": 0}
 
         def _on_progress(ev):
             try:
@@ -4079,11 +4095,29 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 who = str(ev.get("shop_name") or ev.get("shop_id") or ev.get("channel") or "")
                 if who:
                     progress_state[who] = ev
-                    _set_job(task_id, progress={"multi": True,
-                                                "accounts": dict(progress_state)})
-                else:
-                    _set_job(task_id, progress={"multi": False, "account": acc_name, **ev})
-            except Exception:
+                ph = str(ev.get("phase") or "")
+                st = str(ev.get("status") or "")
+                if ph == "video" and st == "done":
+                    dl_stats["downloaded"] += 1
+                if st in ("failed", "skipped_unsupported", "no_play_url", "entity_failed"):
+                    dl_stats["failed"] += 1
+                    _LOG.warning("下载视频未成功 task=%s channel=%s pid=%s vid=%s status=%s msg=%s",
+                                 task_id, who, ev.get("product_id"), ev.get("video_id"),
+                                 st, str(ev.get("message") or "")[:180])
+                detail_txt = ""
+                if ph == "video":
+                    detail_txt = f"视频 {ev.get('video_id') or '-'} {st or '处理中'}"
+                elif ph in ("product", "list"):
+                    detail_txt = f"商品 {ev.get('product_id') or '-'} {st or '处理中'}"
+                if ev.get("message"):
+                    detail_txt += f"（{str(ev.get('message'))[:80]}）"
+                msg_now = (f"{_src_txt}多标签并行下载中：通道 {len(usable)}，并发 {conc}；"
+                           f"已下载 {dl_stats['downloaded']}，失败/跳过 {dl_stats['failed']}；"
+                           + (f"{who} " if who else "") + (detail_txt or "处理中"))
+                pstate = ({"multi": True, "accounts": dict(progress_state)} if who
+                          else {"multi": False, "account": acc_name, **ev})
+                _set_job(task_id, progress=pstate, message=msg_now)
+            except Exception:  # noqa: BLE001
                 pass
 
         with _BROWSER_BUSY:
@@ -4185,6 +4219,15 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         _set_job(task_id, stage="download", running=False,
                  message="多标签并行下载失败：" + str(e).splitlines()[0][:120],
                  error=str(e)[:500], trace=traceback.format_exc()[-1500:])
+    finally:
+        # 下载结束（成功/失败）自动关闭本次临时打开/使用的罗盘账号窗口标签，避免遗留大量 Chrome 弹窗
+        try:
+            if session is not None and prepared_created_ids:
+                closed = close_compass_tabs(session, prepared_created_ids)
+                _LOG.info("清理罗盘下载临时窗口 task=%s closed=%d/%d",
+                          task_id, len(closed), len(prepared_created_ids))
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _run_download(task_id: str, account: Optional[str] = None,

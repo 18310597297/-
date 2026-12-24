@@ -385,6 +385,29 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
     return out
 
 
+def close_compass_tabs(session, tab_ids) -> List[str]:
+    """关闭指定的标签页（用于清理本次并发下载临时打开的罗盘标签/窗口）。
+
+    只关闭调用方明确传入的 tab_id，不碰其它标签；单标签关闭失败记录后忽略。
+    """
+    ids = [str(t) for t in (tab_ids or []) if str(t)]
+    if not ids:
+        return []
+    try:
+        page = session.page
+    except Exception:  # noqa: BLE001
+        return []
+    closed: List[str] = []
+    for tid in dict.fromkeys(ids):
+        try:
+            page.run_cdp("Target.closeTarget", targetId=tid)
+            closed.append(tid)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.15)
+    return closed
+
+
 # ---------------------------------------------------------------------------
 # 发现主入口
 # ---------------------------------------------------------------------------

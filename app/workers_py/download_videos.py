@@ -287,13 +287,16 @@ def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
           var urls = arr.filter(function(u){ return u.indexOf('media-video')>=0 || u.indexOf('media-audio')>=0; });
           var v = document.querySelector('video');
           var src = v ? (v.currentSrc || v.src || '') : '';
-          return {urls: urls, src: src};
+          var body = document.body ? (document.body.innerText || '').slice(0, 600) : '';
+          return {urls: urls, src: src, body: body};
         })()
         """
         urls = []
         direct_src = ""
         # 缩短轮询间隔并尽早结束：视频轨+音频轨或直链一出现就停止等待
-        end = time.time() + 14
+        started_wait = time.time()
+        end = started_wait + 14
+        login_wall_hits = 0
         while time.time() < end:
             time.sleep(0.4)
             try:
@@ -307,6 +310,17 @@ def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
             # 有些视频页直接给完整渐进式 mp4（<video src=...douyinvod.com/...>），无分轨
             if direct_src.lower().startswith(("http://", "https://")):
                 break
+            body_txt = str((info.get("body") or "") if isinstance(info, dict) else "")
+            if not urls and not direct_src and any(
+                    k in body_txt for k in ("登录后免费畅享", "扫码登录", "登录后即可", "请先登录")):
+                login_wall_hits += 1
+                if login_wall_hits >= 2 and time.time() - started_wait >= 2.0:
+                    raise RuntimeError(
+                        "抖音页面要求登录，无法从抖音页获取 AIGC 视频地址；"
+                        "请在对应下载账号的 Chrome 中登录抖音后重试"
+                    )
+            else:
+                login_wall_hits = 0
         headers = {"Range": "bytes=0-", "Referer": "https://www.douyin.com/"}
         vurl = next((u for u in urls if "media-video" in u), "")
         aurl = next((u for u in urls if "media-audio" in u), "")
