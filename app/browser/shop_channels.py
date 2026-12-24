@@ -353,8 +353,19 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
                     existing = t
                     break
             if existing:
-                info.update(ok=True, tab_id=str(existing.get("targetId") or ""),
-                            action="reuse")
+                tid_existing = str(existing.get("targetId") or "")
+                info.update(ok=True, tab_id=tid_existing, action="reuse")
+                cur_url = str(existing.get("url") or "").lower()
+                # 旧标签可能停在商品卡列表（历史遗留/旧任务），复用前先切到短视频榜额度探测页，
+                # 避免停留在商品卡空列表页面造成“卡住”的观感。
+                if "merchandise-product-rank" not in cur_url:
+                    try:
+                        tab_old = page.get_tab(tid_existing)
+                        if tab_old is not None:
+                            tab_old.get(target_url, timeout=30000)
+                            info["action"] = "reuse_navigated"
+                    except Exception as e:  # noqa: BLE001
+                        info["error"] = "复用旧罗盘标签并导航到短视频榜失败：" + str(e)[:120]
                 out.append(info)
                 continue
             r = page.run_cdp("Target.createTarget", url=target_url,
