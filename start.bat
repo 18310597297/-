@@ -322,6 +322,55 @@ def git_fetch_retry(timeout: int = 120, attempts: int = 3) -> subprocess.Complet
     return last
 
 
+# 直连 GitHub 不通时自动尝试的国内镜像（可用 JULIANG_GITHUB_MIRROR 环境变量覆盖，多个用逗号分隔）
+GITHUB_MIRRORS = [
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+]
+
+
+def _mirror_prefixes() -> list[str]:
+    raw = os.environ.get("JULIANG_GITHUB_MIRROR", "").strip()
+    items = [x.strip() for x in raw.split(",") if x.strip()] if raw else GITHUB_MIRRORS
+    return [x if x.endswith("/") else x + "/" for x in items]
+
+
+def fetch_origin_with_mirrors(timeout: int = 120, attempts: int = 3) -> tuple[subprocess.CompletedProcess, str]:
+    """拉取远端：先直连 origin（带重试），全部失败后自动改用国内 GitHub 镜像。
+
+    返回 (CompletedProcess, 使用的镜像前缀)；直连成功时镜像前缀为空串。
+    镜像仅用于拉取公开仓库代码，匿名访问，不发送本机 GitHub 凭据。
+    """
+    cp = git_fetch_retry(timeout=timeout, attempts=attempts)
+    if cp.returncode == 0:
+        return cp, ""
+    probe = git("remote", "get-url", "origin")
+    base = probe.stdout.strip() if probe.returncode == 0 else ""
+    if not base:
+        base = REPO_URL
+    if "github.com" not in base:
+        return cp, ""
+    for prefix in _mirror_prefixes():
+        murl = prefix + base
+        log(f"[git] 直连 GitHub 不通，尝试国内镜像：{prefix}")
+        try:
+            mcp = run(
+                ["git", "-c", "credential.helper=", "-c", "http.version=HTTP/1.1",
+                 "fetch", "--no-tags", murl, "+refs/heads/*:refs/remotes/origin/*"],
+                cwd=ROOT, timeout=timeout,
+                env={"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"},
+            )
+        except subprocess.TimeoutExpired:
+            mcp = subprocess.CompletedProcess(["git", "fetch"], 1, "", "连接镜像超时")
+        if mcp.returncode == 0:
+            log(f"[git] 已通过国内镜像获取代码/远端信息：{prefix}")
+            return mcp, prefix
+        msg = ((mcp.stderr or mcp.stdout or "").strip().splitlines() or [""])[-1][:140]
+        log(f"[git] 镜像 {prefix} 拉取失败：{msg}")
+    return cp, ""
+
+
 def port_in_use(host: str, port: int) -> bool:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(0.5)
@@ -423,12 +472,12 @@ def ensure_repo() -> tuple[bool, str]:
         git("remote", "add", "origin", REPO_URL)
     elif cur_url != REPO_URL:
         git("remote", "set-url", "origin", REPO_URL)
-    fetch = git_fetch_retry(timeout=180, attempts=3)
+    fetch, via_mirror = fetch_origin_with_mirrors(timeout=180, attempts=3)
     if fetch.returncode != 0:
         err = (fetch.stderr or fetch.stdout or "").strip()[:600]
         raise RuntimeError(
-            "从 GitHub 拉取代码失败（可能网络连接被重置/超时；若开启了代理请设置 HTTPS_PROXY 后重试；"
-            "首次访问私有仓库需完成 GitHub 登录授权）：\n" + err)
+            "从 GitHub 拉取代码失败（直连与国内镜像均不可用；若开启了代理请设置 HTTPS_PROXY 后重试；"
+            "也可直接把本机完整项目文件夹拷贝到当前目录后再运行）：\n" + err)
     branch = "main"
     checkout = git("checkout", "-f", "-B", branch, f"origin/{branch}")
     if checkout.returncode != 0:
@@ -470,10 +519,10 @@ def preflight_git() -> tuple[bool, str]:
     branch = git("branch", "--show-current").stdout.strip() or "main"
     remote_ref = f"origin/{branch}"
     log(f"[git] 校验远端代码：origin / {branch}")
-    fetch = git_fetch_retry(timeout=60, attempts=3)
+    fetch, via_mirror = fetch_origin_with_mirrors(timeout=60, attempts=3)
     if fetch.returncode != 0:
-        err = (fetch.stderr or fetch.stdout or "").strip()[:500]
-        return False, ("无法访问远端（可能未登录 GitHub、仓库地址有误或无权限），"
+        err = (fetch.stderr or fetch.stdout or "").strip()[:600]
+        return False, ("无法访问远端（直连与国内镜像均不可用），"
                        "跳过远端拉取/校验/推送：" + err)
 
     has_remote = git("rev-parse", "--verify", remote_ref).returncode == 0
@@ -493,10 +542,17 @@ def preflight_git() -> tuple[bool, str]:
                     "无法自动快进拉取。\n请先手动合并处理后再启动。"
                 )
             log(f"[git] 检测到远端领先 {behind} 个提交，自动拉取 origin/{branch} …")
-            try:
-                pull = git("pull", "--ff-only", "origin", branch, timeout=120)
-            except subprocess.TimeoutExpired:
-                raise RuntimeError("自动拉取 GitHub 超时，请检查网络后重试。")
+            if via_mirror:
+                # 已通过镜像更新了 origin/main 引用，这里只需本地快进合并，无需再联网
+                try:
+                    pull = git("merge", "--ff-only", remote_ref, timeout=120)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("自动拉取超时，请稍后重试。")
+            else:
+                try:
+                    pull = git("pull", "--ff-only", "origin", branch, timeout=120)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("自动拉取 GitHub 超时，请检查网络后重试。")
             if pull.returncode != 0:
                 err = (pull.stderr or pull.stdout or "").strip()[:800]
                 raise RuntimeError("自动拉取失败（git pull --ff-only）：\n" + err)
