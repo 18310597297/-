@@ -248,20 +248,40 @@ def _read_tab_remaining(tab) -> Optional[int]:
 # 多罗盘账号并行前准备
 # ---------------------------------------------------------------------------
 def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
-                         settle: float = 2.5) -> List[dict]:
+                         settle: float = 2.5, progress=None) -> List[dict]:
     """为每个已分配罗盘的 profile 确保有一个可用的罗盘标签页。
 
     多账号并发下载需要同时发现每个 profile 窗口里的罗盘登录身份：
-    - 窗口已存在且有罗盘标签 → 直接复用；
-    - 窗口未打开 → 在同一 Chrome 进程里打开该 profile 窗口；
-    - 窗口内没有罗盘标签 → 在该 profile 的 browserContext 中创建短视频榜标签。
+    - 已有窗口且已有罗盘标签 → 直接复用；
+    - 窗口未打开 → 一次性批量打开所有缺失 profile 窗口（不再逐个串行等待，
+      避免长时间像“一直在切换罗盘用户”）；
+    - 窗口内没有罗盘标签 → 在该 profile 的 browserContext 中创建额度探测页标签。
 
-    返回每个 profile 的准备结果（不抛异常）；失败的原因会写进 error，后续
-    `discover_shop_channels` 仍会按实际可用标签决定并发通道数。
+    progress(ev) 可选：透出“批量打开/准备标签”步骤，便于前端显示明确进度。
+    返回每个 profile 的准备结果（不抛异常）；失败原因写 error，后续
+    `discover_shop_channels` 仍按实际可用标签决定并发通道数。
     """
     if not profile_names:
         return []
-    from .session_factory import context_for_profile, _target_infos
+    from .session_factory import _map_contexts, _open_profile_window, _target_infos
+
+    names = [str(n) for n in profile_names if str(n)]
+    if not names:
+        return []
+
+    def _emit(**ev):
+        if callable(progress):
+            try:
+                progress(ev)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _context_map() -> dict:
+        try:
+            m = _map_contexts(page) or {}
+        except Exception:  # noqa: BLE001
+            return {}
+        return {str(prof): str(ctx) for ctx, prof in m.items() if prof}
 
     page = session.page
     target_url = url
@@ -273,24 +293,58 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
             target_url = ""
     target_url = target_url or (
         "https://compass.jinritemai.com/shop/chance/merchandise-product-rank?rank_type=3")
+
+    _emit(phase="map", profiles=names, total=len(names))
+    ctx_by_prof = _context_map()
+    missing = [n for n in names if n not in ctx_by_prof]
+    open_errors: dict = {}
+    if missing:
+        # 批量打开：同一时刻发起所有缺失 profile 窗口，随后统一等待 CDP 注册
+        for i, name in enumerate(missing, 1):
+            _emit(phase="open", profile=name, index=i, total=len(missing))
+            try:
+                if not _open_profile_window(name):
+                    open_errors[name] = "无法启动该 profile 窗口"
+            except Exception as e:  # noqa: BLE001
+                open_errors[name] = "打开 profile 窗口失败：" + str(e)[:120]
+        deadline = time.time() + max(8.0, min(25.0, 5.0 + len(missing) * 1.2))
+        while time.time() < deadline:
+            time.sleep(1.0)
+            ctx_by_prof = _context_map()
+            if all(n in ctx_by_prof for n in names):
+                break
+        # 仍未出现窗口的 profile 再补一次（部分机器首次启动会遇到 Chrome 尚未就绪）
+        still = [n for n in names if n not in ctx_by_prof and n not in open_errors]
+        if still:
+            for name in still:
+                try:
+                    _open_profile_window(name)
+                except Exception:  # noqa: BLE001
+                    pass
+            retry_deadline = time.time() + 6.0
+            while time.time() < retry_deadline:
+                time.sleep(1.0)
+                ctx_by_prof = _context_map()
+                if all(n in ctx_by_prof for n in names):
+                    break
+
     out: List[dict] = []
     created_any = False
-    for name in profile_names:
-        info = {"profile": str(name), "ok": False, "tab_id": "",
+    targets_cache = None
+    for i, name in enumerate(names, 1):
+        info = {"profile": name, "ok": False, "tab_id": "",
                 "action": "", "error": ""}
-        try:
-            ctx = context_for_profile(str(name))
-        except Exception as e:  # noqa: BLE001
-            ctx = None
-            info["error"] = "打开/定位 profile 窗口失败：" + str(e)[:140]
+        _emit(phase="tab", profile=name, index=i, total=len(names))
+        ctx = ctx_by_prof.get(name)
         if not ctx:
-            if not info["error"]:
-                info["error"] = "无法定位该 profile 的窗口（窗口未打开或 CDP 不可用）"
+            info["error"] = open_errors.get(name) or "无法定位该 profile 的窗口（窗口未打开或 CDP 不可用）"
             out.append(info)
             continue
         try:
+            if targets_cache is None:
+                targets_cache = _target_infos(page)
             existing = None
-            for t in _target_infos(page):
+            for t in targets_cache:
                 if str(t.get("type") or "") != "page":
                     continue
                 if str(t.get("browserContextId") or "") != str(ctx):
@@ -312,18 +366,6 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
                 continue
             info.update(ok=True, tab_id=tid, action="created")
             created_any = True
-            try:
-                tab = page.get_tab(tid)
-                if tab is not None:
-                    for _ in range(10):
-                        time.sleep(0.5)
-                        try:
-                            if str(tab.run_js("return document.readyState") or "") == "complete":
-                                break
-                        except Exception:  # noqa: BLE001
-                            break
-            except Exception:  # noqa: BLE001
-                pass
         except Exception as e:  # noqa: BLE001
             info["error"] = "准备罗盘标签失败：" + str(e)[:140]
         out.append(info)

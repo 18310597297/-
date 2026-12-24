@@ -3998,8 +3998,24 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 prof_names = _compass_profile_names()
                 if prof_names:
                     _set_job(task_id, message=f"{_src_txt}多标签并行下载：正在准备 "
-                             f"{len(prof_names)} 个罗盘账号的下载窗口/标签页…")
-                    prep = prepare_compass_tabs(session, prof_names)
+                             f"{len(prof_names)} 个罗盘账号窗口与标签页…")
+
+                    def _prep_progress(ev):
+                        if not isinstance(ev, dict):
+                            return
+                        ph = str(ev.get("phase") or "")
+                        prof = str(ev.get("profile") or "")
+                        idx = int(ev.get("index") or 0)
+                        total = int(ev.get("total") or len(prof_names) or 0)
+                        if ph == "open":
+                            _set_job(task_id, message=(
+                                f"{_src_txt}多标签并行下载：正在批量打开罗盘账号窗口 "
+                                f"{idx}/{total}（{prof}）…"))
+                        elif ph == "tab":
+                            _set_job(task_id, message=(
+                                f"{_src_txt}多标签并行下载：正在准备短视频榜标签页 "
+                                f"{idx}/{total}（{prof}）…"))
+                    prep = prepare_compass_tabs(session, prof_names, progress=_prep_progress)
                     prepared = [p for p in prep if p.get("ok")]
                     failed_prep = [p for p in prep if not p.get("ok")]
                     _LOG.info("罗盘通道准备 task=%s profiles=%s ok=%d failed=%s",
@@ -4008,7 +4024,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                                         for p in failed_prep)[:400])
                     _set_job(task_id, message=f"{_src_txt}多标签并行下载：已准备 "
                              f"{len(prepared)}/{len(prof_names)} 个罗盘账号标签页，"
-                             f"正在识别下载通道与额度…")
+                             f"正在识别各账号下载通道与今日剩余额度…")
             except Exception as e:  # noqa: BLE001
                 _LOG.warning("准备罗盘多账号标签页失败 task=%s: %s", task_id, str(e)[:200])
             discovery = discover_shop_channels(session)
