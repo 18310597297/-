@@ -111,7 +111,7 @@ exit /b %RC%
 2. Git 自动同步：空目录自动从 GitHub 拉取项目代码；fetch 远端；本地落后且工作区干净时自动 pull --ff-only；
 3. 校验：前端生产构建，失败则不提交/不推送/不启动；
 4. 推送：校验通过后，有改动或未推送提交则自动 commit + push 到 GitHub；
-5. 启动后端（8765）与前端（5273），已在运行则复用；只启动服务，不打开浏览器。
+5. 启动后端（8765）与前端（5273），已在运行则复用。
 
 用法：直接双击项目根目录 start.bat
 """
@@ -857,10 +857,9 @@ def main() -> int:
         push_if_needed(can_push, note)
         start_backend()
         start_frontend()
-        log("\n[完成] 服务已就绪（脚本仅启动前后端，不打开浏览器）：")
+        log("\n[完成] 服务已就绪：")
         log(f"       前端：{FRONTEND_URL}")
         log(f"       后端：{BACKEND_URL}")
-        log("       请手动在浏览器中访问上面的前端地址。")
         return 0
     except Exception as e:  # noqa: BLE001
         log("\n[中止] " + str(e))
