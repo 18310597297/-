@@ -4,8 +4,9 @@
 
 流程（严格顺序）：
 1. 校验 Git 仓库与远端代码是否同步（已配置 origin 时）：
-   - 本地落后远端或与远端分叉 → 中止，提示先处理 Git；
-   - 尚未配置 origin → 跳过远端校验与推送，仅做本地校验和启动。
+   - 本地落后远端且工作区干净 → 自动 git pull --ff-only 拉取最新代码；
+   - 本地与远端分叉或拉取失败 → 中止，避免覆盖本地改动；
+   - 尚未配置 origin → 跳过远端拉取/校验/推送，仅做本地校验和启动。
 2. 运行全部回归测试 scripts/test_*.py，并执行前端 npm run build：
    - 任意一项失败 → 不提交、不推送、不启动，直接退出。
 3. 校验无误后，如已配置 origin 且有改动/未推送提交 → 自动 commit 并 push。
@@ -125,18 +126,33 @@ def preflight_git() -> tuple[bool, str]:
 
     has_remote = git("rev-parse", "--verify", remote_ref).returncode == 0
     if has_remote:
-        # 本地落后远端：直接中止，避免把旧代码再次推送或覆盖远端
         behind = git("rev-list", "--count", f"HEAD..{remote_ref}").stdout.strip()
         ahead = git("rev-list", "--count", f"{remote_ref}..HEAD").stdout.strip()
         if behind and behind != "0":
-            extra = f"，本地另有 {ahead} 个未推送提交" if ahead and ahead != "0" else ""
-            raise RuntimeError(
-                f"本地落后远端 {remote_ref} {behind} 个提交{extra}。\n"
-                "请先执行 git pull 处理后再启动。"
-            )
+            # 远端有新提交：自动快进拉取（仅允许干净工作区和线性快进，避免覆盖本地改动）
+            dirty_tracked = git("status", "--porcelain", "--untracked-files=no").stdout.strip()
+            if dirty_tracked:
+                raise RuntimeError(
+                    f"本地落后远端 {remote_ref} {behind} 个提交，且本地有未提交改动，无法自动拉取。\n"
+                    "请先提交或暂存本地改动后再运行本脚本。"
+                )
+            if ahead and ahead != "0":
+                raise RuntimeError(
+                    f"本地与远端分支已分叉（本地领先 {ahead} 个提交，落后 {behind} 个提交），"
+                    "无法自动快进拉取。\n请先手动合并处理后再启动。"
+                )
+            log(f"[git] 检测到远端领先 {behind} 个提交，自动拉取 origin/{branch} …")
+            try:
+                pull = git("pull", "--ff-only", "origin", branch, timeout=120)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("自动拉取 GitHub 超时，请检查网络后重试。")
+            if pull.returncode != 0:
+                err = (pull.stderr or pull.stdout or "").strip()[:800]
+                raise RuntimeError("自动拉取失败（git pull --ff-only）：\n" + err)
+            log("[git] 自动拉取完成，已更新到远端最新代码")
         if ahead and ahead != "0":
             log(f"[git] 本地领先远端 {ahead} 个提交，校验通过后将自动推送")
-        else:
+        elif not (behind and behind != "0"):
             log("[git] 本地与远端代码一致")
     else:
         log(f"[git] 远端尚无分支 {remote_ref}，首次推送时将创建")
@@ -261,7 +277,7 @@ def start_frontend() -> None:
 def main() -> int:
     os.chdir(ROOT)
     log("=" * 52)
-    log(" 巨量引擎：自动校验 → 推送 GitHub → 启动前后端")
+    log(" 巨量引擎：自动拉取 → 校验 → 推送 GitHub → 启动前后端")
     log("=" * 52)
     try:
         can_push, note = preflight_git()
