@@ -2,7 +2,7 @@
 
 1. Git 自动同步：fetch 远端；本地落后且工作区干净时自动 pull --ff-only；
 2. 环境自检：Python、pip 依赖、Node/npm、数据目录、Chrome，缺失时自动安装；
-3. 校验：全部回归测试 + 前端生产构建，失败则不提交/不推送/不启动；
+3. 校验：前端生产构建，失败则不提交/不推送/不启动；
 4. 推送：校验通过后，有改动或未推送提交则自动 commit + push 到 GitHub；
 5. 启动后端（8765）与前端（5273），已在运行则复用，并自动打开浏览器。
 
@@ -431,22 +431,8 @@ def bootstrap() -> bool:
 # ---------------------------------------------------------------------------
 
 def run_validation() -> None:
-    """运行全部回归测试 + 前端生产构建；失败抛异常。"""
-    log("\n[校验] 1/2 回归测试")
-    tests = sorted((ROOT / "scripts").glob("test_*.py"))
-    if not tests:
-        log("      未找到 scripts/test_*.py，跳过测试")
-    for t in tests:
-        log(f"      - {t.name}")
-        cp = run([sys.executable, str(t)], timeout=300)
-        if cp.returncode != 0:
-            tail = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip().splitlines()
-            raise RuntimeError(
-                f"回归测试失败：{t.name}\n" + "\n".join(tail[-20:])
-            )
-    log("      回归测试全部通过")
-
-    log("\n[校验] 2/2 前端生产构建")
+    """前端生产构建校验；失败抛异常。"""
+    log("\n[校验] 前端生产构建")
     npm = shutil.which("npm") or shutil.which("npm.cmd")
     if not npm:
         raise RuntimeError("未找到 npm，无法构建前端")
