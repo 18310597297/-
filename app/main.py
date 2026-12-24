@@ -4262,19 +4262,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         {"status": "failed", "message": "未找到该商品在该子账号下的计划"},
                     )
                 return
-            tab_obj = _upload_tab()
-            if tab_obj is None:
-                for v in vids:
-                    fp = str(v.get("file") or "")
-                    local_id = str(v.get("video_id") or Path(fp).stem)
-                    _record_upload_result(
-                        pid, adv, "", fp, local_id,
-                        {"status": "failed",
-                         "message": "无法打开已登录千川的回传账号标签（请检查巨量账号千川登录态）"},
-                    )
-                return
-            from .workers_py import upload_plan as upload_plan_mod
-            from .workers_py.upload_plan import upload_plan_video
+            # 先筛出确实还有未回传视频的计划；全部已存在时无需打开上传标签
+            plan_todos = []
             for plan in plans:
                 ad_id = str(plan.get("ad_id") or "")
                 if not ad_id:
@@ -4284,13 +4273,25 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     fp = str(v.get("file") or "")
                     local_id = str(v.get("video_id") or Path(fp).stem)
                     if storage.material_exists_for_plan(ad_id, local_id):
-                        with upload_stats_lock:
-                            upload_stats["total"] += 1
-                            upload_stats["skipped"] += 1
                         continue
                     todo.append((v, fp, local_id))
-                if not todo:
-                    continue
+                if todo:
+                    plan_todos.append((plan, ad_id, todo))
+            if not plan_todos:
+                return
+            tab_obj = _upload_tab()
+            if tab_obj is None:
+                for _plan, ad_id, todo in plan_todos:
+                    for _v, fp, local_id in todo:
+                        _record_upload_result(
+                            pid, adv, ad_id, fp, local_id,
+                            {"status": "failed",
+                             "message": "无法打开已登录千川的回传账号标签（请检查巨量账号千川登录态）"},
+                        )
+                return
+            from .workers_py import upload_plan as upload_plan_mod
+            from .workers_py.upload_plan import upload_plan_video
+            for plan, ad_id, todo in plan_todos:
                 pairs = []
                 if len(todo) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
                     try:
@@ -4349,6 +4350,148 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     upload_queue.put(res)
             except Exception as e:  # noqa: BLE001
                 _LOG.warning("增量保存下载结果失败 task=%s: %s", task_id, str(e)[:160])
+
+        # 重新执行时：先把历史「已下载但尚未回传成功」的视频直接加入自动回传队列，
+        # 不必等重新下载；已成功回传的会在逐条校验时跳过。
+        try:
+            _prod_adv: Dict[str, set] = {}
+            for _p in storage.list_product_advertisers(task_id):
+                _pid0 = str(_p.get("product_id") or "")
+                _adv0 = str(_p.get("advertiser_id") or "")
+                if _pid0 and _adv0:
+                    _prod_adv.setdefault(_pid0, set()).add(_adv0)
+            # 补录旧版本已落盘但未入库的视频（如上一轮在整轮结束前中断/旧逻辑未增量入库），
+            # 让前端立即显示并可自动补传，不必重复消耗罗盘额度重新下载。
+            try:
+                _old_rows = storage.list_videos(task_id)
+                _norm_rows: List[dict] = []
+                _known_files = set()
+                for _v in _old_rows:
+                    _fp0 = str(_v.get("file_path") or "")
+                    if _fp0:
+                        _known_files.add(os.path.normcase(os.path.abspath(_fp0)))
+                    _norm_rows.append({
+                        "product_id": _v.get("product_id", ""),
+                        "video_id": _v.get("video_id", ""),
+                        "author": _v.get("author", ""),
+                        "file": _fp0,
+                        "size": int(_v.get("file_size") or 0),
+                        "remaining_after": _v.get("remaining_after"),
+                        "watch_cnt": _v.get("watch_cnt"),
+                        "duration": _v.get("duration"),
+                        "account": _v.get("account", ""),
+                        "shop_id": _v.get("shop_id", ""),
+                        "ref": _v.get("video_ref", ""),
+                        "advertiser_id": _v.get("advertiser_id", ""),
+                        "advertiser_name": _v.get("advertiser_name", ""),
+                        "video_fp": _v.get("video_fp", ""),
+                    })
+                _added_n = 0
+                for _pid0 in pids:
+                    _pdir = os.path.join(out_dir, str(_pid0))
+                    if not os.path.isdir(_pdir):
+                        continue
+                    _cand_adv = _prod_adv.get(str(_pid0)) or set()
+                    _infer_adv = next(iter(_cand_adv)) if len(_cand_adv) == 1 else ""
+                    for _fn in sorted(os.listdir(_pdir)):
+                        if not _fn.lower().endswith(".mp4"):
+                            continue
+                        _low_fn = _fn.lower()
+                        if _low_fn.endswith((".conv.mp4", ".v.mp4", ".a.mp4", ".merge.mp4")):
+                            continue
+                        _fp0 = os.path.join(_pdir, _fn)
+                        _norm_fp = os.path.normcase(os.path.abspath(_fp0))
+                        if _norm_fp in _known_files or not os.path.isfile(_fp0):
+                            continue
+                        try:
+                            _size0 = os.path.getsize(_fp0)
+                            if _size0 < 1024:
+                                continue
+                            with open(_fp0, "rb") as _f0:
+                                _head0 = _f0.read(12)
+                            if len(_head0) < 8 or _head0[4:8] != b"ftyp":
+                                continue
+                        except Exception:  # noqa: BLE001
+                            continue
+                        _norm_rows.append({
+                            "product_id": str(_pid0),
+                            "video_id": Path(_fn).stem,
+                            "author": "",
+                            "file": _fp0,
+                            "size": _size0,
+                            "remaining_after": None,
+                            "watch_cnt": None,
+                            "duration": None,
+                            "account": "",
+                            "shop_id": "",
+                            "ref": "",
+                            "advertiser_id": _infer_adv,
+                            "advertiser_name": "",
+                            "video_fp": "",
+                        })
+                        _known_files.add(_norm_fp)
+                        _added_n += 1
+                if _added_n:
+                    storage.replace_videos(task_id, _norm_rows)
+                    _LOG.info("补录本地已下载视频入库 task=%s added=%d", task_id, _added_n)
+            except Exception as _e:  # noqa: BLE001
+                _LOG.warning("补录本地已下载视频失败 task=%s: %s", task_id, str(_e)[:160])
+            _groups: Dict[Tuple[str, str], list] = {}
+            for _v in storage.list_videos(task_id):
+                _fp = str(_v.get("file_path") or "")
+                _pid0 = str(_v.get("product_id") or "")
+                _adv0 = str(_v.get("advertiser_id") or "")
+                if not _fp or not os.path.exists(_fp) or not _pid0:
+                    continue
+                if not _adv0:
+                    _cand = _prod_adv.get(_pid0) or set()
+                    if len(_cand) == 1:
+                        _adv0 = next(iter(_cand))
+                    else:
+                        continue
+                _groups.setdefault((_adv0, _pid0), []).append({
+                    "file": _fp,
+                    "video_id": str(_v.get("video_id") or Path(_fp).stem),
+                })
+            _plans_all = storage.list_plans(task_id)
+            _plans_pair: Dict[Tuple[str, str], list] = {}
+            for _pl in _plans_all:
+                _ppid = str(_pl.get("product_id") or "")
+                _padv = str(_pl.get("advertiser_id") or "")
+                if _ppid and _padv:
+                    _plans_pair.setdefault((_padv, _ppid), []).append(_pl)
+            _pending_upload_items = []
+            for (_adv0, _pid0), _vids in _groups.items():
+                _plist = _plans_pair.get((_adv0, _pid0)) or []
+                if not _plist:
+                    continue
+                _orders_pl = [p for p in _plist if int(p.get("orders") or 0) > 0]
+                _target_plans = _orders_pl or _plist
+                _need = False
+                for _pl in _target_plans:
+                    _aid = str(_pl.get("ad_id") or "")
+                    if not _aid:
+                        continue
+                    for _vv in _vids:
+                        if not storage.material_exists_for_plan(_aid, str(_vv.get("video_id") or "")):
+                            _need = True
+                            break
+                    if _need:
+                        break
+                if _need:
+                    _pending_upload_items.append({
+                        "product_id": _pid0, "advertiser_id": _adv0, "videos": _vids})
+            if _pending_upload_items:
+                upload_thread = threading.Thread(
+                    target=_upload_worker, name=f"auto-upload-{task_id[:8]}", daemon=True)
+                upload_thread.start()
+                for _it in _pending_upload_items:
+                    upload_queue.put(_it)
+                _LOG.info("重新执行补传队列 task=%s 商品组合=%d 视频数=%d",
+                          task_id, len(_pending_upload_items),
+                          sum(len(x["videos"]) for x in _pending_upload_items))
+        except Exception as _e:  # noqa: BLE001
+            _LOG.warning("构建历史待回传队列失败 task=%s: %s", task_id, str(_e)[:160])
 
         # 多轮执行：部分账号额度耗尽/异常导致待处理目标时，自动切换其它仍有额度的账号继续下载
         round_targets = list(targets)
