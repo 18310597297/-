@@ -4214,15 +4214,54 @@ def _run_compass(task_id: str, account: Optional[str] = None) -> None:
         for prof in order:
             if not remaining:
                 break
+            profile_total = len(remaining)
+            profile_counts = {"done": 0, "no_data": 0, "failed": 0}
+
+            def _compass_progress(ev, _prof=prof, _total=profile_total, _counts=profile_counts):
+                if not isinstance(ev, dict):
+                    return
+                ph = str(ev.get("phase") or "")
+                idx = int(ev.get("index") or 0)
+                total = int(ev.get("total") or _total or 0)
+                pid = str(ev.get("product_id") or "")
+                if ph == "retry":
+                    attempt = int(ev.get("attempt") or 0)
+                    retries = int(ev.get("retries") or 0)
+                    _LOG.warning("商品卡查询重试 task=%s profile=%s pid=%s %s/%s err=%s",
+                                 task_id, _prof, pid, attempt, retries,
+                                 str(ev.get("error") or "")[:160])
+                    _set_job(task_id, message=(
+                        f"罗盘商品卡取数中… {idx}/{total} 查询失败正在重试"
+                        f"（第 {attempt}/{retries} 次）：{str(ev.get('error') or '')[:80]}"
+                        f"（账号：{_prof}）"))
+                    return
+                if ph == "start":
+                    _set_job(task_id, message=(
+                        f"罗盘商品卡取数中… 正在查询 {idx}/{total}（账号：{_prof}）"))
+                    return
+                if ph == "result":
+                    st = str(ev.get("status") or "")
+                    if st in _counts:
+                        _counts[st] += 1
+                    processed = sum(_counts.values())
+                    _LOG.info("商品卡进度 task=%s profile=%s %s/%s pid=%s status=%s msg=%s",
+                              task_id, _prof, processed, total, pid, st,
+                              str(ev.get("message") or "")[:120])
+                    _set_job(task_id, done=len(pids) - len(remaining), message=(
+                        f"罗盘商品卡取数中… 已查询 {processed}/{total}"
+                        f"（成功 {_counts['done']}，无数据 {_counts['no_data']}，"
+                        f"失败 {_counts['failed']}；账号：{_prof}）"))
+
             with _BROWSER_BUSY:
                 try:
                     session = switch_to_profile(prof)
                 except Exception as e:  # noqa: BLE001
                     _LOG.warning("商品卡切换罗盘账号失败 profile=%s: %s", prof, str(e)[:160])
                     continue
+                _LOG.info("商品卡开始 task=%s profile=%s 待查 %d 个商品", task_id, prof, profile_total)
                 try:
                     summary = download_compass(session, remaining, biz_date, biz_date,
-                                               out_dir, out_json)
+                                               out_dir, out_json, progress=_compass_progress)
                 except Exception as e:  # noqa: BLE001
                     _LOG.warning("商品卡取数失败 profile=%s: %s", prof, str(e)[:160])
                     summary = {"results": []}

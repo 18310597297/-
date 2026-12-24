@@ -146,12 +146,13 @@ _FETCH_BACKOFF = 1.0
 
 def _fetch_with_retry(session, begin: str, end: str, search_word: str,
                       page_no: int, page_size: int,
-                      retries: int = _FETCH_RETRIES):
+                      retries: int = _FETCH_RETRIES, on_retry=None):
     """带重试地调用 `_fetch_on`，返回 (rows, total)。
 
     网络抖动 / 接口偶发非 0 状态码会抛异常；这里做**有限次重试**并短暂退避，
     避免单次瞬时失败就把商品直接标成 failed。若全部重试仍失败，最后一次
     异常照常向上抛出（调用方据此记 failed，状态字符串语义保持不变）。
+    on_retry(attempt, total_retries, error) 用于向界面透出“正在重试”。
     """
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
@@ -160,9 +161,33 @@ def _fetch_with_retry(session, begin: str, end: str, search_word: str,
         except Exception as e:  # noqa: BLE001 - 任何瞬时错误都可重试
             last_exc = e
             if attempt < retries:
+                if callable(on_retry):
+                    try:
+                        on_retry(attempt + 1, retries, e)
+                    except Exception:  # noqa: BLE001
+                        pass
                 time.sleep(_FETCH_BACKOFF * (attempt + 1))  # 线性退避：1s, 2s
     assert last_exc is not None
     raise last_exc
+
+
+def _emit_progress(progress, **ev) -> None:
+    """安全回调进度；前端展示用，回调异常不影响取数。"""
+    if callable(progress):
+        try:
+            progress(ev)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _result_summary(rec: dict) -> str:
+    """给进度消息用的一句话结果。"""
+    st = str(rec.get("status") or "")
+    if st == "done":
+        return str(rec.get("message") or "成功")
+    if st == "no_data":
+        return "无数据（跨店铺不可见）"
+    return str(rec.get("message") or "查询失败")[:120]
 
 
 def download_compass(
@@ -172,6 +197,7 @@ def download_compass(
     end_date: str,
     out_dir: str,
     out_json: str,
+    progress=None,
 ) -> dict:
     """按商品ID拉取罗盘商品卡指标并落盘。
 
@@ -247,11 +273,19 @@ def download_compass(
         results.append(rec)
     else:
         # 串行处理每个商品（同一 page 不能并发 fetch，故不做页面池）
-        for pid in product_ids:
+        total_n = len(product_ids)
+        for idx, pid in enumerate(product_ids, 1):
             rec = {"product_id": pid, "status": "pending", "file": "", "size": 0, "message": ""}
+            _emit_progress(progress, phase="start", index=idx, total=total_n,
+                           product_id=pid, status="running")
             try:
                 # 单商品带重试：瞬时失败（网络抖动等）重试后再判定，避免误标 failed
-                rows, total = _fetch_with_retry(session, begin, end, pid, 1, 10)
+                def _on_retry(attempt, retries, err):
+                    _emit_progress(progress, phase="retry", index=idx, total=total_n,
+                                   product_id=pid, attempt=attempt, retries=retries,
+                                   error=str(err)[:160])
+                rows, total = _fetch_with_retry(session, begin, end, pid, 1, 10,
+                                                on_retry=_on_retry)
                 if (total or 0) == 0 or len(rows) == 0:
                     rec["status"] = "no_data"
                     rec["message"] = "该店铺无此商品（跨店铺不可见）"
@@ -278,6 +312,13 @@ def download_compass(
                 rec["status"] = "failed"
                 rec["message"] = str(e)[:200]
             results.append(rec)
+            _emit_progress(progress, phase="result", index=idx, total=total_n,
+                           product_id=pid, status=rec["status"],
+                           message=_result_summary(rec),
+                           done=len(results),
+                           done_count=sum(1 for r in results if r["status"] == "done"),
+                           no_data_count=sum(1 for r in results if r["status"] == "no_data"),
+                           failed_count=sum(1 for r in results if r["status"] == "failed"))
 
     summary = {
         "ok": all(r["status"] in ("done", "no_data") for r in results),
