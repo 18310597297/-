@@ -2521,6 +2521,7 @@ def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> No
         from .workers_py.fetch_qianchuan import fetch_qianchuan
         from .browser.ebp import list_ebps
         from .browser.org_accounts import list_org_accounts
+        config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         out_json = str((config.OUTPUT_DIR / f"出单数据_{biz_date}.json").resolve())
         with _BROWSER_BUSY:
             # 单 Chrome 复用：
@@ -2748,6 +2749,7 @@ def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> No
             if pid not in row["product_ids"]:
                 row["product_ids"].append(pid)
         sub_path = (config.OUTPUT_DIR / f"子账号商品_{biz_date}.json").resolve()
+        sub_path.parent.mkdir(parents=True, exist_ok=True)
         sub_path.write_text(json.dumps({
             "date": biz_date, "orgs": org_summaries,
             "accounts": sorted(by_acc.values(), key=lambda x: x["advertiser_id"]),

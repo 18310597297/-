@@ -11,8 +11,10 @@ VUE_DIR = ROOT / "app" / "static_vue"
 WORKERS_DIR = ROOT / "app" / "workers"
 OUTPUT_DIR = ROOT / "output"
 
-DATA_DIR.mkdir(exist_ok=True)
-FILES_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+FILES_DIR.mkdir(parents=True, exist_ok=True)
+# output/ 被 .gitignore 忽略，新电脑首次拉取代码时目录不存在，必须自动创建
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = os.environ.get("JULIANG_DB", str(DATA_DIR / "juliang.db"))
 
