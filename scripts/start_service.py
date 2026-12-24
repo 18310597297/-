@@ -17,7 +17,7 @@ import socket
 import subprocess
 import sys
 import time
-import urllib.request
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
@@ -124,18 +124,36 @@ def port_in_use(host: str, port: int) -> bool:
         s.close()
 
 
-def http_ok(url: str, timeout: float = 2.0) -> bool:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def http_ok(url: str, timeout: float = 3.0) -> bool:
+    """用原生 socket 发 HTTP GET 判断是否可用（避开 urllib 的代理/编码问题）。"""
     try:
-        with opener.open(url, timeout=timeout) as r:
-            return 200 <= int(getattr(r, "status", r.getcode())) < 500
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname or PROBE_HOST
+        port = u.port or 80
+        path = u.path or "/"
+        s = socket.create_connection((host, port), timeout=timeout)
+        try:
+            s.settimeout(timeout)
+            req = f"GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+            s.sendall(req.encode("ascii"))
+            buf = b""
+            while len(buf) < 64:
+                chunk = s.recv(64)
+                if not chunk:
+                    break
+                buf += chunk
+            first = buf.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+            parts = first.split()
+            return len(parts) >= 2 and parts[1] == "200"
+        finally:
+            s.close()
     except Exception:
         return False
 
 
 def service_alive(host: str, port: int) -> bool:
-    """端口上响应的确实是本项目的后端（/api/status 返回 200）。"""
-    return http_ok(f"http://{host}:{port}/api/status")
+    """端口上响应的确实是本项目的后端（/api/health 返回 200，轻量不访问浏览器）。"""
+    return http_ok(f"http://{host}:{port}/api/health")
 
 
 def wait_port(host: str, port: int, timeout: int = 40) -> bool:
