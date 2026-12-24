@@ -7,6 +7,7 @@
 import json
 import logging
 import os
+import queue
 import shutil
 import threading
 import time
@@ -3956,6 +3957,14 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
     session = None
     prep: List[dict] = []
     prepared_created_ids: List[str] = []
+    # 逐商品自动回传：商品下载完成即入队，独立线程并发上传千川（不等全部商品下载完）
+    upload_queue: Optional["queue.Queue"] = None
+    upload_thread: Optional[threading.Thread] = None
+    upload_stats = {"total": 0, "uploaded": 0, "failed": 0, "skipped": 0,
+                    "rejected_spec": 0, "no_plan": 0}
+    upload_stats_lock = threading.Lock()
+    upload_tab_box: Dict[str, object] = {"tab": None}
+    upload_account_box = {"name": ""}
     try:
         task = storage.get_task(task_id)
         biz_date = task["date"] if task else (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -4129,6 +4138,194 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         # 每个商品完成即增量落库：即使下载仍在进行，前端也能实时看到已下载的视频/数量
         persist_lock = threading.Lock()
+        upload_queue = queue.Queue()
+
+        def _upload_tab():
+            """取得/创建回传账号（已登录千川的巨量账号）profile 内的专用上传标签。"""
+            cur = upload_tab_box.get("tab")
+            if cur is not None:
+                try:
+                    if not getattr(cur, "closed", False):
+                        return cur
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                acct, _note = _resolve_upload_account(None)
+                if not acct:
+                    return None
+                upload_account_box["name"] = acct
+                from .browser.session_factory import _map_contexts, _open_profile_window, _target_infos
+                page_obj = session.page
+                cmap = _map_contexts(page_obj) or {}
+                ctx = str(cmap.get(acct) or "")
+                if not ctx:
+                    try:
+                        _open_profile_window(acct)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    for _ in range(8):
+                        time.sleep(1.0)
+                        cmap = _map_contexts(page_obj) or {}
+                        ctx = str(cmap.get(acct) or "")
+                        if ctx:
+                            break
+                if not ctx:
+                    return None
+                tid = ""
+                for tinfo in (_target_infos(page_obj) or []):
+                    if str(tinfo.get("type") or "") != "page":
+                        continue
+                    if str(tinfo.get("browserContextId") or "") != ctx:
+                        continue
+                    if "qianchuan.jinritemai.com" in str(tinfo.get("url") or "").lower():
+                        tid = str(tinfo.get("targetId") or "")
+                        break
+                if not tid:
+                    created = page_obj.run_cdp(
+                        "Target.createTarget", url="https://qianchuan.jinritemai.com/uni-prom",
+                        browserContextId=ctx) or {}
+                    tid = str((created or {}).get("targetId") or "")
+                if not tid:
+                    return None
+                tab_obj = page_obj.get_tab(tid)
+                if tab_obj is None:
+                    return None
+                upload_tab_box["tab"] = tab_obj
+                time.sleep(1.0)
+                return tab_obj
+            except Exception as e:  # noqa: BLE001
+                _LOG.warning("自动回传打开千川标签失败 task=%s: %s", task_id, str(e)[:160])
+                return None
+
+        def _record_upload_result(pid: str, adv: str, ad_id: str, fp: str,
+                                  local_id: str, r: dict) -> None:
+            status = str(r.get("status") or "failed")
+            msg = str(r.get("message") or "")
+            mid = str(r.get("material_id") or "")
+            try:
+                storage.record_uploaded_material(
+                    task_id, pid, fp, name=os.path.basename(fp),
+                    video_id=local_id, advertiser_id=adv, status=status,
+                    message=msg, ad_id=str(r.get("ad_id") or ad_id),
+                    target_kind="plan_creative",
+                    creative_id=(mid if status == "uploaded" else ""),
+                    item_id=(mid if status == "uploaded" else ""),
+                    profile=upload_account_box.get("name") or "",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            with upload_stats_lock:
+                upload_stats["total"] += 1
+                if status == "uploaded":
+                    upload_stats["uploaded"] += 1
+                elif status == "skipped_already_present":
+                    upload_stats["skipped"] += 1
+                elif status == "rejected_spec":
+                    upload_stats["rejected_spec"] += 1
+                else:
+                    upload_stats["failed"] += 1
+                up_now = {"target": "plan", "dry_run": False,
+                          "uploaded": upload_stats["uploaded"],
+                          "failed": upload_stats["failed"],
+                          "skipped": upload_stats["skipped"],
+                          "rejected_spec": upload_stats["rejected_spec"],
+                          "total_plans": upload_stats["total"],
+                          "done_plans": upload_stats["total"],
+                          "auto": True}
+            _set_job(task_id, upload=up_now)
+
+        def _upload_one_result(res: dict) -> None:
+            pid = str(res.get("product_id") or "")
+            adv = str(res.get("advertiser_id") or "")
+            vids = [
+                v for v in (res.get("videos") or [])
+                if isinstance(v, dict) and str(v.get("file") or "")
+                and os.path.exists(str(v.get("file") or ""))
+            ]
+            if not pid or not adv or not vids:
+                return
+            plans = [
+                p for p in storage.list_plans(task_id)
+                if str(p.get("product_id") or "") == pid
+                and str(p.get("advertiser_id") or "") == adv
+            ]
+            with_orders = [p for p in plans if int(p.get("orders") or 0) > 0]
+            plans = with_orders or plans
+            if not plans:
+                for v in vids:
+                    fp = str(v.get("file") or "")
+                    local_id = str(v.get("video_id") or Path(fp).stem)
+                    with upload_stats_lock:
+                        upload_stats["no_plan"] += 1
+                    _record_upload_result(
+                        pid, adv, "", fp, local_id,
+                        {"status": "failed", "message": "未找到该商品在该子账号下的计划"},
+                    )
+                return
+            tab_obj = _upload_tab()
+            if tab_obj is None:
+                for v in vids:
+                    fp = str(v.get("file") or "")
+                    local_id = str(v.get("video_id") or Path(fp).stem)
+                    _record_upload_result(
+                        pid, adv, "", fp, local_id,
+                        {"status": "failed",
+                         "message": "无法打开已登录千川的回传账号标签（请检查巨量账号千川登录态）"},
+                    )
+                return
+            from .workers_py import upload_plan as upload_plan_mod
+            from .workers_py.upload_plan import upload_plan_video
+            for plan in plans:
+                ad_id = str(plan.get("ad_id") or "")
+                if not ad_id:
+                    continue
+                todo = []
+                for v in vids:
+                    fp = str(v.get("file") or "")
+                    local_id = str(v.get("video_id") or Path(fp).stem)
+                    if storage.material_exists_for_plan(ad_id, local_id):
+                        with upload_stats_lock:
+                            upload_stats["total"] += 1
+                            upload_stats["skipped"] += 1
+                        continue
+                    todo.append((v, fp, local_id))
+                if not todo:
+                    continue
+                pairs = []
+                if len(todo) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
+                    try:
+                        brs = upload_plan_mod.upload_plan_batch(
+                            session, adv, ad_id, [x[1] for x in todo], tab=tab_obj)
+                    except Exception:  # noqa: BLE001
+                        brs = None
+                    if isinstance(brs, list) and len(brs) == len(todo):
+                        pairs = list(zip(todo, brs))
+                if not pairs:
+                    for item_v in todo:
+                        try:
+                            r = upload_plan_video(session, adv, ad_id, item_v[1], tab=tab_obj)
+                        except Exception as e:  # noqa: BLE001
+                            r = {"status": "failed", "ad_id": ad_id,
+                                 "video_id": item_v[2],
+                                 "message": f"上传异常：{type(e).__name__}: "
+                                            f"{str(e).splitlines()[0][:160]}"}
+                        pairs.append((item_v, r))
+                for (_v, fp, local_id), r in pairs:
+                    _record_upload_result(pid, adv, ad_id, fp, local_id, r or {})
+
+        def _upload_worker():
+            while True:
+                item = upload_queue.get()
+                if item is None:
+                    upload_queue.task_done()
+                    return
+                try:
+                    _upload_one_result(item)
+                except Exception as e:  # noqa: BLE001
+                    _LOG.warning("自动回传商品异常 task=%s pid=%s: %s",
+                                 task_id, (item or {}).get("product_id"), str(e)[:160])
+                finally:
+                    upload_queue.task_done()
 
         def _on_product_result(res):
             try:
@@ -4142,6 +4339,14 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         per_product=_per, source=src, date_from=begin_date, date_to=end_date,
                         quota_limited=False,
                     )
+                # 该 (子账号×商品) 的所有视频下载完成后，立即提交自动回传队列
+                if res.get("videos"):
+                    nonlocal upload_thread
+                    if upload_thread is None:
+                        upload_thread = threading.Thread(
+                            target=_upload_worker, name=f"auto-upload-{task_id[:8]}", daemon=True)
+                        upload_thread.start()
+                    upload_queue.put(res)
             except Exception as e:  # noqa: BLE001
                 _LOG.warning("增量保存下载结果失败 task=%s: %s", task_id, str(e)[:160])
 
@@ -4252,6 +4457,13 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             merged["shops"] = len(usable)
         detail = merged
 
+        # 下载结束：等待已入队的逐商品自动回传收尾（通常只剩最后 1~2 个商品）
+        if upload_thread is not None and upload_queue is not None:
+            upload_queue.put(None)
+            upload_thread.join(timeout=600)
+            if upload_thread.is_alive():
+                _LOG.warning("自动回传线程仍未结束，继续关闭浏览器 task=%s", task_id)
+
         # 额度台账：按店铺分别记账（同一店铺多个标签共享一份额度）
         for ch in detail.get("channels") or []:
             last = (ch.get("quota") or {}).get("last_remaining")
@@ -4304,12 +4516,28 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         closure = _closure_summary(task_id, pids, _per)
         if closure:
             summary_msg += f"；{closure}"
-        storage.update_task(task_id, status=final_status, stage="download_done",
+        up_summary = {
+            "target": "plan", "dry_run": False, "auto": True,
+            "uploaded": int(upload_stats["uploaded"]),
+            "failed": int(upload_stats["failed"]),
+            "skipped": int(upload_stats["skipped"]),
+            "rejected_spec": int(upload_stats["rejected_spec"]),
+            "total_plans": int(upload_stats["total"]),
+            "done_plans": int(upload_stats["total"]),
+        }
+        if upload_thread is not None:
+            summary_msg += (f"；逐商品自动回传：成功 {up_summary['uploaded']}，"
+                            f"跳过已存在 {up_summary['skipped']}，"
+                            f"规格不符 {up_summary['rejected_spec']}，"
+                            f"失败 {up_summary['failed']}")
+        storage.update_task(task_id, status=final_status, stage="upload_done"
+                            if upload_thread is not None else "download_done",
                             done=int(detail.get("done") or 0), message=summary_msg)
         _set_job(task_id, stage="download_done", running=False, message=summary_msg,
                  shops=len(usable), concurrency=detail.get("concurrency"), source=src,
                  channels=list(detail.get("channels") or []),
                  pending_targets=pending,
+                 upload=up_summary, auto_upload=(upload_thread is not None),
                  detail={k: detail.get(k) for k in ("done", "no_data", "failed", "skipped",
                                                      "videos_downloaded", "skipped_existing",
                                                      "bytes", "quota", "concurrency", "shops")})
@@ -4329,6 +4557,16 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
     finally:
         # 下载结束（成功/失败/不可用）自动关闭本次临时打开的罗盘标签，并关闭整个 9223 Chrome，
         # 避免遗留大量 Chrome 弹窗或报错后浏览器仍在后台操作；后续回传阶段会按需自动重新打开 Chrome。
+        try:
+            if upload_queue is not None:
+                upload_queue.put(None)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if upload_thread is not None:
+                upload_thread.join(timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if session is not None and prepared_created_ids:
                 closed = close_compass_tabs(session, prepared_created_ids)

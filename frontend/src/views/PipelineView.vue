@@ -84,6 +84,15 @@ function derivePipelineFromTask() {
   const pendingCnt = Number(pending.value?.pending_video_count) || 0
   const uploaded = stat.value.uploaded
   const uploadDone = taskStage === 'upload_done' || (downloadDone && pendingCnt === 0 && uploaded > 0)
+  if (taskStage === 'upload_done' && !j.running) {
+    restoringPipeline = true
+    pipeline.steps = { fetch: 'done', download: 'done', upload: 'done' }
+    pipeline.awaitUpload = false
+    pipeline.stage = 'done'
+    pipeline.message = t.message || j.message || '全部流程完成'
+    restoringPipeline = false
+    return
+  }
   restoringPipeline = true
   pipeline.steps = {
     fetch: hasProducts || downloadDone ? 'done' : 'idle',
@@ -158,7 +167,12 @@ function startResumePoll() {
       return
     }
     const s = String(j.stage || '')
-    if (s === 'upload_done') {
+    if (j.auto_upload) {
+      pipeline.steps = { fetch: 'done', download: 'done', upload: 'done' }
+      pipeline.stage = 'done'
+      pipeline.awaitUpload = false
+      pipeline.message = j.message || '下载并逐商品自动回传完成'
+    } else if (s === 'upload_done') {
       pipeline.steps = { fetch: 'done', download: 'done', upload: 'done' }
       pipeline.stage = 'downloaded'
       pipeline.awaitUpload = false
@@ -592,6 +606,22 @@ async function startPipeline() {
     })
     j = await waitJob('视频下载')
     await refreshResult()
+    if (j?.auto_upload) {
+      pipeline.steps.download = 'done'
+      pipeline.steps.upload = 'done'
+      pipeline.awaitUpload = false
+      pipeline.stage = 'done'
+      const up = j.upload || {}
+      const parts = [
+        `成功 ${up.uploaded || 0}`,
+        `跳过已存在 ${up.skipped || 0}`,
+        `规格不符 ${up.rejected_spec || 0}`,
+        `失败 ${up.failed || 0}`,
+      ].join('，')
+      pipeline.message = `全部流程完成：已下载 ${stat.value.downloaded} 个视频；逐商品自动回传（${parts}）`
+      msg.value = pipeline.message
+      return
+    }
     if (!stat.value.downloaded) {
       // 罗盘未搜索到视频：直接跳过，不算失败；结果区会逐商品展示「罗盘未搜到」
       pipeline.steps.download = 'done'
