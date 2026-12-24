@@ -4127,30 +4127,111 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             except Exception:  # noqa: BLE001
                 pass
 
-        with _BROWSER_BUSY:
-            detail = run_shop_shards(
-                session, usable, targets, begin_date, end_date, out_dir, out_json,
-                per_product=_per,
-                max_videos=(0 if _per == 0 else config.VIDEOS_MAX_PER_TASK),
-                progress_cb=_on_progress,
-                remaining_by_product=(_remaining if _per > 0 else None),
-                concurrency=conc,
-                existing_by_target=_existing_video_skip_map(task_id),
-            )
-        if not detail:
-            with open(out_json, "r", encoding="utf-8") as f:
-                detail = json.load(f)
+        # 多轮执行：部分账号额度耗尽/异常导致待处理目标时，自动切换其它仍有额度的账号继续下载
+        round_targets = list(targets)
+        active_channels = list(usable)
+        round_details: List[dict] = []
+        final_pending: List[dict] = []
+        round_no = 0
+        while True:
+            round_no += 1
+            with _BROWSER_BUSY:
+                detail = run_shop_shards(
+                    session, active_channels, round_targets, begin_date, end_date, out_dir, out_json,
+                    per_product=_per,
+                    max_videos=(0 if _per == 0 else config.VIDEOS_MAX_PER_TASK),
+                    progress_cb=_on_progress,
+                    remaining_by_product=(_remaining if _per > 0 else None),
+                    concurrency=conc,
+                    existing_by_target=_existing_video_skip_map(task_id),
+                )
+            if not detail:
+                with open(out_json, "r", encoding="utf-8") as f:
+                    detail = json.load(f)
+            round_details.append(detail)
 
-        quota = detail.get("quota", {}) or {}
-        _ql = bool(quota.get("exhausted")) or bool(detail.get("skipped"))
-        _persist_download_detail(
-            task_id, detail, targets, acc_name,
-            per_product=_per, source=src, date_from=begin_date, date_to=end_date,
-            quota_limited=_ql,
-        )
-        _finalize_download_statuses(
-            task_id, pids, _per, src, begin_date, end_date, quota_limited=_ql,
-        )
+            quota = detail.get("quota", {}) or {}
+            _ql = bool(quota.get("exhausted")) or bool(detail.get("skipped"))
+            _persist_download_detail(
+                task_id, detail, round_targets, acc_name,
+                per_product=_per, source=src, date_from=begin_date, date_to=end_date,
+                quota_limited=_ql,
+            )
+            _finalize_download_statuses(
+                task_id, pids, _per, src, begin_date, end_date, quota_limited=_ql,
+            )
+
+            pending_round = detail.get("pending_targets") or []
+            final_pending = pending_round
+            # 判断哪些通道还能继续承接其它账号未完成的目标
+            rec_by_tid = {str(c.get("tab_id") or ""): c for c in (detail.get("channels") or [])}
+            next_channels = []
+            for ch in active_channels:
+                rec = rec_by_tid.get(str(getattr(ch, "tab_id", "") or "")) or {}
+                rem_after = rec.get("remaining_after")
+                q_exh = bool((rec.get("quota") or {}).get("exhausted"))
+                if rec.get("error") or rec.get("skipped_reason"):
+                    continue
+                if q_exh or (rem_after is not None and int(rem_after) <= 0):
+                    _LOG.info(
+                        "罗盘通道额度耗尽 task=%s channel=%s remaining=%s，剩余目标切换其它账号",
+                        task_id,
+                        rec.get("shop_name") or rec.get("shop_id") or repr(getattr(ch, "tab_id", ""))[:12],
+                        rem_after,
+                    )
+                    continue
+                if rem_after is not None:
+                    ch.remaining = int(rem_after)
+                next_channels.append(ch)
+            if not pending_round or not next_channels or round_no >= 3:
+                break
+            _LOG.info("罗盘下载切换账号重试 task=%s round=%d pending=%d next_channels=%d",
+                      task_id, round_no + 1, len(pending_round), len(next_channels))
+            _set_job(task_id, message=(
+                f"{_src_txt}多标签并行下载中：当前账号额度不足/异常，"
+                f"剩余 {len(pending_round)} 个目标切换到其它可用罗盘账号额度重试"
+                f"（第 {round_no + 1} 轮）…"))
+            round_targets = [dict(t) for t in pending_round]
+            active_channels = next_channels
+            conc = resolve_concurrency(len(active_channels), concurrency)
+            _counts_now = storage.count_videos_by_product_adv(task_id)
+            _counts_now_pid = storage.count_videos_by_product(task_id)
+            _remaining = remaining_targets(_per, {
+                target_key(t.get("advertiser_id"), t.get("product_id")):
+                    _done_count_for(t, _counts_now, _counts_now_pid)
+                for t in round_targets
+            })
+
+        # 合并多轮统计（换账号续下的视频要计入总数；通道消耗按通道累加）
+        merged = dict(round_details[-1] if round_details else {})
+        if round_details:
+            agg: Dict[str, dict] = {}
+            for rd in round_details:
+                for c in rd.get("channels") or []:
+                    ckey = str(c.get("tab_id") or c.get("shop_id") or "")
+                    row = agg.get(ckey)
+                    if not row:
+                        row = dict(c)
+                        for k in ("targets", "videos", "bytes", "processed", "done"):
+                            row[k] = int(c.get(k) or 0)
+                        agg[ckey] = row
+                    else:
+                        for k in ("targets", "videos", "bytes", "processed", "done"):
+                            row[k] = int(row.get(k) or 0) + int(c.get(k) or 0)
+                        row["quota"] = c.get("quota") or row.get("quota") or {}
+                        if c.get("remaining_after") is not None:
+                            row["remaining_after"] = c.get("remaining_after")
+                        if c.get("error"):
+                            row["error"] = c.get("error")
+            merged["channels"] = list(agg.values())
+            merged["videos_downloaded"] = sum(int(rd.get("videos_downloaded") or 0) for rd in round_details)
+            merged["skipped_existing"] = sum(int(rd.get("skipped_existing") or 0) for rd in round_details)
+            merged["bytes"] = sum(int(rd.get("bytes") or 0) for rd in round_details)
+            merged["pending_targets"] = final_pending
+            merged["rounds"] = round_no
+            merged["concurrency"] = round_details[-1].get("concurrency")
+            merged["shops"] = len(usable)
+        detail = merged
 
         # 额度台账：按店铺分别记账（同一店铺多个标签共享一份额度）
         for ch in detail.get("channels") or []:
@@ -4227,12 +4308,19 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                  message="多标签并行下载失败：" + str(e).splitlines()[0][:120],
                  error=str(e)[:500], trace=traceback.format_exc()[-1500:])
     finally:
-        # 下载结束（成功/失败）自动关闭本次临时打开/使用的罗盘账号窗口标签，避免遗留大量 Chrome 弹窗
+        # 下载结束（成功/失败/不可用）自动关闭本次临时打开的罗盘标签，并关闭整个 9223 Chrome，
+        # 避免遗留大量 Chrome 弹窗或报错后浏览器仍在后台操作；后续回传阶段会按需自动重新打开 Chrome。
         try:
             if session is not None and prepared_created_ids:
                 closed = close_compass_tabs(session, prepared_created_ids)
                 _LOG.info("清理罗盘下载临时窗口 task=%s closed=%d/%d",
                           task_id, len(closed), len(prepared_created_ids))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from .browser.session_factory import close_chrome
+            close_chrome()
+            _LOG.info("下载阶段结束自动关闭 Chrome task=%s", task_id)
         except Exception:  # noqa: BLE001
             pass
 

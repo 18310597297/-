@@ -338,6 +338,14 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
         _emit(phase="tab", profile=name, index=i, total=len(names))
         ctx = ctx_by_prof.get(name)
         if not ctx:
+            try:
+                _open_profile_window(name)
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(1.5)
+            ctx_by_prof.update(_context_map())
+            ctx = ctx_by_prof.get(name)
+        if not ctx:
             info["error"] = open_errors.get(name) or "无法定位该 profile 的窗口（窗口未打开或 CDP 不可用）"
             out.append(info)
             continue
@@ -369,11 +377,42 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
                         info["error"] = "复用旧罗盘标签并导航到短视频榜失败：" + str(e)[:120]
                 out.append(info)
                 continue
-            r = page.run_cdp("Target.createTarget", url=target_url,
-                             browserContextId=str(ctx)) or {}
-            tid = str((r or {}).get("targetId") or "")
+            # 创建标签带重试：browserContextId 可能因窗口被关闭/重建而失效，重新定位后再建
+            tid = ""
+            last_err = ""
+            for _attempt in range(3):
+                ctx_try = ctx_by_prof.get(name)
+                if not ctx_try:
+                    try:
+                        _open_profile_window(name)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    time.sleep(1.5)
+                    ctx_by_prof.update(_context_map())
+                    ctx_try = ctx_by_prof.get(name)
+                if not ctx_try:
+                    last_err = "无法定位该 profile 的窗口（窗口未打开或 CDP 不可用）"
+                    continue
+                try:
+                    r = page.run_cdp("Target.createTarget", url=target_url,
+                                     browserContextId=str(ctx_try)) or {}
+                    tid = str((r or {}).get("targetId") or "")
+                    if tid:
+                        # 重试后 ctx 可能已变化，后续等待阶段不依赖旧缓存
+                        ctx_by_prof[name] = str(ctx_try)
+                        break
+                    last_err = "创建罗盘标签失败：CDP 未返回 targetId"
+                except Exception as e:  # noqa: BLE001
+                    last_err = "创建罗盘标签失败：" + str(e).splitlines()[0][:140]
+                    ctx_by_prof.pop(name, None)
+                    try:
+                        _open_profile_window(name)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    time.sleep(1.5)
+                    ctx_by_prof.update(_context_map())
             if not tid:
-                info["error"] = "创建罗盘标签失败：CDP 未返回 targetId"
+                info["error"] = last_err or "创建罗盘标签失败"
                 out.append(info)
                 continue
             info.update(ok=True, tab_id=tid, action="created")
