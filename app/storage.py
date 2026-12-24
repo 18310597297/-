@@ -549,6 +549,18 @@ def list_downloads(task_id: str) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+def list_downloads_by_date(date: str) -> list[dict]:
+    """同一业务日期下所有任务的下载记录（含 task_id，用于终态固定继承）。"""
+    if not date:
+        return []
+    with conn() as c:
+        rows = c.execute(
+            "SELECT d.*, t.date AS task_date FROM downloads d JOIN tasks t ON t.id = d.task_id "
+            "WHERE t.date=? ORDER BY d.id", (date,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def get_download(task_id: str, product_id: str) -> dict | None:
     """取单个商品的下载汇总行；无记录返回 None。"""
     with conn() as c:

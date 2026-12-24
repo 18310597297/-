@@ -2053,6 +2053,12 @@ def _build_product_flows(task_id: str) -> dict:
             dl_status = str(dl.get("download_status"))
         if dl_status in ("done",) and dl.get("download_status"):
             dl_status = str(dl.get("download_status"))
+        # 同一业务日已完成更早任务：显示沿用固定终态与累计视频数（重复执行/删除本地视频不回退）
+        fixed_dl: Dict[str, object] = {}
+        if dl_status not in _FIXED_DL_STATUSES:
+            fixed_dl = _same_date_fixed_download(task_id, pid)
+            if fixed_dl:
+                dl_status = str(fixed_dl.get("download_status") or dl_status)
 
         n_vid = len(video_items)
         uploaded_cnt = sum(1 for v in video_items if v["upload_status"] == "uploaded")
@@ -2160,6 +2166,15 @@ def _build_product_flows(task_id: str) -> dict:
                     })
         except Exception:  # noqa: BLE001
             dl_issues = []
+        # 下载数/字节：优先展示固定记录的累计值（即使本地视频被删除/本次全部跳过）
+        dl_rec_n = max(int(dl.get("video_count") or 0), int(dl.get("downloaded_videos") or 0))
+        dl_rec_b = int(dl.get("video_bytes") or dl.get("file_size") or 0)
+        if fixed_dl:
+            dl_rec_n = max(dl_rec_n, int(fixed_dl.get("video_count") or 0),
+                           int(fixed_dl.get("downloaded_videos") or 0))
+            dl_rec_b = max(dl_rec_b, int(fixed_dl.get("video_bytes") or fixed_dl.get("file_size") or 0))
+        dl_show_n = max(n_vid, dl_rec_n)
+        dl_show_b = max(sum(int(v.get("file_size") or 0) for v in video_items), dl_rec_b)
         out_item = {
             "product_id": pid,
             "product_name": product_name or pid,
@@ -2173,14 +2188,14 @@ def _build_product_flows(task_id: str) -> dict:
             "compass": compass_info,
             "download": {
                 "status": dl_status,
-                "video_count": n_vid,
-                "video_bytes": sum(int(v.get("file_size") or 0) for v in video_items),
-                "target_videos": int(dl.get("target_videos") or 0),
-                "expected_videos": int(dl.get("expected_videos") or 0),
-                "downloaded_videos": int(dl.get("downloaded_videos") or n_vid),
+                "video_count": dl_show_n,
+                "video_bytes": dl_show_b,
+                "target_videos": int(dl.get("target_videos") or (fixed_dl.get("target_videos") if fixed_dl else 0) or 0),
+                "expected_videos": int(dl.get("expected_videos") or (fixed_dl.get("expected_videos") if fixed_dl else 0) or 0),
+                "downloaded_videos": max(int(dl.get("downloaded_videos") or 0), n_vid, dl_rec_n if fixed_dl else 0),
                 "missing_videos": int(dl.get("missing_videos") or 0),
                 "message": str(dl.get("message") or ""),
-                "not_found": bool(n_vid == 0 and dl_status == "no_data"),
+                "not_found": bool(dl_show_n == 0 and dl_status == "no_data"),
                 "issues": dl_issues,
                 "issues_count": len(dl_issues),
                 "updated_at": dl.get("updated_at") or 0,
@@ -2952,6 +2967,50 @@ def _closure_summary(task_id: str, pids: List[str], per_product: int) -> str:
     return "商品状态：" + "，".join(parts)
 
 
+_FIXED_DL_STATUSES = ("complete", "no_data", "failed")
+
+
+def _same_date_fixed_download(task_id: str, product_id: str) -> Dict[str, object]:
+    """同一业务日期**其它任务**里已固定的终态下载记录（complete/no_data/failed）。
+
+    同一业务日重复执行时：只要当天已有任务把该商品跑成终态，就沿用该终态与
+    累计视频数，不因本次跳过/本地视频被删除而回退成 partial 或 0 个。
+    优先级 complete > no_data > failed；同状态取最新一条。
+    """
+    try:
+        t = storage.get_task(task_id) or {}
+        d = str(t.get("date") or "")
+        pid = str(product_id or "")
+        if not d or not pid:
+            return {}
+        latest: Dict[str, dict] = {}
+        for row in storage.list_downloads_by_date(d):
+            if str(row.get("task_id") or "") == str(task_id):
+                continue
+            if str(row.get("product_id") or "") != pid:
+                continue
+            st = str(row.get("download_status") or "")
+            if st in _FIXED_DL_STATUSES:
+                latest[st] = row
+        for st in ("complete", "no_data", "failed"):
+            if st in latest:
+                return latest[st]
+    except Exception:  # noqa: BLE001
+        return {}
+    return {}
+
+
+def _fixed_terminal_download(task_id: str, product_id: str) -> Dict[str, object]:
+    """本任务或同业务日其它任务已固定的终态下载记录（complete/no_data/failed）。"""
+    try:
+        own = storage.get_download(task_id, product_id) or {}
+        if str(own.get("download_status") or "") in _FIXED_DL_STATUSES:
+            return own
+    except Exception:  # noqa: BLE001
+        pass
+    return _same_date_fixed_download(task_id, product_id)
+
+
 def _finalize_download_statuses(task_id: str, pids: List[str], per_product: int,
                                 source: str, date_from: str, date_to: str,
                                 quota_limited: bool = False) -> Dict[str, str]:
@@ -2973,24 +3032,29 @@ def _finalize_download_statuses(task_id: str, pids: List[str], per_product: int,
         prev_cls = str(d.get("download_status") or "")
         no_data = legacy == "no_data" and downloaded <= 0
         failed = legacy == "failed" and downloaded <= 0
-        if prev_cls in ("complete", "no_data", "failed"):
-            # 已由本轮结果判定的终态不被「本轮收尾的额度标记」覆盖
-            status = prev_cls
-        else:
-            ql = bool(
-                quota_limited and goal > 0 and downloaded < goal
-                and (prev_cls == "quota_limited"
-                     or legacy in ("", "pending", "running", "skipped"))
-            )
-            status = map_download_status(
-                downloaded=downloaded, target=tgt, expected=expected,
-                quota_limited=ql, no_data=no_data, failed=failed,
-            )
-            # per_product=0 且无 expected 时无法区分「无数据」与「额度中断未处理」：
-            # 未处理/额度跳过的商品按中断记 quota_limited（真实 no_data 由 legacy 区分）。
-            if (status in ("no_data", "partial") and quota_limited and downloaded <= 0
-                    and legacy in ("", "pending", "running", "skipped")):
-                status = "quota_limited"
+        if prev_cls in _FIXED_DL_STATUSES:
+            # 已由本轮结果判定的终态：状态与已记录的累计数都固定，不再按当前 videos 重算
+            out[pid] = prev_cls
+            continue
+        fixed = _same_date_fixed_download(task_id, pid)
+        if fixed and downloaded <= 0:
+            # 同一业务日其它任务已完成：继承固定终态，不回退
+            out[pid] = str(fixed.get("download_status") or prev_cls)
+            continue
+        ql = bool(
+            quota_limited and goal > 0 and downloaded < goal
+            and (prev_cls == "quota_limited"
+                 or legacy in ("", "pending", "running", "skipped"))
+        )
+        status = map_download_status(
+            downloaded=downloaded, target=tgt, expected=expected,
+            quota_limited=ql, no_data=no_data, failed=failed,
+        )
+        # per_product=0 且无 expected 时无法区分「无数据」与「额度中断未处理」：
+        # 未处理/额度跳过的商品按中断记 quota_limited（真实 no_data 由 legacy 区分）。
+        if (status in ("no_data", "partial") and quota_limited and downloaded <= 0
+                and legacy in ("", "pending", "running", "skipped")):
+            status = "quota_limited"
         missing = max(0, goal - downloaded) if goal > 0 else 0
         fields: Dict[str, object] = {
             "target_videos": (tgt if tgt > 0 else (expected or downloaded)),
@@ -3216,6 +3280,16 @@ def _persist_download_detail(task_id: str, detail: dict, round_targets: List, ac
         # ---- 下载闭环字段（按目标数判定状态）----
         expected = int(r.get("expected_videos") or 0)
         tgt = target if target > 0 else int(r.get("target_videos") or 0)
+        # 本轮没有新增视频（全部跳过）且该商品已固定为终态时：沿用终态与累计数，
+        # 不因重复执行/本地视频被删除而回退成 partial 或 0 个
+        fixed = {} if new_vids else _fixed_terminal_download(task_id, pid)
+        if fixed:
+            fixed_n = max(int(fixed.get("video_count") or 0),
+                          int(fixed.get("downloaded_videos") or 0))
+            combined_count = max(combined_count, fixed_n)
+            vbytes = max(vbytes, int(fixed.get("video_bytes") or fixed.get("file_size") or 0))
+            tgt = max(tgt, int(fixed.get("target_videos") or 0))
+            expected = max(expected, int(fixed.get("expected_videos") or 0))
         goal = tgt if tgt > 0 else expected
         legacy_status = str(r.get("status") or "pending")
         no_data = legacy_status == "no_data" and combined_count <= 0
@@ -3225,6 +3299,8 @@ def _persist_download_detail(task_id: str, detail: dict, round_targets: List, ac
             downloaded=combined_count, target=tgt, expected=expected,
             quota_limited=ql, no_data=no_data, failed=failed,
         )
+        if fixed:
+            dl_status = str(fixed.get("download_status") or dl_status)
         missing = max(0, goal - combined_count) if goal > 0 else 0
         # ---- 下载异常/不支持项（状态机制：unsupported 为终态，保留供前端追溯/下次跳过）----
         prior_issues: List[dict] = []
@@ -3290,9 +3366,9 @@ def _persist_download_detail(task_id: str, detail: dict, round_targets: List, ac
     for pid, fields in pending_writes:
         agg = agg_by_pid.get(pid)
         if agg:
-            fields["video_count"] = agg["n"]
-            fields["video_bytes"] = agg["bytes"]
-            fields["downloaded_videos"] = agg["n"]
+            fields["video_count"] = max(int(fields.get("video_count") or 0), agg["n"])
+            fields["video_bytes"] = max(int(fields.get("video_bytes") or 0), agg["bytes"])
+            fields["downloaded_videos"] = max(int(fields.get("downloaded_videos") or 0), agg["n"])
         try:
             fields["issues_json"] = json.dumps(issues_acc.get(pid, []), ensure_ascii=False)
         except Exception:  # noqa: BLE001
@@ -4990,6 +5066,21 @@ def api_result(task_id: str):
         card = cards_by_pid.get(pid, {})
         prev_orders = prev.get(pid, {}).get("orders", 0)
         vids = videos_by_pid.get(pid, [])
+        # 同一业务日已完成：沿用固定终态与累计视频数（重复执行/本地视频被删除也不回退）
+        fixed_d = {}
+        dl_stat = str(d.get("download_status") or d.get("status", "pending") or "pending")
+        if dl_stat not in _FIXED_DL_STATUSES:
+            fixed_d = _same_date_fixed_download(task_id, pid)
+            if fixed_d:
+                dl_stat = str(fixed_d.get("download_status") or dl_stat)
+        rec_n = max(int(d.get("video_count") or 0), int(d.get("downloaded_videos") or 0))
+        rec_b = int(d.get("video_bytes") or d.get("file_size") or 0)
+        if fixed_d:
+            rec_n = max(rec_n, int(fixed_d.get("video_count") or 0),
+                        int(fixed_d.get("downloaded_videos") or 0))
+            rec_b = max(rec_b, int(fixed_d.get("video_bytes") or fixed_d.get("file_size") or 0))
+        show_n = max(len(vids), rec_n)
+        show_b = max(sum(int(v.get("file_size", 0) or 0) for v in vids), rec_b)
         rows.append({
             "product_id": pid,
             "product_name": p.get("product_name", ""),
@@ -5001,11 +5092,11 @@ def api_result(task_id: str):
             "gmv": p.get("gmv", 0),
             # 下载闭环状态：download_status 优先（complete/partial/quota_limited/...），
             # 旧库没有该列时回退 legacy status（done/skipped/...）。
-            "download_status": d.get("download_status") or d.get("status", "pending"),
+            "download_status": dl_stat,
             "legacy_status": d.get("status", ""),
             "target_videos": int(d.get("target_videos") or 0),
             "expected_videos": int(d.get("expected_videos") or 0),
-            "downloaded_videos": int(d.get("downloaded_videos") or len(vids)),
+            "downloaded_videos": show_n,
             "missing_videos": int(d.get("missing_videos") or 0),
             "download_source": d.get("source") or "",
             "download_date_from": d.get("date_from") or "",
@@ -5013,9 +5104,9 @@ def api_result(task_id: str):
             "download_file": d.get("file_path", ""),
             "download_size": d.get("file_size", 0),
             "download_message": d.get("message", ""),
-            # 以 videos 明细为准（删除视频后能立即反映），不再优先用 downloads 汇总值
-            "video_count": len(vids),
-            "video_bytes": sum(int(v.get("file_size", 0) or 0) for v in vids),
+            # 展示固定累计值（videos 明细 + downloads 记录），不因本地视频被删而清零
+            "video_count": show_n,
+            "video_bytes": show_b,
             # 该商品在各子账号下的视频数（未记录的归 advertiser_id=''）
             "videos_by_advertiser": sorted(
                 (videos_by_adv.get(pid) or {}).values(),
