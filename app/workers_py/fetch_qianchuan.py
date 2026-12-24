@@ -184,7 +184,19 @@ def fetch_qianchuan(session, ebpid: str, date: str, out_json: str,
 
     # 1) 打开工作台（同源 fetch 上下文），等待页面就绪
     session.goto(workbench_url, timeout=60000)
-    time.sleep(3)  # 对应 waitForTimeout(3000)
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                if session.tab.run_js("return document.readyState") == "complete":
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+    except Exception:
+        pass
+    # 给页面安全 SDK（XHR 补签名/msToken）留足加载时间（新电脑/首次加载较慢）
+    time.sleep(4)
 
     # 2) 登录校验
     user = None
@@ -221,6 +233,40 @@ def fetch_qianchuan(session, ebpid: str, date: str, out_json: str,
     }
     list_url = f"/api/ebp/promotion/ecp/get_roi2_ad_list?ebpid={ebpid}"
 
+    def _post_list(body: dict) -> dict:
+        """请求计划列表；遇到 418/风控/页面未就绪时刷新工作台后自动重试。"""
+        last_err = None
+        attempts = 4
+        for attempt in range(1, attempts + 1):
+            try:
+                jj = session.fetch_json(
+                    list_url, method="POST", body=body,
+                    headers={"content-type": "application/json"},
+                    timeout=60000,
+                )
+                if isinstance(jj, dict) and jj.get("code") == 0:
+                    return jj
+                code = jj.get("code") if isinstance(jj, dict) else "?"
+                msg = jj.get("msg", "") if isinstance(jj, dict) else ""
+                last_err = RuntimeError(f"接口 code={code} msg={msg}")
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                status = getattr(e, "status", None)
+                if status not in (0, 403, 418, 429, 500, 502, 503, 504):
+                    raise
+            if attempt < attempts:
+                time.sleep(2 + attempt)
+                try:
+                    session.goto(workbench_url, timeout=60000)
+                    time.sleep(4 + attempt)
+                except Exception:
+                    pass
+        code_txt = f"HTTP {getattr(last_err, 'status', '')}".strip()
+        raise RuntimeError(
+            f"计划接口请求失败（{code_txt}，已自动重试 {attempts} 次）：{str(last_err)[:160]}"
+            "；HTTP 418 通常是平台风控/签名未就绪，请在 9223 Chrome 手动打开千川工作台刷新后重试"
+        )
+
     # 3) 分页拉取计划：**始终翻到最后一页**，保证拿到全部数据。
     #    口径过滤放在取完之后做（默认只保留有出单），不依赖排序提前停止。
     all_rows: list[dict] = []
@@ -230,17 +276,7 @@ def fetch_qianchuan(session, ebpid: str, date: str, out_json: str,
         body = dict(base_body)
         body["offset"] = page_no
         body["limit"] = PAGE_LIMIT
-        j = session.fetch_json(
-            list_url,
-            method="POST",
-            body=body,
-            headers={"content-type": "application/json"},
-            timeout=60000,
-        )
-        if not isinstance(j, dict) or j.get("code") != 0:
-            code = j.get("code") if isinstance(j, dict) else "?"
-            msg = j.get("msg", "") if isinstance(j, dict) else ""
-            raise RuntimeError(f"接口 code={code} msg={msg}")
+        j = _post_list(body)
         data = j.get("data") or {}
         lst = data.get("list") or []
 
@@ -309,11 +345,9 @@ def fetch_qianchuan(session, ebpid: str, date: str, out_json: str,
             body = dict(base_body)
             body["offset"] = scan_page
             body["limit"] = PAGE_LIMIT
-            js = session.fetch_json(
-                list_url, method="POST", body=body,
-                headers={"content-type": "application/json"}, timeout=60000,
-            )
-            if not isinstance(js, dict) or js.get("code") != 0:
+            try:
+                js = _post_list(body)
+            except Exception:
                 break
             srows = (js.get("data") or {}).get("list") or []
             for it in srows:
