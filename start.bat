@@ -8,8 +8,8 @@ cd /d "%~dp0"
 title Juliang Engine Automation
 
 echo ============================================
-echo  Juliang Engine - one-click launcher
-echo  Checking environment; missing parts install automatically...
+echo  Juliang Engine - one-click launcher (all-in-one)
+echo  Pull GitHub -^> check env -^> test/build -^> push -^> start
 echo ============================================
 echo.
 

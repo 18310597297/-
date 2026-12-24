@@ -1,21 +1,24 @@
-"""一键启动：环境自检 → 缺啥装啥 → 常驻运行 Web 服务。
+"""一键启动（唯一入口脚本，由 start.bat 调用）：
 
-设计目标（用户要求）：
-1. 先检测环境：Python 版本、pip 依赖、Google Chrome。
-2. 缺少则自动下载/安装（pip 安装依赖；Chrome 缺失时用 winget 尝试安装）。
-3. 之后一直保持 Web 服务运行：进程崩溃自动重启；只有用户在终端按 Ctrl+C 才停止。
+1. Git 自动同步：fetch 远端；本地落后且工作区干净时自动 pull --ff-only；
+2. 环境自检：Python、pip 依赖、Node/npm、数据目录、Chrome，缺失时自动安装；
+3. 校验：全部回归测试 + 前端生产构建，失败则不提交/不推送/不启动；
+4. 推送：校验通过后，有改动或未推送提交则自动 commit + push 到 GitHub；
+5. 启动后端（8765）与前端（5273），已在运行则复用，并自动打开浏览器。
 
-本脚本由 start.bat 调用：  python -I scripts\\start_service.py
-注意：-I 隔离模式下 sys.path 不含项目根，故此处手动把 ROOT 加进去。
+用法：python -I scripts\\start_service.py（或直接双击项目根目录 start.bat）
 """
 from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import time
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,11 +27,14 @@ if str(ROOT) not in sys.path:
 
 WEB_HOST = os.environ.get("JULIANG_WEB_HOST", "127.0.0.1")
 WEB_PORT = int(os.environ.get("JULIANG_WEB_PORT", "8765"))
-# 监听 0.0.0.0/:: 时，本机探测与自动打开的浏览器要用回环地址
 PROBE_HOST = "127.0.0.1" if WEB_HOST in ("0.0.0.0", "::", "") else WEB_HOST
 
-# (import 名, 安装名) —— 运行必需的第三方包
-# Py3.8（Win7 runtime38）必须用与之兼容的旧版本，否则 pip 会拉到要求 Python>=3.10 的新版。
+FRONTEND_HOST = "127.0.0.1"
+FRONTEND_PORT = int(os.environ.get("JULIANG_FRONTEND_PORT", "5273"))
+FRONTEND_URL = f"http://{FRONTEND_HOST}:{FRONTEND_PORT}/vue/#/"
+BACKEND_URL = f"http://{PROBE_HOST}:{WEB_PORT}"
+
+# (import 名, 安装名) —— 运行必需的第三方包；Py3.8 使用兼容旧版本
 if sys.version_info < (3, 9):
     REQUIRED_PKGS = [
         ("fastapi", "fastapi==0.99.1"),
@@ -52,18 +58,168 @@ CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-    # Windows 10/11 自带 Edge（Chromium），无 Chrome 时作为兜底，避免必须联网安装
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ]
 
 
-def log(msg: str) -> None:
+def log(msg: str = "") -> None:
     print(msg, flush=True)
 
 
 def line() -> None:
     log("-" * 52)
+
+
+# ---------------------------------------------------------------------------
+# 通用命令执行
+# ---------------------------------------------------------------------------
+
+def run(cmd: list[str], cwd: Path | None = None, timeout: int = 900,
+        env: dict | None = None) -> subprocess.CompletedProcess:
+    full_env = dict(os.environ)
+    full_env.setdefault("PYTHONUTF8", "1")
+    full_env.setdefault("PYTHONIOENCODING", "utf-8")
+    # 避免 git 在无交互终端里卡在账号密码/GCM 弹窗
+    full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    full_env.setdefault("GCM_INTERACTIVE", "Never")
+    if env:
+        full_env.update(env)
+    proc = subprocess.Popen(
+        cmd, cwd=str(cwd or ROOT), env=full_env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True)
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def git(*args: str, check: bool = False, timeout: int = 120) -> subprocess.CompletedProcess:
+    cp = run(["git", *args], cwd=ROOT, timeout=timeout)
+    if check and cp.returncode != 0:
+        raise RuntimeError((cp.stderr or cp.stdout or "git 执行失败").strip())
+    return cp
+
+
+def port_in_use(host: str, port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        return s.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def http_ok(url: str, timeout: float = 2.0) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as r:
+            return 200 <= int(getattr(r, "status", r.getcode())) < 500
+    except Exception:
+        return False
+
+
+def service_alive(host: str, port: int) -> bool:
+    """端口上响应的确实是本项目的后端（/api/status 返回 200）。"""
+    return http_ok(f"http://{host}:{port}/api/status")
+
+
+def wait_port(host: str, port: int, timeout: int = 40) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        if port_in_use(host, port):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def wait_backend(timeout: int = 40) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        if service_alive(PROBE_HOST, WEB_PORT):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Git：自动拉取 → 校验 → 自动推送
+# ---------------------------------------------------------------------------
+
+def preflight_git() -> tuple[bool, str]:
+    """校验 Git 与远端同步情况；本地落后时自动 pull --ff-only。
+
+    返回 (can_push, note)。无远端/访问远端失败时返回 False（仅本地校验启动）；
+    分叉、有未提交改动无法拉取等情况直接抛出异常中止。
+    """
+    if not shutil.which("git"):
+        return False, "未找到 git 命令，跳过远端拉取/校验/推送"
+    cp = git("rev-parse", "--is-inside-work-tree")
+    if cp.returncode != 0 or cp.stdout.strip() != "true":
+        return False, "当前目录不是 Git 仓库，跳过远端拉取/校验/推送"
+
+    remotes = [x.strip() for x in git("remote").stdout.splitlines() if x.strip()]
+    if "origin" not in remotes:
+        return False, "未配置 origin 远程仓库，跳过远端拉取/校验/推送（配置后自动生效）"
+
+    branch = git("branch", "--show-current").stdout.strip() or "main"
+    remote_ref = f"origin/{branch}"
+    log(f"[git] 校验远端代码：origin / {branch}")
+    try:
+        fetch = git("fetch", "origin", timeout=30)
+    except subprocess.TimeoutExpired:
+        return False, "访问 GitHub 超时（可能未登录或网络不通），跳过远端拉取/校验/推送"
+    if fetch.returncode != 0:
+        err = (fetch.stderr or fetch.stdout or "").strip()[:500]
+        return False, ("无法访问远端（可能未登录 GitHub、仓库地址有误或无权限），"
+                       "跳过远端拉取/校验/推送：" + err)
+
+    has_remote = git("rev-parse", "--verify", remote_ref).returncode == 0
+    if has_remote:
+        behind = git("rev-list", "--count", f"HEAD..{remote_ref}").stdout.strip()
+        ahead = git("rev-list", "--count", f"{remote_ref}..HEAD").stdout.strip()
+        if behind and behind != "0":
+            dirty_tracked = git("status", "--porcelain", "--untracked-files=no").stdout.strip()
+            if dirty_tracked:
+                raise RuntimeError(
+                    f"本地落后远端 {remote_ref} {behind} 个提交，且本地有未提交改动，无法自动拉取。\n"
+                    "请先提交或暂存本地改动后再运行本脚本。"
+                )
+            if ahead and ahead != "0":
+                raise RuntimeError(
+                    f"本地与远端分支已分叉（本地领先 {ahead} 个提交，落后 {behind} 个提交），"
+                    "无法自动快进拉取。\n请先手动合并处理后再启动。"
+                )
+            log(f"[git] 检测到远端领先 {behind} 个提交，自动拉取 origin/{branch} …")
+            try:
+                pull = git("pull", "--ff-only", "origin", branch, timeout=120)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("自动拉取 GitHub 超时，请检查网络后重试。")
+            if pull.returncode != 0:
+                err = (pull.stderr or pull.stdout or "").strip()[:800]
+                raise RuntimeError("自动拉取失败（git pull --ff-only）：\n" + err)
+            log("[git] 自动拉取完成，已更新到远端最新代码")
+        if ahead and ahead != "0":
+            log(f"[git] 本地领先远端 {ahead} 个提交，校验通过后将自动推送")
+        elif not (behind and behind != "0"):
+            log("[git] 本地与远端代码一致")
+    else:
+        log(f"[git] 远端尚无分支 {remote_ref}，首次推送时将创建")
+    return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -87,8 +243,7 @@ def ensure_pip() -> bool:
 
 def install_python_via_winget() -> bool:
     """Python 版本过低时，尝试用 winget 联网安装 Python 3.12。"""
-    from shutil import which
-    winget = which("winget")
+    winget = shutil.which("winget")
     if not winget:
         log("[跳过] 未找到 winget，无法自动安装 Python。")
         return False
@@ -104,7 +259,7 @@ def install_python_via_winget() -> bool:
 
 
 def check_dirs() -> tuple[bool, str]:
-    """校验数据/文件目录存在且可写（启动前最后一道环境检查）。"""
+    """校验数据/文件目录存在且可写。"""
     try:
         from app import config  # type: ignore
         dirs = [config.DATA_DIR, config.FILES_DIR]
@@ -122,65 +277,9 @@ def check_dirs() -> tuple[bool, str]:
     return (not bad, "、".join(bad))
 
 
-# ---------------------------------------------------------------------------
-# 浏览器自动打开
-# ---------------------------------------------------------------------------
-
-def app_url() -> str:
-    host = WEB_HOST
-    if host in ("0.0.0.0", "::", ""):
-        host = "127.0.0.1"
-    return f"http://{host}:{WEB_PORT}/"
-
-
-def lan_urls() -> list[str]:
-    """监听 0.0.0.0 时，列出本机可被局域网（Win7 客户端）访问的地址。"""
-    if WEB_HOST not in ("0.0.0.0", "::", ""):
-        return []
-    ips: list[str] = []
-    try:
-        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
-            if ip and not ip.startswith("127.") and ip not in ips:
-                ips.append(ip)
-    except OSError:
-        pass
-    if not ips:  # 兜底：UDP connect 探测默认出口 IP（不真正发包）
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            ip = s.getsockname()[0]
-            s.close()
-            if ip and not ip.startswith("127."):
-                ips.append(ip)
-        except OSError:
-            pass
-    return [f"http://{ip}:{WEB_PORT}/" for ip in ips]
-
-
-def open_browser(url: str) -> None:
-    """启动就绪后自动打开浏览器（JULIANG_NO_BROWSER=1 可禁用，便于自动化测试）。"""
-    if os.environ.get("JULIANG_NO_BROWSER", "0") == "1":
-        log(f"[提示] 已禁用自动打开浏览器（JULIANG_NO_BROWSER=1）：{url}")
-        return
-    try:
-        import webbrowser
-        opened = webbrowser.open(url, new=2)
-        if opened:
-            log(f"[提示] 已自动打开浏览器：{url}")
-        else:
-            log(f"[提示] 未能自动打开浏览器，请手动访问：{url}")
-    except Exception as e:  # noqa: BLE001
-        log(f"[提示] 自动打开浏览器失败（{e}），请手动访问：{url}")
-
-
-# ---------------------------------------------------------------------------
-# 环境检测
-# ---------------------------------------------------------------------------
-
 def check_python() -> tuple[bool, str]:
     v = sys.version_info
     ver = f"{v.major}.{v.minor}.{v.micro}"
-    # 3.8 是 Windows 7 可用的最后一个版本（runtime38）；Win10/11 用 3.12。
     if (v.major, v.minor) < (3, 8):
         return False, f"Python {ver} 过低（需 >= 3.8）"
     return True, f"Python {ver}"
@@ -196,7 +295,6 @@ def missing_packages() -> list[tuple[str, str]]:
 
 def find_chrome() -> str | None:
     try:
-        sys.path.insert(0, str(ROOT))
         from app import config  # type: ignore
         p = str(config.DP_BROWSER_PATH)
         if Path(p).exists():
@@ -209,12 +307,7 @@ def find_chrome() -> str | None:
     return None
 
 
-# ---------------------------------------------------------------------------
-# 安装
-# ---------------------------------------------------------------------------
-
 def pip_install(specs: list[str]) -> bool:
-    """用当前解释器的 pip 安装。返回是否成功。"""
     if not specs:
         return True
     log(f"[安装] pip install {' '.join(specs)}")
@@ -228,58 +321,36 @@ def pip_install(specs: list[str]) -> bool:
 
 
 def try_install_chrome() -> str | None:
-    """尝试用 winget 安装 Google Chrome；成功返回路径。"""
-    winget = None
-    for name in ("winget",):
-        from shutil import which
-        winget = which(name)
-        if winget:
-            break
+    winget = shutil.which("winget")
     if not winget:
         log("[跳过] 未找到 winget，无法自动安装 Chrome。")
         return None
     log("[安装] 正在用 winget 安装 Google Chrome …（可能需要几分钟）")
-    cmd = [winget, "install", "--id", "Google.Chrome", "-e",
-           "--silent", "--accept-package-agreements", "--accept-source-agreements"]
     try:
-        subprocess.run(cmd)
+        subprocess.run([winget, "install", "--id", "Google.Chrome", "-e",
+                        "--silent", "--accept-package-agreements", "--accept-source-agreements"])
     except Exception as e:  # noqa: BLE001
         log(f"[错误] winget 安装 Chrome 失败：{e}")
     time.sleep(2)
     return find_chrome()
 
 
-# ---------------------------------------------------------------------------
-# 端口
-# ---------------------------------------------------------------------------
+def ensure_node_deps() -> None:
+    """确保前端依赖存在；缺失时自动 npm install。"""
+    npm = shutil.which("npm") or shutil.which("npm.cmd")
+    if not npm:
+        raise RuntimeError("未找到 npm，请先安装 Node.js（https://nodejs.org/）后重试")
+    frontend = ROOT / "frontend"
+    if (frontend / "node_modules").exists():
+        log("[检查] 前端依赖齐全。")
+        return
+    log("[安装] 未找到 frontend/node_modules，正在执行 npm install …")
+    cp = run([npm, "install"], cwd=frontend, timeout=900)
+    if cp.returncode != 0:
+        tail = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip().splitlines()
+        raise RuntimeError("npm install 失败\n" + "\n".join(tail[-20:]))
+    log("[完成] 前端依赖已安装。")
 
-def port_in_use(host: str, port: int) -> bool:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(0.4)
-    try:
-        return s.connect_ex((host, port)) == 0
-    except OSError:
-        return False
-    finally:
-        s.close()
-
-
-def service_alive(host: str, port: int) -> bool:
-    """端口上响应的确实是本服务（/api/status 返回 200）。绕过系统代理直连。"""
-    import urllib.error
-    import urllib.request
-
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(f"http://{host}:{port}/api/status", timeout=2.0) as r:
-            return int(getattr(r, "status", r.getcode())) == 200
-    except Exception:
-        return False
-
-
-# ---------------------------------------------------------------------------
-# 主流程
-# ---------------------------------------------------------------------------
 
 def bootstrap() -> bool:
     log("=" * 52)
@@ -296,7 +367,6 @@ def bootstrap() -> bool:
             log("       请手动安装 Python 3.10+（https://www.python.org/downloads/）后重试。")
         return False
 
-    # 数据/文件目录可写
     dir_ok, dir_msg = check_dirs()
     if dir_ok:
         log("[检查] 数据/文件目录可写。")
@@ -305,7 +375,6 @@ def bootstrap() -> bool:
         log("       请检查磁盘权限，或用环境变量 JULIANG_DB / 项目路径指向可写位置后重试。")
         return False
 
-    # pip 依赖
     miss = missing_packages()
     if miss:
         log("[缺失] 依赖包：" + ", ".join(m[0] for m in miss))
@@ -315,7 +384,6 @@ def bootstrap() -> bool:
         if not pip_install(specs):
             log("[错误] 依赖安装失败，请检查网络后重试。")
             return False
-        # 复核
         still = missing_packages()
         if still:
             log("[错误] 安装后仍缺少：" + ", ".join(m[0] for m in still))
@@ -324,7 +392,8 @@ def bootstrap() -> bool:
     else:
         log("[检查] Python 依赖齐全。")
 
-    # Chromium 浏览器（Chrome 优先，Edge 兜底）
+    ensure_node_deps()
+
     chrome = find_chrome()
     if not chrome:
         log("[缺失] 未找到 Chrome / Edge，尝试自动安装 Chrome…")
@@ -334,88 +403,167 @@ def bootstrap() -> bool:
     else:
         log("[警告] 未找到 Chrome / Edge。浏览器相关功能将不可用；")
         log("       请手动安装 Chrome（https://www.google.com/chrome/）后重启本程序。")
-        # 不强制退出：Web 服务本身仍可启动，只是无法取数/上传
 
     log("[检查] 环境就绪。")
     return True
 
 
-def supervise() -> int:
-    """常驻运行 uvicorn：崩溃自动重启，Ctrl+C 停止。"""
-    line()
+# ---------------------------------------------------------------------------
+# 校验：回归测试 + 前端构建
+# ---------------------------------------------------------------------------
+
+def run_validation() -> None:
+    """运行全部回归测试 + 前端生产构建；失败抛异常。"""
+    log("\n[校验] 1/2 回归测试")
+    tests = sorted((ROOT / "scripts").glob("test_*.py"))
+    if not tests:
+        log("      未找到 scripts/test_*.py，跳过测试")
+    for t in tests:
+        log(f"      - {t.name}")
+        cp = run([sys.executable, str(t)], timeout=300)
+        if cp.returncode != 0:
+            tail = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip().splitlines()
+            raise RuntimeError(
+                f"回归测试失败：{t.name}\n" + "\n".join(tail[-20:])
+            )
+    log("      回归测试全部通过")
+
+    log("\n[校验] 2/2 前端生产构建")
+    npm = shutil.which("npm") or shutil.which("npm.cmd")
+    if not npm:
+        raise RuntimeError("未找到 npm，无法构建前端")
+    frontend = ROOT / "frontend"
+    if not (frontend / "node_modules").exists():
+        raise RuntimeError("frontend/node_modules 不存在，请先在 frontend 目录执行 npm install")
+    cp = run([npm, "run", "build"], cwd=frontend, timeout=600)
+    if cp.returncode != 0:
+        tail = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip().splitlines()
+        raise RuntimeError("前端构建失败\n" + "\n".join(tail[-25:]))
+    log("      前端构建通过")
+
+
+def push_if_needed(can_push: bool, note: str) -> None:
+    if not can_push:
+        log(f"\n[git] {note}")
+        return
+    status = git("status", "--porcelain").stdout.strip()
+    branch = git("branch", "--show-current").stdout.strip() or "main"
+    ahead = "0"
+    if git("rev-parse", "--verify", f"origin/{branch}").returncode == 0:
+        ahead = git("rev-list", "--count", f"origin/{branch}..HEAD").stdout.strip() or "0"
+    dirty = bool(status)
+    if not dirty and ahead == "0":
+        log("\n[git] 无改动、无待推送提交")
+        return
+    if dirty:
+        log(f"\n[git] 提交本地改动：\n{status[:1200]}")
+        git("add", "-A", check=True)
+        msg = f"chore: auto sync {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        cp = git("commit", "-m", msg)
+        if cp.returncode != 0:
+            text = (cp.stderr or cp.stdout or "").strip()
+            if "nothing to commit" not in text:
+                raise RuntimeError("git commit 失败：" + text[:800])
+    log(f"[git] 推送到 origin/{branch} …")
+    try:
+        push = git("push", "origin", "HEAD", timeout=90)
+    except subprocess.TimeoutExpired:
+        log("[git] 推送超时（可能未登录 GitHub），请手动执行 git push -u origin main 完成登录授权")
+        return
+    if push.returncode != 0:
+        log("[git] 推送失败（本地服务仍会启动）：请先手动执行一次 git push -u origin main 完成 GitHub 登录授权\n"
+            + (push.stderr or push.stdout).strip()[:800])
+    else:
+        log("[git] 已推送")
+
+
+# ---------------------------------------------------------------------------
+# 启动后端 / 前端
+# ---------------------------------------------------------------------------
+
+def start_backend() -> None:
     if port_in_use(PROBE_HOST, WEB_PORT):
         if service_alive(PROBE_HOST, WEB_PORT):
-            log(f"[提示] 服务已在运行：{app_url()}")
-            log("       无需重复启动，本窗口可直接关闭（或按任意键）。")
-            for u in lan_urls():
-                log(f"[局域网] 其它电脑（Win7）可访问：{u}")
-            open_browser(app_url())
-            return 0
-        log(f"[错误] 端口 {WEB_PORT} 已被其它程序占用（不是本服务）。")
-        log("       请结束占用进程，或设置环境变量 JULIANG_WEB_PORT 换端口后重试。")
-        return 1
-    log(f"[启动] Web 服务 {app_url()}")
-    for u in lan_urls():
-        log(f"[局域网] 其它电脑（Win7）可访问：{u}")
-    if WEB_HOST in ("0.0.0.0", "::", ""):
-        log("[提示] 若其它电脑打不开，请在 Windows 防火墙允许 Python 的“专用网络”入站。")
-    log("[提示] 保持本窗口开启即持续运行；按 Ctrl+C 可停止服务。")
-    line()
+            log(f"\n[后端] 已在运行：{BACKEND_URL}")
+            return
+        raise RuntimeError(f"端口 {WEB_PORT} 已被其它程序占用（不是本项目后端）")
+    log(f"\n[后端] 启动 uvicorn：{BACKEND_URL}")
+    logs = ROOT / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    out = open(logs / "backend_auto.log", "a", encoding="utf-8")
+    cmd = [sys.executable, "-u", "-m", "uvicorn", "app.main:app",
+           "--host", WEB_HOST, "--port", str(WEB_PORT), "--log-level", "warning"]
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    subprocess.Popen(cmd, cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    if not wait_backend(timeout=40):
+        raise RuntimeError(f"后端启动超时，请查看 {logs / 'backend_auto.log'}")
 
-    env = dict(os.environ)
-    env.setdefault("PYTHONUTF8", "1")
-    env.setdefault("PYTHONIOENCODING", "utf-8")
-    child_cmd = [sys.executable, "-m", "uvicorn", "app.main:app",
-                 "--host", WEB_HOST, "--port", str(WEB_PORT)]
 
-    stopping = False
-    browser_opened = False
+def start_frontend() -> None:
+    if port_in_use(FRONTEND_HOST, FRONTEND_PORT):
+        log(f"[前端] 已在运行：{FRONTEND_URL}")
+        return
+    log(f"[前端] 启动 Vite：{FRONTEND_URL}")
+    npm = shutil.which("npm") or shutil.which("npm.cmd")
+    if not npm:
+        raise RuntimeError("未找到 npm，无法启动前端")
+    logs = ROOT / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    out = open(logs / "frontend_auto.log", "a", encoding="utf-8")
+    cmd = [npm, "run", "dev", "--", "--host", FRONTEND_HOST, "--port", str(FRONTEND_PORT)]
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    subprocess.Popen(cmd, cwd=str(ROOT / "frontend"), stdout=out, stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    if not wait_port(FRONTEND_HOST, FRONTEND_PORT, timeout=40):
+        raise RuntimeError(f"前端启动超时，请查看 {logs / 'frontend_auto.log'}")
+
+
+def open_browser(url: str) -> None:
+    if os.environ.get("JULIANG_NO_BROWSER", "0") == "1":
+        log(f"[提示] 已禁用自动打开浏览器：{url}")
+        return
     try:
-        while not stopping:
-            proc = subprocess.Popen(child_cmd, cwd=str(ROOT), env=env)
-            # 首次启动：等服务真正可响应后再打开浏览器（最多等 30s）
-            if not browser_opened:
-                for _ in range(60):
-                    if service_alive(PROBE_HOST, WEB_PORT):
-                        browser_opened = True
-                        open_browser(app_url())
-                        break
-                    if proc.poll() is not None:
-                        break
-                    time.sleep(0.5)
-            try:
-                rc = proc.wait()
-            except KeyboardInterrupt:
-                stopping = True
-                log("\n[停止] 收到中断，正在关闭服务…")
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=10)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                break
-            if stopping:
-                break
-            log(f"\n[警告] 服务进程退出（代码 {rc}），3 秒后自动重启…（Ctrl+C 可停止）")
-            try:
-                time.sleep(3)
-            except KeyboardInterrupt:
-                stopping = True
-                break
-    except KeyboardInterrupt:
-        stopping = True
-    log("[结束] 服务已停止。")
-    return 0
+        import webbrowser
+        if webbrowser.open(url, new=2):
+            log(f"[提示] 已自动打开浏览器：{url}")
+        else:
+            log(f"[提示] 请手动访问：{url}")
+    except Exception as e:  # noqa: BLE001
+        log(f"[提示] 自动打开浏览器失败（{e}），请手动访问：{url}")
 
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
 
 def main() -> int:
-    if not bootstrap():
-        log("\n启动已中止。请处理上述问题后重试。")
+    os.chdir(ROOT)
+    log("=" * 52)
+    log(" 巨量引擎：自动拉取 → 环境自检 → 校验 → 推送 → 启动")
+    log("=" * 52)
+    try:
+        can_push, note = preflight_git()
+        if not bootstrap():
+            log("\n启动已中止。请处理上述问题后重试。")
+            return 1
+        run_validation()
+        push_if_needed(can_push, note)
+        start_backend()
+        start_frontend()
+        log("\n[完成] 服务已就绪：")
+        log(f"       前端：{FRONTEND_URL}")
+        log(f"       后端：{BACKEND_URL}")
+        open_browser(FRONTEND_URL)
+        return 0
+    except Exception as e:  # noqa: BLE001
+        log("\n[中止] " + str(e))
+        log("校验未通过，已阻止推送和启动。")
         return 1
-    return supervise()
 
 
 if __name__ == "__main__":
