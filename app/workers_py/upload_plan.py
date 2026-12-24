@@ -735,8 +735,10 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
                 time.sleep(1.5)
             cur_url = str(getattr(tab, "url", "") or "")
         except Exception as e:  # noqa: BLE001
+            _detail = (str(e).splitlines()[0][:140] if str(e).strip()
+                       else "专用 Chrome 会话不可用或页面未响应")
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                    "message": f"打开 uni-prom 失败：{str(e).splitlines()[0][:160]}"}
+                    "message": f"打开 uni-prom 失败（{type(e).__name__}）：{_detail}"}
         if "/login" in cur_url:
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": "目标 profile 的千川页面跳转到登录页，请先登录千川"}
@@ -1123,7 +1125,9 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, ta
                 time.sleep(1.5)
             cur_url = str(getattr(tab, "url", "") or "")
         except Exception as e:  # noqa: BLE001
-            return _err_rest("failed", f"打开 uni-prom 失败：{str(e).splitlines()[0][:160]}")
+            _detail = (str(e).splitlines()[0][:140] if str(e).strip()
+                       else "专用 Chrome 会话不可用或页面未响应")
+            return _err_rest("failed", f"打开 uni-prom 失败（{type(e).__name__}）：{_detail}")
         if "/login" in cur_url:
             return _err_rest("failed", "目标 profile 的千川页面跳转到登录页，请先登录千川")
 

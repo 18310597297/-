@@ -40,6 +40,20 @@ const FLOW_LABELS = {
 function flowLabel(s) {
   return FLOW_LABELS[String(s || '')] || String(s || '-')
 }
+// 回传失败/异常的具体说明：优先展示后端返回的原因；原因缺失时给出可读提示
+function uploadIssueText(it) {
+  const st = String(it?.status || '')
+  let msg = String(it?.message || '').trim()
+  if (/^打开 uni-prom 失败[:：]?\s*$/.test(msg)) {
+    return '打开千川投放页失败（专用 Chrome 会话可能已断开或页面未加载），请确认专用 Chrome 已打开并保持千川登录后重试回传'
+  }
+  if (!msg) {
+    if (st === 'rejected_spec') msg = '平台判定素材规格不符合千川要求'
+    else if (st === 'failed') msg = '上传未成功（平台未返回具体原因），请重试回传'
+    else msg = '未完成回传'
+  }
+  return msg
+}
 function flowPill(s) {
   const v = String(s || '')
   if (['done', 'complete', 'uploaded', 'verified'].includes(v)) return 'ok'
@@ -235,7 +249,7 @@ onMounted(async () => {
       <StatCard
         label="待回传 / 异常"
         :value="`${stat.pending} / ${stat.rejected + stat.failed}`"
-        hint="待回传数量 / 规格不符与失败"
+        hint="待回传数量 / 规格不符与失败（原因见下方商品行）"
         icon="alert"
         tone="amber"
       />
@@ -315,6 +329,16 @@ onMounted(async () => {
             <div class="cell-sub" style="margin-top: 6px">已传 {{ f.upload?.uploaded || 0 }} · 跳过 {{ f.upload?.skipped || 0 }} · 待传 {{ (f.upload?.pending || 0) + (f.upload?.planned || 0) }}</div>
             <div v-if="(f.upload?.failed || 0) + (f.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
               失败 {{ f.upload?.failed || 0 }} · 规格不符 {{ f.upload?.rejected_spec || 0 }}
+            </div>
+            <div v-if="(f.upload?.issues || []).length" class="fail-explain">
+              <div class="fail-explain-title">失败说明（{{ f.upload.issues.length }} 条）</div>
+              <div
+                v-for="(it, ii) in f.upload.issues"
+                :key="'fi-' + f.product_id + '-' + ii"
+                class="fail-explain-line"
+              >
+                <span class="mono">{{ it.video_id || it.file || '-' }}</span>：{{ uploadIssueText(it) }}
+              </div>
             </div>
           </div>
         </div>
@@ -441,6 +465,12 @@ onMounted(async () => {
         <div class="row between" style="padding: 8px 14px; gap: 10px; flex-wrap: wrap">
           <div class="small muted">
             {{ previewVideo.product?.product_name || '' }} · {{ previewCur?.video_id }} · {{ fmtBytes(previewCur?.file_size) }} · {{ upLabel(previewCur?.upload_status) }}
+            <div
+              v-if="['failed', 'rejected_spec'].includes(String(previewCur?.upload_status || ''))"
+              class="preview-fail-text"
+            >
+              失败原因：{{ uploadIssueText({ status: previewCur?.upload_status, message: previewCur?.upload_message }) }}
+            </div>
           </div>
           <div v-if="previewVideo.videos.length > 1" class="row tight">
             <button class="btn ghost sm" @click="stepPreview(-1)">上一个</button>
@@ -487,6 +517,30 @@ onMounted(async () => {
 .result-row .col-fetch { flex: 0 0 145px; }
 .result-row .col-video { flex: 0 0 200px; }
 .result-row .col-upload { flex: 1; min-width: 200px; }
+/* 回传失败说明：把平台画面上的失败原因直接展示在商品行里 */
+.fail-explain {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.08);
+  color: var(--red);
+  font-size: 12px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+.fail-explain-title {
+  font-weight: 650;
+  margin-bottom: 2px;
+}
+.fail-explain-line + .fail-explain-line {
+  margin-top: 4px;
+}
+.preview-fail-text {
+  margin-top: 6px;
+  color: var(--red);
+  line-height: 1.5;
+}
 .result-line + .result-line { margin-top: 8px; }
 .video-fan {
   position: relative;
