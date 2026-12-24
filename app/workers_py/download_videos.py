@@ -297,6 +297,7 @@ def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
         started_wait = time.time()
         end = started_wait + 14
         login_wall_hits = 0
+        kick_tries = 0
         while time.time() < end:
             time.sleep(0.4)
             try:
@@ -310,11 +311,21 @@ def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
             # 有些视频页直接给完整渐进式 mp4（<video src=...douyinvod.com/...>），无分轨
             if direct_src.lower().startswith(("http://", "https://")):
                 break
+            # 页面可能因无用户手势不自动播放；主动静音 play() 触发 MSE 分轨请求（不依赖登录）
+            if not urls and not direct_src and kick_tries < 3:
+                kick_tries += 1
+                try:
+                    tmp_tab.run_js(
+                        "try{var v=document.querySelector('video');"
+                        "if(v){v.muted=true;var p=v.play();if(p&&p.catch){p.catch(function(){});}}}"
+                        "catch(e){}return true;", timeout=4)
+                except Exception:  # noqa: BLE001
+                    pass
             body_txt = str((info.get("body") or "") if isinstance(info, dict) else "")
             if not urls and not direct_src and any(
                     k in body_txt for k in ("登录后免费畅享", "扫码登录", "登录后即可", "请先登录")):
                 login_wall_hits += 1
-                if login_wall_hits >= 2 and time.time() - started_wait >= 2.0:
+                if login_wall_hits >= 3 and time.time() - started_wait >= 4.0:
                     raise RuntimeError(
                         "抖音页面要求登录，无法从抖音页获取 AIGC 视频地址；"
                         "请在对应下载账号的 Chrome 中登录抖音后重试"
@@ -610,7 +621,12 @@ def download_videos(
     _aigc_tab_box: dict = {"tab": None}
 
     def get_aigc_tab():
-        """取得（必要时新建）任务级复用的抖音兜底标签；不支持时返回 None。"""
+        """取得（必要时新建）任务级复用的抖音兜底标签；不支持时返回 None。
+
+        多账号并行下载时，抖音兜底标签必须建在**当前通道标签所属 profile 的
+        browserContext** 里，否则会落到前台默认 profile（可能是未登录抖音的
+        账号），页面出现登录墙导致 AIGC 兜底失败。
+        """
         cur = _aigc_tab_box.get("tab")
         if cur is not None:
             try:
@@ -618,15 +634,37 @@ def download_videos(
                     return cur
             except Exception:  # noqa: BLE001
                 pass
-        opener = getattr(session, "new_tab", None)
-        if not callable(opener):
-            opener = getattr(getattr(session, "page", None), "new_tab", None)
-        if not callable(opener):
-            return None
-        try:
-            tab_new = opener()
-        except Exception:  # noqa: BLE001
-            return None
+        tab_new = None
+        if tab is not None:
+            try:
+                page_obj = session.page
+                ref_tid = str(getattr(tab, "tab_id", "") or "")
+                ctx_id = ""
+                if ref_tid:
+                    infos = (page_obj.run_cdp("Target.getTargets") or {}).get("targetInfos") or []
+                    for tinfo in infos:
+                        if str(tinfo.get("targetId") or "") == ref_tid:
+                            ctx_id = str(tinfo.get("browserContextId") or "")
+                            break
+                if ctx_id:
+                    created = page_obj.run_cdp(
+                        "Target.createTarget", url="about:blank",
+                        browserContextId=ctx_id) or {}
+                    new_tid = str((created or {}).get("targetId") or "")
+                    if new_tid:
+                        tab_new = page_obj.get_tab(new_tid)
+            except Exception:  # noqa: BLE001
+                tab_new = None
+        if tab_new is None:
+            opener = getattr(session, "new_tab", None)
+            if not callable(opener):
+                opener = getattr(getattr(session, "page", None), "new_tab", None)
+            if not callable(opener):
+                return None
+            try:
+                tab_new = opener()
+            except Exception:  # noqa: BLE001
+                return None
         _aigc_tab_box["tab"] = tab_new
         return tab_new
 
