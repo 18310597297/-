@@ -1044,12 +1044,61 @@ def start_frontend() -> None:
 # 主流程
 # ---------------------------------------------------------------------------
 
+def _detect_windows_system_proxy() -> str:
+    """读取 Windows 系统代理（HKCU Internet Settings），检测不到返回空串。"""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as k:
+            enable, _ = winreg.QueryValueEx(k, "ProxyEnable")
+            if not int(enable or 0):
+                return ""
+            server, _ = winreg.QueryValueEx(k, "ProxyServer")
+            server = str(server or "").strip()
+            if not server:
+                return ""
+            if "=" in server:
+                parts = {}
+                for item in server.split(";"):
+                    if "=" in item:
+                        a, b = item.split("=", 1)
+                        parts[a.strip().lower()] = b.strip()
+                hp = parts.get("https") or parts.get("http") or ""
+            else:
+                hp = server
+            if not hp:
+                return ""
+            if "://" not in hp:
+                hp = "http://" + hp
+            return hp
+    except Exception:
+        return ""
+
+
+def _apply_proxy_env() -> None:
+    """未显式设置代理时自动沿用系统代理，供 git/pip/npm 访问 GitHub 与安装源。"""
+    if any(os.environ.get(k) for k in
+           ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")):
+        return
+    proxy = _detect_windows_system_proxy()
+    if not proxy:
+        return
+    os.environ["HTTPS_PROXY"] = proxy
+    os.environ["HTTP_PROXY"] = proxy
+    os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    os.environ.setdefault("no_proxy", "127.0.0.1,localhost")
+    log(f"[环境] 检测到系统代理：{proxy}，Git/pip/npm 将自动通过代理访问")
+
+
 def main() -> int:
     os.chdir(ROOT)
     log("=" * 52)
     log(" 巨量引擎：环境自检/安装 → 同步代码 → 校验 → 推送 → 启动")
     log("=" * 52)
     try:
+        _apply_proxy_env()
         if not ensure_tools():
             log("\n启动已中止。请处理上述问题后重试。")
             return 1
