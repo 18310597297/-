@@ -4064,9 +4064,16 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             _LOG.info("关闭未使用罗盘标签/窗口 task=%s closed=%d/%d",
                       task_id, len(closed_unused), len(unused_created))
         if not usable:
+            detail = discovery.error or format_discovery(discovery)
+            prep_issues = [
+                f"{p.get('profile')}:{p.get('error') or p.get('action') or '未知'}"
+                for p in (prep or [])
+                if p.get("error") or not p.get("ok")
+            ]
+            if prep_issues:
+                detail += "；标签准备异常：" + "；".join(prep_issues[:6])[:400]
             raise RuntimeError(
-                "没有可用的罗盘下载通道（需各 profile 已登录罗盘且打开罗盘页面）："
-                + (discovery.error or format_discovery(discovery))
+                "没有可用的罗盘下载通道（需各 profile 已登录罗盘且打开罗盘页面）：" + detail
             )
 
         # 每目标剩余量（按子账号×商品累计：只补 target - existing）

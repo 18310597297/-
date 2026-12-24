@@ -330,6 +330,7 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
 
     out: List[dict] = []
     created_any = False
+    created_ids: List[str] = []
     targets_cache = None
     for i, name in enumerate(names, 1):
         info = {"profile": name, "ok": False, "tab_id": "",
@@ -377,11 +378,37 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
                 continue
             info.update(ok=True, tab_id=tid, action="created")
             created_any = True
+            created_ids.append(tid)
         except Exception as e:  # noqa: BLE001
             info["error"] = "准备罗盘标签失败：" + str(e)[:140]
         out.append(info)
-    if created_any and settle > 0:
-        time.sleep(settle)
+    # 等待新建标签真正加载到罗盘域名并 readyState=complete，再做身份识别；
+    # 否则并发打开多个账号时页面还在导航，XHR 识别会失败并被误判为“没有已登录罗盘标签”。
+    if created_any:
+        pending = set(created_ids)
+        load_deadline = time.time() + max(12.0, settle * 4)
+        while pending and time.time() < load_deadline:
+            time.sleep(0.5)
+            for tid in list(pending):
+                try:
+                    tab_wait = page.get_tab(tid)
+                    if tab_wait is None:
+                        pending.discard(tid)
+                        continue
+                    st = str(tab_wait.run_js(
+                        "return (location.href||'') + '|' + document.readyState",
+                        timeout=3) or "")
+                    href, _, ready = st.partition("|")
+                    if ready == "complete" and COMPASS_HOST_MARK in href.lower():
+                        pending.discard(tid)
+                    elif ready == "complete" and href and "about:blank" not in href.lower() \
+                            and COMPASS_HOST_MARK not in href.lower():
+                        # 页面已跳到登录/其它域名，无需继续等；识别阶段会给出未登录原因
+                        pending.discard(tid)
+                except Exception:  # noqa: BLE001
+                    continue
+        if settle > 0:
+            time.sleep(min(settle, 1.5))
     return out
 
 
