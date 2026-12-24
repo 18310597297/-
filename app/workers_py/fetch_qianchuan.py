@@ -268,6 +268,14 @@ def fetch_qianchuan(session, ebpid: str, date: str, out_json: str,
             }
             # 多商品计划：解析全部商品（无多商品字段时只含首商品）
             row["products"] = _extract_products(it, row)
+            # 兼容接口改版：ad_goods_first_id 为空时从商品列表中回填首商品ID/名称
+            if not row["product_id"]:
+                for _p in row["products"]:
+                    if _p.get("product_id"):
+                        row["product_id"] = str(_p["product_id"])
+                        if not row["product_name"]:
+                            row["product_name"] = str(_p.get("product_name") or "")
+                        break
             all_rows.append(row)
 
         if not lst or len(lst) < PAGE_LIMIT:

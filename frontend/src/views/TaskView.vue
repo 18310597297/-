@@ -565,7 +565,10 @@ async function fetchAndCompass() {
   addLog('千川取数执行中…')
   let j = await waitJob('千川取数')
   addLog(`千川取数完成：${j.message || '无消息'}`)
-  if (!products.value.length) throw new Error('千川取数未返回商品，请检查账号登录态')
+  if (!products.value.length) {
+    const why = j?.message || ''
+    throw new Error(why ? `千川取数未返回有单商品：${why}` : '千川取数未返回商品，请确认所选日期有出单计划')
+  }
   if (!compassCards.value.length) {
     auto.step = 'compass'
     addLog('罗盘商品卡执行中…')

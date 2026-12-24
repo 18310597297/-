@@ -563,7 +563,10 @@ async function startPipeline() {
       }
     } else {
       j = await waitJob('千川取数')
-      if (!(detail.value?.products || []).length) throw new Error('千川取数未返回商品，请检查账号登录态')
+      if (!(detail.value?.products || []).length) {
+        const why = j?.message || detail.value?.message || ''
+        throw new Error(why ? `千川取数未返回有单商品：${why}` : '千川取数未返回商品，请确认所选日期有出单计划')
+      }
       if (!(detail.value?.compass_cards || []).length) {
         pipeline.message = '正在获取罗盘商品卡…'
         await jpost(`/api/tasks/${pipeline.taskId}/compass`, { account: compassAccount.value || null })

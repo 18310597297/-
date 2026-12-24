@@ -2733,6 +2733,13 @@ def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> No
             if int(((account_scan.get(str(a.get("advertiser_id") or "")) or {}).get("with_orders") or 0)) > 0
         )
         coverage = f"；有单子账号 {ordered_accs} 个，商品ID {uniq} 个"
+        if uniq == 0:
+            if plan_rows:
+                coverage += (f"；接口返回 {len(plan_rows)} 条计划但整体成交订单均为 0"
+                             "（请确认所选日期有出单，或该账号使用全域推广计划）")
+            else:
+                coverage += (f"；接口未返回任何计划（已枚举 {len(org_accounts)} 个子账号，"
+                             "请确认所选日期有数据/账号有全域推广计划或登录的是正确账号）")
         # 每个子账号的商品ID清单（各户商品集合不同，落盘便于核对/按户追溯）
         by_acc: Dict[str, dict] = {}
         for d in details:
