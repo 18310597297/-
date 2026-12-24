@@ -1483,30 +1483,65 @@ def api_instance_launch(name: str):
 
 @app.get("/api/login-check")
 def api_login_check(account: Optional[str] = None):
-    """检测指定 profile 在 DrissionPage 会话里千川、罗盘是否都已登录（起浏览器真访问，准确）。"""
-    from .workers_py.check_login import check_login
+    """检测指定 profile 的千川、罗盘登录态（真实切换到该 profile 访问校验）。
+
+    同时把真实检测结果 + cookie 快速探测结果合并回写 login_check_*.json，
+    保证账号卡片「实时检测」后立即刷新到最新状态。
+    """
+    from .workers_py.check_login import check_login, probe_login
     from . import chrome_profiles as profiles
     account = account or (profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
     if not profiles.profile_exists(account):
         raise HTTPException(404, f"账号 {account} 不存在")
     out_json = str((config.DATA_DIR / f"login_check_{account}.json").resolve())
+    if not _BROWSER_BUSY.acquire(timeout=25):
+        raise HTTPException(409, "浏览器正被其它任务占用，请等待任务完成后再点实时检测")
     try:
-        session = _get_session(account)
-        with _BROWSER_BUSY:
-            ebpid = _ebpid_for(session)
-            detail = check_login(session, ebpid, out_json)
-            # 动态识别罗盘登录主体（店铺），供额度归属使用
-            try:
-                from .browser.compass_identity import resolve_compass_identity, save_identity
-                ident = resolve_compass_identity(session, force=True)
-                save_identity(account, ident)
-                detail["identity"] = ident
-            except Exception:
-                pass
+        from .browser.session_factory import switch_to_profile
+        # 先确保工作标签真正切到目标 profile（require_identity=False：仅检测登录，不要求罗盘已登录）
+        session = switch_to_profile(account, require_identity=False)
+        ebpid = _ebpid_for(session)
+        try:
+            probe = probe_login(session)
+        except Exception:  # noqa: BLE001
+            probe = {}
+        detail = check_login(session, ebpid, out_json) or {}
+        # API 校验失败但 cookie 明确检测到登录时兜底（避免接口/页面改版导致误报未登录）
+        qc = detail.get("qianchuan") or {}
+        if not qc.get("ok") and bool(probe.get("qianchuan")):
+            detail["qianchuan"] = {"ok": True, "user": str(qc.get("user") or ""),
+                                   "source": "cookie"}
+        cp = detail.get("compass") or {}
+        if not cp.get("ok") and bool(probe.get("compass")):
+            detail["compass"] = {"ok": True, "source": "cookie"}
+        # 动态识别罗盘登录主体（店铺），供额度归属与下载使用
+        try:
+            from .browser.compass_identity import resolve_compass_identity, save_identity
+            ident = resolve_compass_identity(session, force=True)
+            save_identity(account, ident)
+            detail["identity"] = ident
+            if ident.get("ok"):
+                detail["compass"] = detail.get("compass") or {}
+                detail["compass"]["ok"] = True
+        except Exception:  # noqa: BLE001
+            pass
+        detail["checkedAt"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.") + \
+            f"{datetime.utcnow().microsecond // 1000:03d}Z"
+        try:
+            Path(out_json).write_text(json.dumps(detail, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
         ok = bool(detail.get("qianchuan", {}).get("ok") and detail.get("compass", {}).get("ok"))
         return {"ok": ok, "account": account, **detail}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, "登录检测失败：" + str(e).splitlines()[0][:200])
+    finally:
+        try:
+            _BROWSER_BUSY.release()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 @app.get("/api/env/verify")

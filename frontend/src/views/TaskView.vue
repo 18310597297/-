@@ -950,7 +950,7 @@ onBeforeUnmount(() => {
             <select :value="form.account" :disabled="!mainAccountOptions.length" @change="onAccountChange">
               <option v-if="!mainAccountOptions.length" value="">请先到「账号分配」设置巨量账号</option>
               <option v-for="a in mainAccountOptions" :key="a.account || a.name" :value="a.account || a.name">
-                {{ a.account_kind_label ? `[${a.account_kind_label}] ` : '' }}{{ a.account || a.name }}{{ a.shop_name ? ` · ${a.shop_name}` : '' }}
+                {{ a.account_kind_label ? `[${a.account_kind_label}] ` : '' }}{{ a.display_name || a.account || a.name }}{{ a.shop_name ? ` · ${a.shop_name}` : '' }}
               </option>
             </select>
           </div>
@@ -1091,7 +1091,7 @@ onBeforeUnmount(() => {
                 <select v-model="download.account">
                   <option value="">自动：优先罗盘账号并自动切换</option>
                   <option v-for="a in compassAccountOptions" :key="'dl-' + (a.account || a.name)" :value="a.account || a.name">
-                    {{ a.account_kind_label ? `[${a.account_kind_label}] ` : '' }}{{ a.account || a.name }}{{ a.shop_name ? ` · ${a.shop_name}` : '' }}
+                    {{ a.account_kind_label ? `[${a.account_kind_label}] ` : '' }}{{ a.display_name || a.account || a.name }}{{ a.shop_name ? ` · ${a.shop_name}` : '' }}
                   </option>
                 </select>
               </div>

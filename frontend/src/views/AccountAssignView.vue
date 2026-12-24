@@ -19,6 +19,8 @@ const shortcutPath = ref('')
 let timer = null
 
 const accName = (a) => a?.account || a?.name || ''
+// 展示名：优先 Chrome 里改过的用户名（display_name），目录名仅作内部唯一键
+const accLabel = (a) => a?.display_name || a?.account || a?.name || ''
 const kindOf = (a) => a.account_class || 'unassigned'
 const unassignedAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'unassigned'))
 const mainAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'qianchuan'))
@@ -177,9 +179,11 @@ async function classify(name, cls) {
   msg.value = ''
   try {
     await jpost('/api/account-classes', { account: name, account_class: cls === 'unassigned' ? '' : cls })
+    const a = accounts.value.find((x) => accName(x) === name)
+    const label = accLabel(a || { account: name })
     msg.value = cls === 'unassigned'
-      ? `${name} 已移回「待分配」`
-      : `${name} 已设为「${cls === 'qianchuan' ? '巨量' : '罗盘'}」`
+      ? `${label} 已移回「待分配」`
+      : `${label} 已设为「${cls === 'qianchuan' ? '巨量' : '罗盘'}」`
     await load()
   } catch (e) {
     err.value = e.message
@@ -194,7 +198,8 @@ async function launch(name) {
   msg.value = ''
   try {
     await jpost(`/api/accounts/${encodeURIComponent(name)}/launch`, {})
-    msg.value = `已启动 Chrome：${name}，请在弹出的窗口登录千川 / 罗盘`
+    const a = accounts.value.find((x) => accName(x) === name)
+    msg.value = `已启动 Chrome：${accLabel(a || { account: name })}，请在弹出的窗口登录千川 / 罗盘`
   } catch (e) {
     err.value = e.message
   } finally {
@@ -211,7 +216,9 @@ async function loginStatus(name) {
     const r = await jget(`/api/login-check?account=${encodeURIComponent(name)}`)
     loginState.value = { ...loginState.value, [name]: r }
     const shop = r.identity?.shop_name || r.identity?.shop_id || ''
-    msg.value = `${name}：千川 ${r.qianchuan?.ok ? `已登录（${r.qianchuan.user || '-'}）` : '未登录'}；罗盘 ${r.compass?.ok ? `已登录${shop ? `（${shop}）` : ''}` : '未登录'}`
+    const a = accounts.value.find((x) => accName(x) === name)
+    const label = accLabel(a || { account: name })
+    msg.value = `${label}：千川 ${r.qianchuan?.ok ? `已登录（${r.qianchuan.user || '-'}）` : '未登录'}；罗盘 ${r.compass?.ok ? `已登录${shop ? `（${shop}）` : ''}` : '未登录'}`
     await load()
   } catch (e) {
     err.value = e.message
@@ -358,8 +365,8 @@ onBeforeUnmount(() => {
           <div v-for="a in unassignedAccounts" :key="'ua-' + accName(a)" class="assign-card">
             <div class="row between" style="align-items: flex-start">
               <div>
-                <div class="cell-strong">{{ accName(a) }}</div>
-                <div class="cell-sub">Profile：{{ accName(a) }}</div>
+                <div class="cell-strong">{{ accLabel(a) }}</div>
+                <div class="cell-sub">{{ accLabel(a) !== accName(a) ? `目录：${accName(a)}` : `Profile：${accName(a)}` }}</div>
               </div>
               <span class="pill warn">待分配</span>
             </div>
@@ -415,8 +422,8 @@ onBeforeUnmount(() => {
           <div v-for="a in mainAccounts" :key="'qc-' + accName(a)" class="assign-card">
             <div class="row between" style="align-items: flex-start">
               <div>
-                <div class="cell-strong">{{ accName(a) }}</div>
-                <div class="cell-sub">千川用户：{{ a.qianchuan_user || '-' }}</div>
+                <div class="cell-strong">{{ accLabel(a) }}</div>
+                <div class="cell-sub">{{ accLabel(a) !== accName(a) ? `目录：${accName(a)} · ` : '' }}千川用户：{{ a.qianchuan_user || '-' }}</div>
               </div>
               <span class="pill info">巨量</span>
             </div>
@@ -476,7 +483,7 @@ onBeforeUnmount(() => {
             <div class="row between" style="align-items: flex-start">
               <div>
                 <div class="cell-strong">{{ shopLabel(a) || '未识别店铺' }}</div>
-                <div class="cell-sub mono">{{ accName(a) }}</div>
+                <div class="cell-sub mono">{{ accLabel(a) }}{{ accLabel(a) !== accName(a) ? `（${accName(a)}）` : '' }}</div>
               </div>
               <span class="pill" :class="a.compass_logged_in ? 'ok' : 'warn'">{{ a.compass_logged_in ? '已登录' : '未登录' }}</span>
             </div>

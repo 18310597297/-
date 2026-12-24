@@ -814,7 +814,7 @@ onBeforeUnmount(() => {
             <select v-model="runAccount" :disabled="!mainAccounts.length || pipeline.running">
               <option v-if="!mainAccounts.length" value="">请先在上方把主账号设为「巨量」</option>
               <option v-for="a in mainAccounts" :key="'run-' + accName(a)" :value="accName(a)">
-                {{ accName(a) }}{{ a.qianchuan_user ? ' · ' + a.qianchuan_user : '' }}{{ a.qianchuan_logged_in ? '' : '（未登录）' }}
+                {{ a.display_name || accName(a) }}{{ a.qianchuan_user ? ' · ' + a.qianchuan_user : '' }}{{ a.qianchuan_logged_in ? '' : '（未登录）' }}
               </option>
             </select>
           </div>
