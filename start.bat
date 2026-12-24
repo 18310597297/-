@@ -297,6 +297,31 @@ def git(*args: str, check: bool = False, timeout: int = 120) -> subprocess.Compl
     return cp
 
 
+def git_fetch_retry(timeout: int = 120, attempts: int = 3) -> subprocess.CompletedProcess:
+    """访问 GitHub 失败/连接被重置时自动重试；第二轮起改用 HTTP/1.1 兼容不稳定网络。"""
+    last = subprocess.CompletedProcess(["git", "fetch"], 1, "", "fetch failed")
+    for i in range(1, attempts + 1):
+        try:
+            cp = git("fetch", "origin", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            cp = subprocess.CompletedProcess(["git", "fetch"], 1, "", "连接 GitHub 超时")
+        if cp.returncode == 0:
+            return cp
+        last = cp
+        if i < attempts:
+            msg = ((cp.stderr or cp.stdout or "").strip().splitlines() or [""])[-1][:140]
+            log(f"[git] 连接 GitHub 失败（{msg}），第 {i}/{attempts} 次重试…")
+            time.sleep(2 * i)
+            try:
+                cp2 = git("-c", "http.version=HTTP/1.1", "fetch", "origin", timeout=timeout)
+            except subprocess.TimeoutExpired:
+                cp2 = subprocess.CompletedProcess(["git", "fetch"], 1, "", "连接 GitHub 超时")
+            if cp2.returncode == 0:
+                return cp2
+            last = cp2
+    return last
+
+
 def port_in_use(host: str, port: int) -> bool:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(0.5)
@@ -398,13 +423,12 @@ def ensure_repo() -> tuple[bool, str]:
         git("remote", "add", "origin", REPO_URL)
     elif cur_url != REPO_URL:
         git("remote", "set-url", "origin", REPO_URL)
-    try:
-        fetch = git("fetch", "origin", timeout=180)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("从 GitHub 拉取代码超时，请检查网络后重试。")
+    fetch = git_fetch_retry(timeout=180, attempts=3)
     if fetch.returncode != 0:
         err = (fetch.stderr or fetch.stdout or "").strip()[:600]
-        raise RuntimeError("从 GitHub 拉取代码失败（首次使用需完成 GitHub 登录授权）：\n" + err)
+        raise RuntimeError(
+            "从 GitHub 拉取代码失败（可能网络连接被重置/超时；若开启了代理请设置 HTTPS_PROXY 后重试；"
+            "首次访问私有仓库需完成 GitHub 登录授权）：\n" + err)
     branch = "main"
     checkout = git("checkout", "-f", "-B", branch, f"origin/{branch}")
     if checkout.returncode != 0:
@@ -446,10 +470,7 @@ def preflight_git() -> tuple[bool, str]:
     branch = git("branch", "--show-current").stdout.strip() or "main"
     remote_ref = f"origin/{branch}"
     log(f"[git] 校验远端代码：origin / {branch}")
-    try:
-        fetch = git("fetch", "origin", timeout=30)
-    except subprocess.TimeoutExpired:
-        return False, "访问 GitHub 超时（可能未登录或网络不通），跳过远端拉取/校验/推送"
+    fetch = git_fetch_retry(timeout=60, attempts=3)
     if fetch.returncode != 0:
         err = (fetch.stderr or fetch.stdout or "").strip()[:500]
         return False, ("无法访问远端（可能未登录 GitHub、仓库地址有误或无权限），"
@@ -949,13 +970,25 @@ def push_if_needed(can_push: bool, note: str) -> None:
             if "nothing to commit" not in text:
                 raise RuntimeError("git commit 失败：" + text[:800])
     log(f"[git] 推送到 origin/{branch} …")
-    try:
-        push = git("push", "origin", "HEAD", timeout=90)
-    except subprocess.TimeoutExpired:
-        log("[git] 推送超时（可能未登录 GitHub），请手动执行 git push -u origin main 完成登录授权")
-        return
+    push = subprocess.CompletedProcess(["git", "push"], 1, "", "push failed")
+    for i in range(1, 4):
+        try:
+            push = git("push", "origin", "HEAD", timeout=90)
+        except subprocess.TimeoutExpired:
+            push = subprocess.CompletedProcess(["git", "push"], 1, "", "连接 GitHub 超时")
+        if push.returncode == 0:
+            break
+        if i < 3:
+            log(f"[git] 推送失败，第 {i}/3 次重试…")
+            time.sleep(3 * i)
+            try:
+                push = git("-c", "http.version=HTTP/1.1", "push", "origin", "HEAD", timeout=90)
+            except subprocess.TimeoutExpired:
+                push = subprocess.CompletedProcess(["git", "push"], 1, "", "连接 GitHub 超时")
+            if push.returncode == 0:
+                break
     if push.returncode != 0:
-        log("[git] 推送失败（本地服务仍会启动）：请先手动执行一次 git push -u origin main 完成 GitHub 登录授权\n"
+        log("[git] 推送失败（本地服务仍会启动）：请检查网络/代理，或手动执行 git push -u origin main 完成 GitHub 登录授权\n"
             + (push.stderr or push.stdout).strip()[:800])
     else:
         log("[git] 已推送")
