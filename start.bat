@@ -87,7 +87,46 @@ start /wait "" "%~dp0vc_redist.x64.exe" /install /quiet /norestart
 :ucrt_done
 echo.
 
-REM ---------- 2) delegate to Python: dependency/Chrome check + resident service ----------
+REM ---------- 2) bootstrap project code if this folder only contains the launcher ----------
+if not exist "%~dp0scripts\start_service.py" (
+  where git >nul 2>nul
+  if errorlevel 1 (
+    echo [error] Project code is missing and git is not installed.
+    echo         Install Git for Windows first: https://git-scm.com/download/win
+    echo.
+    pause
+    exit /b 1
+  )
+  if not defined JULIANG_REPO_URL set "JULIANG_REPO_URL=https://github.com/18310597297/-.git"
+  echo [env] Project code not found in this folder; downloading from GitHub ...
+  echo       %JULIANG_REPO_URL%
+  git init
+  git remote add origin "%JULIANG_REPO_URL%" >nul 2>nul
+  git fetch origin
+  if errorlevel 1 (
+    echo [error] git fetch failed. Check network / GitHub login and try again.
+    echo.
+    pause
+    exit /b 1
+  )
+  git checkout -f -B main origin/main
+  if errorlevel 1 (
+    echo [error] git checkout failed.
+    echo.
+    pause
+    exit /b 1
+  )
+  if not exist "%~dp0scripts\start_service.py" (
+    echo [error] Download finished but scripts\start_service.py is still missing.
+    echo.
+    pause
+    exit /b 1
+  )
+  echo [env] Project code downloaded.
+  echo.
+)
+
+REM ---------- 3) delegate to Python: dependency/Chrome check + resident service ----------
 "%PY%" -I scripts\start_service.py
 set "RC=%ERRORLEVEL%"
 

@@ -1,6 +1,6 @@
 """一键启动（唯一入口脚本，由 start.bat 调用）：
 
-1. Git 自动同步：fetch 远端；本地落后且工作区干净时自动 pull --ff-only；
+1. Git 自动同步：空目录自动从 GitHub 拉取项目代码；fetch 远端；本地落后且工作区干净时自动 pull --ff-only；
 2. 环境自检：Python、pip 依赖、Node/npm、数据目录、Chrome，缺失时自动安装；
 3. 校验：前端生产构建，失败则不提交/不推送/不启动；
 4. 推送：校验通过后，有改动或未推送提交则自动 commit + push 到 GitHub；
@@ -33,6 +33,8 @@ FRONTEND_HOST = "127.0.0.1"
 FRONTEND_PORT = int(os.environ.get("JULIANG_FRONTEND_PORT", "5273"))
 FRONTEND_URL = f"http://{FRONTEND_HOST}:{FRONTEND_PORT}/vue/#/"
 BACKEND_URL = f"http://{PROBE_HOST}:{WEB_PORT}"
+# 当前目录还没有项目代码时，从这个仓库自动拉取
+REPO_URL = os.environ.get("JULIANG_REPO_URL", "https://github.com/18310597297/-.git")
 
 # (import 名, 安装名) —— 运行必需的第三方包；Py3.8 使用兼容旧版本
 if sys.version_info < (3, 9):
@@ -178,17 +180,56 @@ def wait_backend(timeout: int = 40) -> bool:
 # Git：自动拉取 → 校验 → 自动推送
 # ---------------------------------------------------------------------------
 
+def ensure_repo() -> tuple[bool, str]:
+    """当前目录还没有项目代码时，自动从 GitHub 拉取到当前目录。
+
+    返回 (is_repo, note)：
+    - 已是本目录的 Git 仓库 → (True, "")；
+    - 已有项目代码但不是 Git 仓库 → (False, 说明)；
+    - 只有启动脚本的空目录 → 自动 init + fetch + checkout 拉取；失败抛异常中止。
+    """
+    if not shutil.which("git"):
+        return False, "未找到 git 命令，跳过远端拉取/校验/推送"
+    top = git("rev-parse", "--show-toplevel")
+    if top.returncode == 0:
+        root_norm = os.path.normcase(str(ROOT))
+        top_norm = os.path.normcase(str(Path(top.stdout.strip()).resolve()))
+        if top_norm == root_norm:
+            return True, ""
+    if (ROOT / "app" / "main.py").exists():
+        return False, "当前目录是本地项目代码（非 Git 仓库），跳过远端拉取/校验/推送"
+    if not REPO_URL:
+        return False, "未配置仓库地址，跳过自动拉取代码"
+
+    log(f"[git] 当前目录尚无项目代码，自动从 GitHub 拉取：{REPO_URL}")
+    init = git("init")
+    if init.returncode != 0:
+        raise RuntimeError("git init 失败：" + (init.stderr or init.stdout or "").strip()[:400])
+    git("remote", "add", "origin", REPO_URL)
+    try:
+        fetch = git("fetch", "origin", timeout=180)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("从 GitHub 拉取代码超时，请检查网络后重试。")
+    if fetch.returncode != 0:
+        err = (fetch.stderr or fetch.stdout or "").strip()[:600]
+        raise RuntimeError("从 GitHub 拉取代码失败（首次使用需完成 GitHub 登录授权）：\n" + err)
+    checkout = git("checkout", "-f", "-B", "main", "origin/main")
+    if checkout.returncode != 0:
+        err = (checkout.stderr or checkout.stdout or "").strip()[:600]
+        raise RuntimeError("检出项目代码失败：\n" + err)
+    log("[git] 项目代码已拉取到当前目录")
+    return True, ""
+
+
 def preflight_git() -> tuple[bool, str]:
     """校验 Git 与远端同步情况；本地落后时自动 pull --ff-only。
 
     返回 (can_push, note)。无远端/访问远端失败时返回 False（仅本地校验启动）；
     分叉、有未提交改动无法拉取等情况直接抛出异常中止。
     """
-    if not shutil.which("git"):
-        return False, "未找到 git 命令，跳过远端拉取/校验/推送"
-    cp = git("rev-parse", "--is-inside-work-tree")
-    if cp.returncode != 0 or cp.stdout.strip() != "true":
-        return False, "当前目录不是 Git 仓库，跳过远端拉取/校验/推送"
+    is_repo, note = ensure_repo()
+    if not is_repo:
+        return False, note
 
     remotes = [x.strip() for x in git("remote").stdout.splitlines() if x.strip()]
     if "origin" not in remotes:
