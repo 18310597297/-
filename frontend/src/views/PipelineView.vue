@@ -531,7 +531,7 @@ async function waitJob(label) {
   throw new Error(`${label}等待超时`)
 }
 
-// 一键开始：检查账号 → 取数（含商品卡）→ 下载视频 → 停下等待确认回传
+// 一键开始：检查账号 → 千川取数 → 短视频榜搜索商品ID并下载 → 停下等待确认回传
 async function startPipeline() {
   if (pipeline.running) return
   if (!runAccount.value) {
@@ -554,7 +554,7 @@ async function startPipeline() {
   try {
     await verifyEnv(runAccount.value)
 
-    // 1. 取数（千川商品 + 罗盘商品卡）
+    // 1. 千川取数（拿到全部子账号的有单商品 ID；不再阻塞在罗盘商品卡取数）
     pipeline.stage = 'fetch'
     pipeline.steps.fetch = 'running'
     pipeline.message = '正在取数…'
@@ -570,29 +570,19 @@ async function startPipeline() {
       pipeline.message = '当天已有处理记录，正在复用已有任务（已处理数据不会二次处理）…'
       await refreshResult()
       if (!(detail.value?.products || []).length) throw new Error('复用任务缺少取数结果，请稍后重试')
-      if (!(detail.value?.compass_cards || []).length) {
-        pipeline.message = '正在获取罗盘商品卡…'
-        await jpost(`/api/tasks/${pipeline.taskId}/compass`, { account: compassAccount.value || null })
-        j = await waitJob('罗盘商品卡')
-      }
     } else {
       j = await waitJob('千川取数')
       if (!(detail.value?.products || []).length) {
         const why = j?.message || detail.value?.message || ''
         throw new Error(why ? `千川取数未返回有单商品：${why}` : '千川取数未返回商品，请确认所选日期有出单计划')
       }
-      if (!(detail.value?.compass_cards || []).length) {
-        pipeline.message = '正在获取罗盘商品卡…'
-        await jpost(`/api/tasks/${pipeline.taskId}/compass`, { account: compassAccount.value || null })
-        j = await waitJob('罗盘商品卡')
-      }
     }
     pipeline.steps.fetch = 'done'
 
-    // 2. 下载视频（罗盘账号自动轮换）
+    // 2. 下载视频：罗盘「短视频榜」按商品ID搜索并下载（罗盘账号自动轮换）
     pipeline.stage = 'download'
     pipeline.steps.download = 'running'
-    pipeline.message = '正在下载视频…'
+    pipeline.message = '正在短视频榜按商品ID搜索并下载视频…'
     await jpost(`/api/tasks/${pipeline.taskId}/download`, {
       account: compassAccount.value || null,
       date_from: runDate.value,
