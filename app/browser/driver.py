@@ -75,7 +75,13 @@ def _default_port() -> int:
 
 
 def _default_browser_path() -> str:
-    return str(getattr(config, "DP_BROWSER_PATH", _DEFAULT_CHROME))
+    p = getattr(config, "DP_BROWSER_PATH", "")
+    if p:
+        return str(p)
+    try:
+        return str(config._detect_browser_path())
+    except Exception:  # noqa: BLE001
+        return _DEFAULT_CHROME
 
 
 def _port_in_use(port: int, host: str | None = None) -> bool:

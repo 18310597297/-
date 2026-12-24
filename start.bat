@@ -163,13 +163,50 @@ else:
         ("websocket", "websocket-client>=1.7"),
     ]
 
-CHROME_CANDIDATES = [
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-]
+def _browser_candidates() -> list[str]:
+    """按环境变量动态拼装浏览器常见安装路径（不写死盘符/安装位置）。"""
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pfx86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
+    out = [
+        os.path.join(pf, r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(pfx86, r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(local, r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(local, r"Google\Chrome\Beta\Application\chrome.exe"),
+        os.path.join(pfx86, r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(local, r"Microsoft\Edge\Application\msedge.exe"),
+    ]
+    for name in ("chrome", "chrome.exe", "msedge", "msedge.exe",
+                 "chromium", "chromium.exe"):
+        w = shutil.which(name)
+        if w:
+            out.append(w)
+    return out
+
+
+def _registry_browser() -> str:
+    """从 Windows 注册表 App Paths 动态查找浏览器（安装路径不固定）。"""
+    try:
+        import winreg
+    except Exception:  # noqa: BLE001
+        return ""
+    bases = (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+    )
+    for exe in ("chrome.exe", "msedge.exe", "chromium.exe"):
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for base in bases:
+                try:
+                    with winreg.OpenKey(root, rf"{base}\{exe}") as k:
+                        val, _ = winreg.QueryValueEx(k, "")
+                except OSError:
+                    continue
+                p = str(val or "").strip().strip('"')
+                if p and Path(p).exists():
+                    return p
+    return ""
 
 
 def log(msg: str = "") -> None:
@@ -548,14 +585,18 @@ def missing_packages() -> list[tuple[str, str]]:
 
 
 def find_chrome() -> str | None:
+    """动态探测本机浏览器：配置/JULIANG_DP_BROWSER → 注册表 → PATH/常见目录。"""
     try:
         from app import config  # type: ignore
         p = str(config.DP_BROWSER_PATH)
-        if Path(p).exists():
+        if p and Path(p).exists():
             return p
     except Exception:
         pass
-    for p in CHROME_CANDIDATES:
+    reg = _registry_browser()
+    if reg:
+        return reg
+    for p in _browser_candidates():
         if p and Path(p).exists():
             return p
     return None

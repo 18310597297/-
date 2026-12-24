@@ -49,7 +49,7 @@ def _running_chrome_user_data_dir(port: int | None = None) -> Path | None:
     found = None
     try:
         cmd = (
-            "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" "
+            "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" "
             "| Select-Object -ExpandProperty CommandLine"
         )
         out = subprocess.run(

@@ -215,7 +215,7 @@ def _chrome_cmdline_9223() -> str:
         import subprocess
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
-             "Get-CimInstance Win32_Process -Filter \"name='chrome.exe'\" | "
+             "Get-CimInstance Win32_Process -Filter \"name='chrome.exe' OR name='msedge.exe'\" | "
              f"Where-Object {{ $_.CommandLine -match 'remote-debugging-port={config.CHROME_PORT}' "
              "-and $_.CommandLine -notmatch '--type=' } | "
              "Select-Object -ExpandProperty CommandLine -First 1"],

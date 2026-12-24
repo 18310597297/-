@@ -1,6 +1,7 @@
 """全局配置。所有路径基于项目根目录，可用环境变量覆盖。"""
 import json
 import os
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,21 +124,59 @@ COMPASS_QUOTA_PROBE_URL = os.environ.get(
 DP_PROFILE_DIR = os.environ.get("JULIANG_DP_PROFILE", str(DATA_DIR / "dp_profile"))
 
 
-def _detect_browser_path() -> str:
-    """优先 Chrome；没有 Chrome 时退回 Windows 自带的 Edge（同为 Chromium）。
+def _registry_browser_path() -> str:
+    """从 Windows 注册表 App Paths 动态查找浏览器路径（安装位置不固定）。"""
+    try:
+        import winreg
+    except Exception:  # noqa: BLE001 - 非 Windows 环境
+        return ""
+    bases = (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+    )
+    for exe in ("chrome.exe", "msedge.exe", "chromium.exe"):
+        for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for base in bases:
+                try:
+                    with winreg.OpenKey(root, rf"{base}\{exe}") as k:
+                        val, _ = winreg.QueryValueEx(k, "")
+                except OSError:
+                    continue
+                p = str(val or "").strip().strip('"')
+                if p and Path(p).exists():
+                    return p
+    return ""
 
-    目标机可能完全没有编程环境、也未装 Chrome；Edge 在 Win10/11 默认存在，
-    DrissionPage 可以直接驱动它，避免启动后再联网装浏览器。
+
+def _detect_browser_path() -> str:
+    """动态探测浏览器：优先 Chrome，其次 Edge/Chromium（同为 Chromium 内核）。
+
+    不写死安装路径：环境变量 → 注册表 App Paths → PATH → 常见安装目录（按
+    ProgramFiles/LOCALAPPDATA 环境变量拼装）。目标机可能没有 Chrome，Edge 在
+    Win10/11 默认存在，DrissionPage 可直接驱动它。
     """
     env = os.environ.get("JULIANG_DP_BROWSER")
     if env:
         return env
+    reg = _registry_browser_path()
+    if reg:
+        return reg
+    for name in ("chrome", "chrome.exe", "msedge", "msedge.exe",
+                 "chromium", "chromium.exe"):
+        w = shutil.which(name)
+        if w:
+            return w
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pfx86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
     cands = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        os.path.join(pf, r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(pfx86, r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(local, r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(local, r"Google\Chrome\Beta\Application\chrome.exe"),
+        os.path.join(pfx86, r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
+        os.path.join(local, r"Microsoft\Edge\Application\msedge.exe"),
     ]
     for p in cands:
         if p and Path(p).exists():
