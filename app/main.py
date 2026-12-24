@@ -5756,12 +5756,17 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
         except Exception:
             pass
         padv: Dict[str, set] = {}
+        padv_meta: Dict[Tuple[str, str], dict] = {}
         try:
             for p in storage.list_product_advertisers(tid):
                 pid = str(p.get("product_id") or "")
                 adv = str(p.get("advertiser_id") or "")
                 if pid and adv:
                     padv.setdefault(pid, set()).add(adv)
+                    padv_meta[(pid, adv)] = {
+                        "account": str(p.get("account") or ""),
+                        "advertiser_name": str(p.get("advertiser_name") or ""),
+                    }
         except Exception:
             pass
         if not padv:
@@ -5777,19 +5782,32 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
         old_rows = storage.list_videos(tid)
         norm_rows: List[dict] = []
         known_files = set()
+        meta_changed = False
         for v in old_rows:
             fp = str(v.get("file_path") or "")
             if fp:
                 known_files.add(os.path.normcase(os.path.abspath(fp)))
+            _pid_e = str(v.get("product_id") or "")
+            _adv_e = str(v.get("advertiser_id") or "")
+            _acc_e = str(v.get("account") or "")
+            _name_e = str(v.get("advertiser_name") or "")
+            if _adv_e and (not _acc_e or not _name_e):
+                _meta_e = padv_meta.get((_pid_e, _adv_e)) or {}
+                if not _acc_e and _meta_e.get("account"):
+                    _acc_e = str(_meta_e.get("account") or "")
+                    meta_changed = True
+                if not _name_e and _meta_e.get("advertiser_name"):
+                    _name_e = str(_meta_e.get("advertiser_name") or "")
+                    meta_changed = True
             norm_rows.append({
                 "product_id": v.get("product_id", ""), "video_id": v.get("video_id", ""),
                 "author": v.get("author", ""), "file": fp,
                 "size": int(v.get("file_size") or 0),
                 "remaining_after": v.get("remaining_after"),
                 "watch_cnt": v.get("watch_cnt"), "duration": v.get("duration"),
-                "account": v.get("account", ""), "shop_id": v.get("shop_id", ""),
-                "ref": v.get("video_ref", ""), "advertiser_id": v.get("advertiser_id", ""),
-                "advertiser_name": v.get("advertiser_name", ""),
+                "account": _acc_e, "shop_id": v.get("shop_id", ""),
+                "ref": v.get("video_ref", ""), "advertiser_id": _adv_e,
+                "advertiser_name": _name_e,
                 "video_fp": v.get("video_fp", ""),
             })
         added = 0
@@ -5824,19 +5842,23 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
                             continue
                     except Exception:
                         continue
+                    _meta_n = padv_meta.get((pid, infer_adv)) or {} if infer_adv else {}
                     norm_rows.append({
                         "product_id": pid, "video_id": Path(fn).stem,
                         "author": "", "file": fp, "size": size0,
                         "remaining_after": None, "watch_cnt": None, "duration": None,
-                        "account": "", "shop_id": "", "ref": "",
-                        "advertiser_id": infer_adv, "advertiser_name": "", "video_fp": "",
+                        "account": str(_meta_n.get("account") or ""), "shop_id": "", "ref": "",
+                        "advertiser_id": infer_adv,
+                        "advertiser_name": str(_meta_n.get("advertiser_name") or ""),
+                        "video_fp": "",
                     })
                     known_files.add(norm_fp)
                     added += 1
-        if added:
+        if added or meta_changed:
             storage.replace_videos(tid, norm_rows)
             total_added += added
-            _LOG.info("视频库补录本地未入库视频 task=%s added=%d", tid, added)
+            if added:
+                _LOG.info("视频库补录本地未入库视频 task=%s added=%d", tid, added)
         # 已有视频但 downloads 行仍标记 failed/pending 的（旧版本中断或补录后）纠正为下载成功
         try:
             cnt_pid: Dict[str, int] = {}
