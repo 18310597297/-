@@ -438,8 +438,8 @@ def close_compass_tabs(session, tab_ids) -> List[str]:
 # ---------------------------------------------------------------------------
 # 发现主入口
 # ---------------------------------------------------------------------------
-def discover_shop_channels(session, read_remaining: bool = True,
-                           timeout_ms: int = 8000) -> DiscoveryResult:
+def _discover_shop_channels_once(session, read_remaining: bool = True,
+                                 timeout_ms: int = 8000) -> DiscoveryResult:
     """枚举 9223 下所有标签，产出「已登录店铺通道」列表。
 
     只保留识别出店铺的标签；未登录/识别失败/非罗盘/同店铺冗余的标签都记录在
@@ -532,6 +532,20 @@ def discover_shop_channels(session, read_remaining: bool = True,
     res.ok = bool(res.channels)
     if not res.ok and not res.error:
         res.error = "未找到任何已登录罗盘的标签（各 profile 请打开罗盘页面并保持登录）"
+    return res
+
+
+def discover_shop_channels(session, read_remaining: bool = True,
+                           timeout_ms: int = 8000, retry_empty: bool = True) -> DiscoveryResult:
+    """发现全部罗盘下载通道；首轮一个都没识别到时稍等重试一次（页面仍在加载/跳转）。"""
+    res = _discover_shop_channels_once(session, read_remaining=read_remaining,
+                                       timeout_ms=timeout_ms)
+    if retry_empty and not res.channels:
+        time.sleep(2.0)
+        res2 = _discover_shop_channels_once(session, read_remaining=read_remaining,
+                                            timeout_ms=timeout_ms)
+        if res2.channels:
+            return res2
     return res
 
 
