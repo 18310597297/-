@@ -2518,7 +2518,7 @@ def api_task_switches(task_id: str):
 def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> None:
     try:
         _set_job(task_id, stage="fetch", running=True, message="千川取数中…（先枚举主体/账户）")
-        from .workers_py.fetch_qianchuan import fetch_qianchuan
+        from .workers_py.fetch_qianchuan import fetch_qianchuan_account
         from .browser.ebp import list_ebps
         from .browser.org_accounts import list_org_accounts
         config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -2561,44 +2561,82 @@ def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> No
                 rid = str(org.get("rootId") or "")
                 if not rid:
                     continue
-                org_json = str((config.OUTPUT_DIR / f"出单数据_{biz_date}_{rid}.json").resolve())
-                try:
-                    d = fetch_qianchuan(session, rid, biz_date, org_json)
-                except Exception as oe:
-                    # 某组织无权限/失败不阻断其它组织
-                    org_summaries.append({"ebpid": rid, "org_name": org.get("rootName") or "",
-                                          "error": str(oe)[:200]})
-                    continue
+                org_name = org.get("rootName") or ""
                 if ebp_tab is None:
                     try:
                         ebp_tab = session.new_tab()
                     except Exception:
                         ebp_tab = None
+                # 先枚举该主体下全部子账户（aavid/advertiser_id），再逐个进入
+                # 子账户千川工作台取数，确保覆盖全部子账户而不是只拿 EBP 视角计划。
                 accs = list_org_accounts(session, rid, tab=ebp_tab, biz_date=biz_date)
                 for a in accs:
                     a["ebpid"] = rid
-                    a["org_name"] = org.get("rootName") or ""
+                    a["org_name"] = org_name
                 org_accounts.extend(accs)
-                for aid, sc in (d.get("account_scan") or {}).items():
-                    sc = dict(sc)
+                if not accs:
+                    org_summaries.append({"ebpid": rid, "org_name": org_name,
+                                          "error": "未枚举到任何子账户"})
+                    continue
+                ok_count = 0
+                errs: List[str] = []
+                for idx, a in enumerate(accs, start=1):
+                    aid = str(a.get("advertiser_id") or "")
+                    nm = str(a.get("name") or aid)
+                    if not aid:
+                        continue
+                    try:
+                        _set_job(task_id, message=(
+                            f"千川取数中…子账户 {nm}（{idx}/{len(accs)}）"
+                        ))
+                    except Exception:
+                        pass
+                    acc_json = str(
+                        (config.OUTPUT_DIR / f"出单数据_{biz_date}_{aid}.json").resolve()
+                    )
+                    try:
+                        d = fetch_qianchuan_account(
+                            session, aid, biz_date, out_json=acc_json,
+                            account_name=nm, all_pages=None,
+                        )
+                    except Exception as oe:
+                        # 单个子账户失败不阻断其它子账户，记录错误供前台展示
+                        account_scan[aid] = {
+                            "plans": 0, "with_orders": 0, "name": nm,
+                            "ebpid": rid, "org_name": org_name,
+                            "error": str(oe)[:160],
+                        }
+                        errs.append(f"{nm}: {str(oe)[:80]}")
+                        continue
+                    ok_count += 1
+                    sc = dict((d.get("account_scan") or {}).get(aid) or {})
                     sc["ebpid"] = rid
-                    sc["org_name"] = org.get("rootName") or ""
+                    sc["org_name"] = org_name
+                    sc["name"] = nm
                     account_scan[aid] = sc
-                for x in d.get("details") or []:
-                    y = dict(x)
-                    y["ebpid"] = rid
-                    all_details.append(y)
-                # 全部计划（含 0 出单），用于计划级展示与回传定位
-                for x in d.get("all_details") or d.get("details") or []:
-                    y = dict(x)
-                    y["ebpid"] = rid
-                    all_plan_rows.append(y)
-                for x in d.get("plan_products") or []:
-                    y = dict(x)
-                    y["ebpid"] = rid
-                    all_plan_products.append(y)
-                org_summaries.append({"ebpid": rid, "org_name": org.get("rootName") or "",
-                                      "summary": d.get("summary") or {}})
+                    for x in d.get("details") or []:
+                        y = dict(x)
+                        y["ebpid"] = rid
+                        all_details.append(y)
+                    # 全部计划（含 0 出单），用于计划级展示与回传定位
+                    for x in d.get("all_details") or d.get("details") or []:
+                        y = dict(x)
+                        y["ebpid"] = rid
+                        all_plan_rows.append(y)
+                    for x in d.get("plan_products") or []:
+                        y = dict(x)
+                        y["ebpid"] = rid
+                        all_plan_products.append(y)
+                    if idx < len(accs):
+                        time.sleep(1.2)
+                org_error = ""
+                if ok_count == 0:
+                    org_error = "全部子账户取数失败：" + "；".join(errs[:3])
+                org_summaries.append({
+                    "ebpid": rid, "org_name": org_name,
+                    "summary": {"accounts": len(accs), "ok": ok_count},
+                    "error": org_error[:300],
+                })
             # 逐户执行校验：组织接口里没出现的户，SSO 进该户自己的千川全域投放页核实
             # （JULIANG_ACCOUNT_CHECK=0 可关闭，减少临时 tab）
             if getattr(config, "ACCOUNT_CHECK", True):
@@ -2712,7 +2750,9 @@ def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> No
                 sc = account_scan.get(str(a.get("advertiser_id") or "")) or {}
                 plans = int(sc.get("plans") or 0)
                 with_orders = int(sc.get("with_orders") or 0)
-                if plans == 0 and a.get("check"):
+                if sc.get("error"):
+                    parts.append(f"{a['name']} 取数失败({str(sc['error'])[:50]})")
+                elif plans == 0 and a.get("check"):
                     chk = a["check"]
                     if chk.get("unsupported"):
                         parts.append(f"{a['name']} 0计划（暂不支持全域投放）")

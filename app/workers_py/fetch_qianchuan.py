@@ -501,3 +501,396 @@ def fetch_qianchuan(session, ebpid: str, date: str, out_json: str,
         json.dump(result, f, ensure_ascii=False, indent=2)
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# 子账户维度取数（千川工作台 /uni-prom，按 aavid 逐个取数）
+# 说明：EBP 主体层接口 get_roi2_ad_list 只返回 EBP 视角下的计划且容易触发
+# HTTP 418 频率风控；实际全量子账户计划与商品ID在千川子账户工作台页。
+# ---------------------------------------------------------------------------
+
+ACCOUNT_WORKBENCH_URL = (
+    "https://qianchuan.jinritemai.com/uni-prom?aavid={aavid}&dr={date}%2C{date}"
+)
+
+# 子账户计划列表接口（与页面自身请求一致；由站点 SDK 自动补齐签名/verifyFp/msToken）
+ACCOUNT_LIST_API = (
+    "/ad/api/pmc/v1/uni-promotion/ad/list-required"
+    "?aavid={aavid}&gfversion=1.0.1.2144"
+)
+
+# 页面计划列表请求的指标集合（与千川页面保持一致，避免缺字段）
+ACCOUNT_METRICS = [
+    "stat_cost_for_roi2",
+    "stat_cost_for_roi2_primary",
+    "total_prepay_and_pay_settle_roi2_1h",
+    "total_prepay_and_pay_settle_roi2_1h_primary",
+    "total_pay_order_gmv_include_coupon_for_roi2",
+    "total_pay_order_gmv_include_coupon_for_roi2_primary",
+    "total_order_settle_count_for_roi2_1h",
+    "total_order_settle_count_for_roi2_1h_primary",
+    "total_pay_order_count_for_roi2",
+    "total_pay_order_count_for_roi2_primary",
+    "total_prepay_and_pay_order_roi2",
+    "total_prepay_and_pay_order_roi2_primary",
+    "total_cost_per_pay_order_for_roi2",
+    "total_cost_per_pay_order_for_roi2_primary",
+    "total_ecom_platform_subsidy_amount_for_roi2",
+    "total_ecom_platform_subsidy_amount_for_roi2_primary",
+    "total_order_settle_amount_for_roi2_1h",
+    "total_order_settle_amount_for_roi2_1h_primary",
+    "total_refund_order_gmv_for_roi2_1h_rate",
+    "total_refund_order_gmv_for_roi2_1h_rate_primary",
+]
+
+
+def _metric_entry(metrics: dict, snake_name: str):
+    """从指标字典（键为驼峰或下划线）中按忽略下划线/大小写取指标对象。"""
+    if not isinstance(metrics, dict):
+        return None
+    target = str(snake_name).replace("_", "").lower()
+    for k, v in metrics.items():
+        if str(k).replace("_", "").lower() == target:
+            return v
+    return None
+
+
+def _metric_num(metrics: dict, snake_name: str, default=0.0) -> float:
+    v = _metric_entry(metrics, snake_name)
+    if isinstance(v, dict):
+        raw = v.get("value")
+        if raw in (None, ""):
+            raw = v.get("valueStr")
+        return _to_float(raw, float(default))
+    return _to_float(v, float(default))
+
+
+def _account_row(ad: dict, metrics: dict, goods: list, advertiser_id: str,
+                 account_name: str) -> dict:
+    """把子账户接口的单条计划记录转换为下游统一行结构。"""
+    orders = int(_metric_num(metrics, "total_pay_order_count_for_roi2"))
+    cost = _metric_num(metrics, "stat_cost_for_roi2")
+    gmv = _metric_num(metrics, "total_pay_order_gmv_include_coupon_for_roi2")
+    if not gmv:
+        gmv = _metric_num(metrics, "total_pay_order_gmv_for_roi2")
+    net_orders = int(_metric_num(metrics, "total_order_settle_count_for_roi2_1h"))
+    net_gmv = _metric_num(metrics, "total_order_settle_amount_for_roi2_1h")
+    net_roi = _metric_num(metrics, "total_prepay_and_pay_settle_roi2_1h")
+    refund_entry = _metric_entry(metrics, "total_refund_order_gmv_for_roi2_1h_rate")
+    refund_rate = ""
+    if isinstance(refund_entry, dict):
+        refund_rate = str(refund_entry.get("valueStr") or refund_entry.get("value") or "")
+    elif refund_entry not in (None, ""):
+        refund_rate = str(refund_entry)
+
+    # 多商品计划：计划级指标只记到首商品，其余商品记 0，避免重复计数；
+    # 所有商品仍会写入 plan_products，供后续回传定位。
+    products: list[dict] = []
+    for idx, g in enumerate(goods or []):
+        if not isinstance(g, dict):
+            continue
+        pid = str(g.get("id") or "")
+        if not pid:
+            continue
+        products.append({
+            "product_id": pid,
+            "product_name": str(g.get("name") or ""),
+            "orders": orders if idx == 0 else 0,
+            "net_orders": net_orders if idx == 0 else 0,
+            "cost": cost if idx == 0 else 0.0,
+            "gmv": gmv if idx == 0 else 0.0,
+        })
+
+    first_pid = products[0]["product_id"] if products else ""
+    first_name = products[0]["product_name"] if products else ""
+    return {
+        "product_id": first_pid,
+        "product_name": first_name,
+        "account": account_name,
+        "advertiser_id": str(ad.get("advId") or advertiser_id),
+        "ad_id": str(ad.get("id") or ""),
+        "ad_name": str(ad.get("name") or ""),
+        "orders": orders,
+        "total_orders": orders,
+        "cost": cost,
+        "gmv": gmv,
+        "net_orders": net_orders,
+        "net_gmv": net_gmv,
+        "net_roi": net_roi,
+        "refund_rate": refund_rate,
+        "goods_len": len(products) or 1,
+        "products": products,
+    }
+
+
+def _fetch_account_pages(session, advertiser_id: str, date: str) -> list[dict]:
+    """在已打开的子账户 /uni-prom 页面内分页拉取计划列表（返回原始页数据）。"""
+    aavid = str(advertiser_id or "")
+    if not aavid or not date:
+        raise ValueError("advertiser_id/date 必填")
+    api_url = ACCOUNT_LIST_API.format(aavid=aavid)
+    base_body = {
+        "_origin_ajax_": 1,
+        "mar_goal": 1,
+        "dataSetKey": "product_roi2_promotion",
+        "page_size": 50,
+        "order_by_type": 2,
+        "order_by_field": "create_time",
+        "start_time": f"{date} 00:00:00",
+        "end_time": f"{date} 23:59:59",
+        "smartBidType": 0,
+        "adlabScene": 0,
+        "ad_cost_status": -1,
+        "ad_status_filter_type": 0,
+        "uniPromShopView": 1,
+        "metrics": list(ACCOUNT_METRICS),
+        "listModules": [10, 4, 20, 25, 254, 25],
+        "needRequestOptional": True,
+        "DiscardTotalNum": True,
+        "aavid": aavid,
+    }
+
+    def _post_page(page_no: int) -> dict:
+        body = dict(base_body)
+        body["page"] = page_no
+        last_err = None
+        for attempt in (1, 2):
+            try:
+                jj = session.fetch_json(
+                    api_url, method="POST", body=body,
+                    headers={"content-type": "application/json"}, timeout=60000,
+                )
+                if isinstance(jj, dict):
+                    code = jj.get("status_code", jj.get("code"))
+                    if code in (0, "0", None):
+                        return jj
+                    last_err = RuntimeError(
+                        f"接口 status_code={code} message={jj.get('message') or jj.get('msg') or ''}"
+                    )
+                else:
+                    last_err = RuntimeError(f"接口返回非 JSON：{str(jj)[:120]}")
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+            # 子账户接口正常串行低频请求；命中风控/频率限制时暂停较长时间再试一次
+            status = getattr(last_err, "status", None)
+            if status in (418, 429) or "-100" in str(last_err) or "频繁" in str(last_err):
+                time.sleep(20)
+            elif attempt == 1:
+                time.sleep(1.5)
+            else:
+                break
+        raise RuntimeError(
+            f"子账户 {aavid} 计划接口请求失败："
+            f"HTTP {getattr(last_err, 'status', '')} {str(last_err)[:180]}"
+        )
+
+    pages: list[dict] = []
+    page_no = 1
+    while page_no <= MAX_PAGES:
+        j = _post_page(page_no)
+        data = j.get("data") or {}
+        pages.append(data)
+        ads = data.get("adInfos") or []
+        pagination = data.get("pagination") or {}
+        try:
+            total_pages = int(pagination.get("totalPage") or 0)
+        except (TypeError, ValueError):
+            total_pages = 0
+        page_size = int(pagination.get("pageSize") or base_body["page_size"] or 10)
+        if total_pages and page_no >= total_pages:
+            break
+        if not ads or (not total_pages and len(ads) < page_size):
+            break
+        page_no += 1
+        time.sleep(1.2)
+    return pages
+
+
+def _aggregate_account_result(all_rows: list[dict], date: str, advertiser_id: str,
+                              account_name: str, out_json: str | None = None,
+                              all_pages: bool | None = None) -> dict:
+    """按商品/账户聚合单子账户取数结果（输出结构与旧 fetch_qianchuan 兼容）。"""
+    # 去重（同一计划翻页重复）与排序
+    _seen: set[tuple] = set()
+    uniq_rows: list[dict] = []
+    for d in all_rows:
+        k = (d.get("ad_id"), d.get("product_id"))
+        if k in _seen:
+            continue
+        _seen.add(k)
+        uniq_rows.append(d)
+    uniq_rows.sort(key=lambda x: (-x.get("total_orders", x["orders"]), -x["cost"]))
+
+    if all_pages is None:
+        all_pages = bool(getattr(config, "FETCH_ALL_PLANS", False))
+    details = uniq_rows if all_pages else [x for x in uniq_rows if x.get("total_orders", x["orders"]) > 0]
+
+    # 按商品聚合
+    by_product: dict[str, dict] = {}
+    for d in details:
+        key = d["product_id"] or f"(无商品ID)-{d['ad_id']}"
+        u = by_product.setdefault(key, {
+            "product_id": d["product_id"],
+            "product_name": d["product_name"],
+            "accounts": set(),
+            "advertiser_ids": set(),
+            "orders": 0,
+            "cost": 0.0,
+            "gmv": 0.0,
+            "plans": 0,
+        })
+        if d.get("account"):
+            u["accounts"].add(d["account"])
+        if d.get("advertiser_id"):
+            u["advertiser_ids"].add(d["advertiser_id"])
+        u["orders"] += d["orders"]
+        u["cost"] += d["cost"]
+        u["gmv"] += d["gmv"]
+        u["plans"] += 1
+    unique_products = [{
+        "product_id": u["product_id"],
+        "product_name": u["product_name"],
+        "accounts": ";".join(sorted(a for a in u["accounts"] if a)),
+        "advertiser_ids": ";".join(sorted(a for a in u["advertiser_ids"] if a)),
+        "orders": u["orders"],
+        "cost": round(u["cost"], 2),
+        "gmv": round(u["gmv"], 2),
+        "plans": u["plans"],
+    } for u in by_product.values()]
+    unique_products.sort(key=lambda x: (-x["orders"], -x["cost"]))
+
+    # 按广告主账号聚合（此处仅一个子账户）
+    accounts = []
+    if details:
+        orders_sum = sum(x["orders"] for x in details)
+        cost_sum = sum(x["cost"] for x in details)
+        gmv_sum = sum(x["gmv"] for x in details)
+        pids = {x["product_id"] for x in details if x.get("product_id")}
+        accounts = [{
+            "advertiser_id": str(advertiser_id),
+            "account": account_name,
+            "plan_rows": len(details),
+            "unique_products": len(pids),
+            "orders": orders_sum,
+            "cost": round(cost_sum, 2),
+            "gmv": round(gmv_sum, 2),
+        }]
+
+    # 计划 × 商品关系
+    plan_products: list[dict] = []
+    seen_pp: set[tuple] = set()
+    for d in uniq_rows:
+        for seq, p in enumerate(d.get("products") or []):
+            pid = str(p.get("product_id") or "")
+            ad_id = str(d.get("ad_id") or "")
+            if not pid or not ad_id:
+                continue
+            key = (ad_id, pid)
+            if key in seen_pp:
+                continue
+            seen_pp.add(key)
+            plan_products.append({
+                "task_id": "",
+                "ebpid": "",
+                "advertiser_id": d.get("advertiser_id") or str(advertiser_id),
+                "ad_id": ad_id,
+                "product_id": pid,
+                "product_name": p.get("product_name") or "",
+                "orders": int(p.get("orders") or 0),
+                "net_orders": int(p.get("net_orders") or 0),
+                "cost": float(p.get("cost") or 0),
+                "gmv": float(p.get("gmv") or 0),
+                "seq": seq,
+            })
+
+    account_scan = {
+        str(advertiser_id): {
+            "plans": len(uniq_rows),
+            "with_orders": sum(1 for x in uniq_rows if x.get("total_orders", x["orders"]) > 0),
+            "name": account_name,
+        }
+    }
+    result = {
+        "date": date,
+        "advertiser_id": str(advertiser_id),
+        "generatedAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z"
+        ),
+        "summary": {
+            "plan_rows": len(details),
+            "all_plan_rows": len(uniq_rows),
+            "unique_products": len(unique_products),
+            "accounts": len(accounts),
+            "multi_goods_plans": sum(1 for x in uniq_rows if x.get("goods_len", 1) > 1),
+        },
+        "accounts": accounts,
+        "uniqueProducts": unique_products,
+        "details": details,
+        "all_details": uniq_rows,
+        "plan_products": plan_products,
+        "account_scan": account_scan,
+    }
+    if out_json:
+        parent = os.path.dirname(out_json)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+    return result
+
+
+def fetch_qianchuan_account(session, advertiser_id: str, date: str,
+                            out_json: str | None = None,
+                            account_name: str = "",
+                            all_pages: bool | None = None) -> dict:
+    """按单个千川子账户（aavid）取数：打开 /uni-prom 页面并分页拉取计划。
+
+    与旧 fetch_qianchuan（EBP 主体维度）不同，本函数真正逐个进入子账户千川
+    工作台，返回该子账户当日全域商品投放计划、商品ID及指标。
+    """
+    aavid = str(advertiser_id or "")
+    date = str(date or "")
+    if not aavid or not date:
+        raise ValueError("advertiser_id/date 必填")
+    url = ACCOUNT_WORKBENCH_URL.format(aavid=aavid, date=date)
+    session.goto(url, timeout=60000)
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                if session.tab.run_js("return document.readyState") == "complete":
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+    except Exception:
+        pass
+    # 站点 SDK 需要一点时间注入 XHR 签名；首次打开给足等待
+    time.sleep(2.5)
+    try:
+        cur_url = str(getattr(session.tab, "url", "") or "")
+        if "login" in cur_url.lower() or "passport" in cur_url.lower():
+            raise RuntimeError("NOT_LOGGED_IN: 千川子账户页面跳转到登录页")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+    pages = _fetch_account_pages(session, aavid, date)
+    rows: list[dict] = []
+    for data in pages:
+        ads = data.get("adInfos") or []
+        goods_map = data.get("adGoodsMap") or {}
+        stats_map = data.get("adStatsMap") or {}
+        for ad in ads:
+            if not isinstance(ad, dict):
+                continue
+            ad_id = str(ad.get("id") or "")
+            if not ad_id:
+                continue
+            raw_goods = goods_map.get(ad_id)
+            goods = raw_goods if isinstance(raw_goods, list) else []
+            metrics = ((stats_map.get(ad_id) or {}).get("metrics") or {})
+            rows.append(_account_row(ad, metrics, goods, aavid, account_name))
+    return _aggregate_account_result(rows, date, aavid, account_name,
+                                     out_json=out_json, all_pages=all_pages)
