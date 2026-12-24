@@ -531,7 +531,7 @@ async function waitJob(label) {
   throw new Error(`${label}等待超时`)
 }
 
-// 一键开始：检查账号 → 千川取数 → 短视频榜搜索商品ID并下载 → 停下等待确认回传
+// 一键开始：检查账号 → 千川取数 → 多个罗盘账号并发在短视频榜按商品ID搜索下载 → 停下等待确认回传
 async function startPipeline() {
   if (pipeline.running) return
   if (!runAccount.value) {
@@ -579,12 +579,11 @@ async function startPipeline() {
     }
     pipeline.steps.fetch = 'done'
 
-    // 2. 下载视频：罗盘「短视频榜」按商品ID搜索并下载（罗盘账号自动轮换）
+    // 2. 下载视频：多个罗盘账号并发，各自在短视频榜按商品ID搜索并下载
     pipeline.stage = 'download'
     pipeline.steps.download = 'running'
-    pipeline.message = '正在短视频榜按商品ID搜索并下载视频…'
-    await jpost(`/api/tasks/${pipeline.taskId}/download`, {
-      account: compassAccount.value || null,
+    pipeline.message = '正在准备罗盘多账号并发下载（短视频榜按商品ID搜索）…'
+    await jpost(`/api/tasks/${pipeline.taskId}/download-shards`, {
       date_from: runDate.value,
       date_to: runDate.value,
       per_product: 0,

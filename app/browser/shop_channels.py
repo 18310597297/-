@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
@@ -241,6 +242,86 @@ def _read_tab_remaining(tab) -> Optional[int]:
         return parse_preview_remaining(text)
     except Exception:  # noqa: BLE001
         return None
+
+
+# ---------------------------------------------------------------------------
+# 多罗盘账号并行前准备
+# ---------------------------------------------------------------------------
+def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
+                         settle: float = 2.5) -> List[dict]:
+    """为每个已分配罗盘的 profile 确保有一个可用的罗盘标签页。
+
+    多账号并发下载需要同时发现每个 profile 窗口里的罗盘登录身份：
+    - 窗口已存在且有罗盘标签 → 直接复用；
+    - 窗口未打开 → 在同一 Chrome 进程里打开该 profile 窗口；
+    - 窗口内没有罗盘标签 → 在该 profile 的 browserContext 中创建短视频榜标签。
+
+    返回每个 profile 的准备结果（不抛异常）；失败的原因会写进 error，后续
+    `discover_shop_channels` 仍会按实际可用标签决定并发通道数。
+    """
+    if not profile_names:
+        return []
+    from .session_factory import context_for_profile, _target_infos
+
+    page = session.page
+    target_url = url or "https://compass.jinritemai.com/shop/chance/merchandise-product-rank"
+    out: List[dict] = []
+    created_any = False
+    for name in profile_names:
+        info = {"profile": str(name), "ok": False, "tab_id": "",
+                "action": "", "error": ""}
+        try:
+            ctx = context_for_profile(str(name))
+        except Exception as e:  # noqa: BLE001
+            ctx = None
+            info["error"] = "打开/定位 profile 窗口失败：" + str(e)[:140]
+        if not ctx:
+            if not info["error"]:
+                info["error"] = "无法定位该 profile 的窗口（窗口未打开或 CDP 不可用）"
+            out.append(info)
+            continue
+        try:
+            existing = None
+            for t in _target_infos(page):
+                if str(t.get("type") or "") != "page":
+                    continue
+                if str(t.get("browserContextId") or "") != str(ctx):
+                    continue
+                if COMPASS_HOST_MARK in str(t.get("url") or "").lower():
+                    existing = t
+                    break
+            if existing:
+                info.update(ok=True, tab_id=str(existing.get("targetId") or ""),
+                            action="reuse")
+                out.append(info)
+                continue
+            r = page.run_cdp("Target.createTarget", url=target_url,
+                             browserContextId=str(ctx)) or {}
+            tid = str((r or {}).get("targetId") or "")
+            if not tid:
+                info["error"] = "创建罗盘标签失败：CDP 未返回 targetId"
+                out.append(info)
+                continue
+            info.update(ok=True, tab_id=tid, action="created")
+            created_any = True
+            try:
+                tab = page.get_tab(tid)
+                if tab is not None:
+                    for _ in range(10):
+                        time.sleep(0.5)
+                        try:
+                            if str(tab.run_js("return document.readyState") or "") == "complete":
+                                break
+                        except Exception:  # noqa: BLE001
+                            break
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as e:  # noqa: BLE001
+            info["error"] = "准备罗盘标签失败：" + str(e)[:140]
+        out.append(info)
+    if created_any and settle > 0:
+        time.sleep(settle)
+    return out
 
 
 # ---------------------------------------------------------------------------

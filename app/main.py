@@ -3992,6 +3992,25 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         # 多 profile 并行必须 attach 到当前这个 Chrome（绝不能因切换 profile 而重开浏览器）
         session = _get_session(None)
         with _BROWSER_BUSY:
+            # 为每个已分配罗盘的 profile 准备窗口+罗盘标签页，确保多账号能真正并发发现通道
+            try:
+                from .browser.shop_channels import prepare_compass_tabs
+                prof_names = _compass_profile_names()
+                if prof_names:
+                    _set_job(task_id, message=f"{_src_txt}多标签并行下载：正在准备 "
+                             f"{len(prof_names)} 个罗盘账号的下载窗口/标签页…")
+                    prep = prepare_compass_tabs(session, prof_names)
+                    prepared = [p for p in prep if p.get("ok")]
+                    failed_prep = [p for p in prep if not p.get("ok")]
+                    _LOG.info("罗盘通道准备 task=%s profiles=%s ok=%d failed=%s",
+                              task_id, prof_names, len(prepared),
+                              "; ".join(f"{p['profile']}:{p.get('error') or '-'}"
+                                        for p in failed_prep)[:400])
+                    _set_job(task_id, message=f"{_src_txt}多标签并行下载：已准备 "
+                             f"{len(prepared)}/{len(prof_names)} 个罗盘账号标签页，"
+                             f"正在识别下载通道与额度…")
+            except Exception as e:  # noqa: BLE001
+                _LOG.warning("准备罗盘多账号标签页失败 task=%s: %s", task_id, str(e)[:200])
             discovery = discover_shop_channels(session)
         # 页面未展示额度时，用**今天**已登记的额度台账兜底（不导航、不扣额度；跨天旧值不用）
         try:
