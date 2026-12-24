@@ -4512,15 +4512,6 @@ def _live_subaccounts(session) -> Tuple[Set[str], Dict[str, str], str]:
     return ids, names, f"运行时子账号清单 {len(ids)} 户"
 
 
-def _upload_batch_size() -> int:
-    """批量上传单批上限（默认 8，可用 JULIANG_UPLOAD_BATCH_SIZE 覆盖，范围 1..20）。"""
-    try:
-        n = int(str(os.environ.get("JULIANG_UPLOAD_BATCH_SIZE") or "8").strip())
-    except (TypeError, ValueError):
-        n = 8
-    return max(1, min(20, n))
-
-
 def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_dir: str) -> dict:
     """按 docx 回传到计划素材：uni-prom → 计划 → 素材 → 添加视频 → 上传视频。
 
@@ -4843,34 +4834,30 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                 batch_fn = getattr(upload_plan_mod, "upload_plan_batch", None)
                 if len(plan_jobs) > 1 and callable(batch_fn) and \
                         getattr(upload_plan_video, "__module__", "") == "app.workers_py.upload_plan":
-                    batch_limit = _upload_batch_size()
-                    for bstart in range(0, len(plan_jobs), batch_limit):
-                        chunk = plan_jobs[bstart:bstart + batch_limit]
-                        batch_ok = False
-                        if len(chunk) > 1:
-                            try:
-                                brs = batch_fn(session, chunk[0]["advertiser_id"],
-                                               chunk[0]["ad_id"],
-                                               [j["video_file"] for j in chunk], tab=my_tab)
-                            except Exception:  # noqa: BLE001
-                                brs = None
-                            if isinstance(brs, list) and len(brs) == len(chunk):
-                                batch_ok = True
-                                for j, r in zip(chunk, brs):
-                                    _record(j, r)
-                        if batch_ok:
-                            continue
-                        # 批量异常/结果数量不符（含拆批剩余的单条）：逐视频回退单条上传
-                        for j in chunk:
-                            try:
-                                r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
-                                                      j["video_file"], tab=my_tab)
-                            except Exception as e:  # noqa: BLE001
-                                r = {"status": "failed", "ad_id": j["ad_id"],
-                                     "video_id": j["video_id"],
-                                     "message": f"上传异常：{type(e).__name__}: "
-                                                f"{str(e).splitlines()[0][:160]}"}
+                    batch_ok = False
+                    try:
+                        brs = batch_fn(session, plan_jobs[0]["advertiser_id"],
+                                       plan_jobs[0]["ad_id"],
+                                       [j["video_file"] for j in plan_jobs], tab=my_tab)
+                    except Exception:  # noqa: BLE001
+                        brs = None
+                    if isinstance(brs, list) and len(brs) == len(plan_jobs):
+                        batch_ok = True
+                        for j, r in zip(plan_jobs, brs):
                             _record(j, r)
+                    if batch_ok:
+                        continue
+                    # 批量异常/结果数量不符：逐视频回退单条上传
+                    for j in plan_jobs:
+                        try:
+                            r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
+                                                  j["video_file"], tab=my_tab)
+                        except Exception as e:  # noqa: BLE001
+                            r = {"status": "failed", "ad_id": j["ad_id"],
+                                 "video_id": j["video_id"],
+                                 "message": f"上传异常：{type(e).__name__}: "
+                                            f"{str(e).splitlines()[0][:160]}"}
+                        _record(j, r)
                     continue
                 for j in plan_jobs:  # 计划内的各个视频（顺序）
                     try:
