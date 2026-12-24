@@ -4127,6 +4127,24 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             except Exception:  # noqa: BLE001
                 pass
 
+        # 每个商品完成即增量落库：即使下载仍在进行，前端也能实时看到已下载的视频/数量
+        persist_lock = threading.Lock()
+
+        def _on_product_result(res):
+            try:
+                if not isinstance(res, dict):
+                    return
+                if res.get("status") == "skipped" and not (res.get("videos") or []):
+                    return
+                with persist_lock:
+                    _persist_download_detail(
+                        task_id, {"results": [res]}, [], acc_name,
+                        per_product=_per, source=src, date_from=begin_date, date_to=end_date,
+                        quota_limited=False,
+                    )
+            except Exception as e:  # noqa: BLE001
+                _LOG.warning("增量保存下载结果失败 task=%s: %s", task_id, str(e)[:160])
+
         # 多轮执行：部分账号额度耗尽/异常导致待处理目标时，自动切换其它仍有额度的账号继续下载
         round_targets = list(targets)
         active_channels = list(usable)
@@ -4144,6 +4162,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     remaining_by_product=(_remaining if _per > 0 else None),
                     concurrency=conc,
                     existing_by_target=_existing_video_skip_map(task_id),
+                    result_cb=_on_product_result,
                 )
             if not detail:
                 with open(out_json, "r", encoding="utf-8") as f:

@@ -405,7 +405,7 @@ def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
             try:
                 if os.path.exists(mtmp):
                     os.remove(mtmp)
-                r = subprocess.run(cmd, capture_output=True, timeout=600)
+                r = subprocess.run(cmd, capture_output=True, timeout=180)
             except Exception as e:  # noqa: BLE001
                 last_err = f"{type(e).__name__}: {str(e)[:160]}"
                 continue
@@ -452,6 +452,7 @@ def download_videos(
     skip_video_ids=None,
     stop_on_preview_exhausted: bool = True,
     remaining_by_product=None,
+    result_cb=None,
     tab=None,
     existing_by_target=None,
 ) -> dict:
@@ -1258,7 +1259,14 @@ def download_videos(
                      advertiser_id=adv, file="", status="skipped")
                 continue
             try:
-                results.append(process_rank_product(t, idx, total))
+                res_item = process_rank_product(t, idx, total)
+                results.append(res_item)
+                # 每个商品处理完立即回调，外层可增量入库，前端无需等整轮结束才能看到视频
+                if result_cb is not None:
+                    try:
+                        result_cb(res_item)
+                    except Exception:  # noqa: BLE001
+                        pass
             except NotLoggedIn:
                 raise  # 致命：登录失效，中止并让调用方处理
 

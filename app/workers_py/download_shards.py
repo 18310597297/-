@@ -128,6 +128,7 @@ def run_shop_shards(
     runner: Optional[Callable] = None,
     stop_on_preview_exhausted: bool = True,
     existing_by_target=None,
+    result_cb=None,
 ) -> dict:
     """按店铺并行分片下载并合并结果。
 
@@ -188,9 +189,7 @@ def run_shop_shards(
             return rec
         cap = channel_cap(ch, max_videos)
         try:
-            detail = run(
-                session, shard, begin_date, end_date, out_dir,
-                _channel_json_path(out_json, ch),
+            run_kwargs = dict(
                 per_product=per_product,
                 max_videos=cap,
                 progress_cb=_wrap_progress(progress_cb, ch),
@@ -198,6 +197,13 @@ def run_shop_shards(
                 stop_on_preview_exhausted=stop_on_preview_exhausted,
                 tab=getattr(ch, "tab", None),
                 existing_by_target=existing_by_target,
+            )
+            if result_cb is not None:
+                run_kwargs["result_cb"] = result_cb
+            detail = run(
+                session, shard, begin_date, end_date, out_dir,
+                _channel_json_path(out_json, ch),
+                **run_kwargs,
             )
         except Exception as e:  # noqa: BLE001 - 单通道异常不能拖垮其它通道
             rec["error"] = str(e)[:200]
