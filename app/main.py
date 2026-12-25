@@ -1291,6 +1291,12 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
                     ref = storage.latest_video_ref_by_shop(str(ident["shop_id"]), since)
                 if not ref:
                     ref = storage.latest_video_ref(account, since)
+                live_probe = False
+                if not ref:
+                    # 该账号当天还没有用自己的 ref：用户主动点“刷新额度”时，
+                    # 借当天任意已下载 ref 做一次真实接口探测（若此店今日未查过它可能消耗 1 次）。
+                    ref = storage.latest_video_ref_any(since)
+                    live_probe = bool(ref)
                 if ref:
                     jj = session.fetch_json(
                         "https://compass.jinritemai.com/compass_api/shop/common/market/entity_by_ref",
@@ -1302,7 +1308,9 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
                     r2 = jj.get("remaining_cnt") if isinstance(jj, dict) else None
                     if isinstance(r2, (int, float)):
                         remaining = int(r2)
-                        source = "entity_ref"
+                        source = "entity_ref_live" if live_probe else "entity_ref"
+                        if live_probe:
+                            msg = "已用今日视频 ref 实时探测额度（该店铺若今日未用过此 ref 可能消耗 1 次预览额度）"
             except Exception:
                 pass
         key = None
@@ -4382,12 +4390,16 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 ch_txt = "、".join(
                     f"{c.shop_name or c.shop_id}(剩余 0)" for c in quota_zero
                 )
-                tail = (f"；另有 {len(discovery.ignored)} 个标签未参与（{ignored_brief}），"
-                        "如还有其它已登录罗盘账号，请先关闭多余 Chrome 窗口再重试") \
-                    if discovery.ignored else ""
+                if discovery.ignored:
+                    raise RuntimeError(
+                        f"已识别的 {len(quota_zero)} 个罗盘通道今日额度为 0：{ch_txt}；"
+                        f"但另有 {len(discovery.ignored)} 个标签未识别/未验证额度（{ignored_brief}），"
+                        "不能判定所有账号都没有额度。请关闭多余 Chrome 窗口并确认其它账号已登录罗盘后重试，"
+                        "或在「账号分配」逐个点「刷新额度」实时探测"
+                    )
                 raise RuntimeError(
                     f"所有罗盘通道今日视频地址额度已用尽：{ch_txt}。"
-                    f"请次日额度重置后再试，或登录其它有额度的罗盘账号{tail}"
+                    "请次日额度重置后再试，或登录其它有额度的罗盘账号"
                 )
             reason_texts = [str((it or {}).get("reason") or "") for it in discovery.ignored]
             cdp_bad = sum(

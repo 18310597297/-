@@ -814,6 +814,17 @@ def latest_video_ref(account: str, since_ts: int = 0) -> str | None:
         return str(row["video_ref"]) if row and row["video_ref"] else None
 
 
+def latest_video_ref_any(since_ts: int = 0) -> str | None:
+    """取当天任意一条成功下载记录的 video_ref（仅用于用户主动“刷新额度”的真实探测）。"""
+    with conn() as c:
+        row = c.execute(
+            "SELECT video_ref FROM videos WHERE video_ref<>'' AND created_at>=? "
+            "ORDER BY id DESC LIMIT 1",
+            (int(since_ts or 0),),
+        ).fetchone()
+        return str(row["video_ref"]) if row and row["video_ref"] else None
+
+
 def latest_video_ref_by_shop(shop_id: str, since_ts: int = 0) -> str | None:
     """按罗盘店铺ID取 since_ts 之后成功下载记录的 video_ref。
 
