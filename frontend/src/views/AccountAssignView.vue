@@ -42,6 +42,30 @@ const scanMap = computed(() => {
   return m
 })
 const quotaSum = computed(() => pools.value.reduce((s, p) => s + (Number(p.preview_remaining) || 0), 0))
+const quotaCounts = computed(() => {
+  let available = 0; let exhausted = 0; let unknown = 0
+  for (const a of compassAccounts.value) {
+    const n = a.preview_remaining
+    if (n === null || n === undefined) unknown++
+    else if (Number(n) <= 0) exhausted++
+    else available++
+  }
+  return { available, exhausted, unknown }
+})
+function quotaLevel(a) {
+  const n = a?.preview_remaining
+  if (n === null || n === undefined) return 'unknown'
+  if (Number(n) <= 0) return 'exhausted'
+  if (Number(n) < 50) return 'low'
+  return 'ok'
+}
+function poolLevel(p) {
+  const n = p?.preview_remaining
+  if (n === null || n === undefined) return 'muted'
+  if (Number(n) <= 0) return 'danger'
+  if (Number(n) < 50) return 'warn'
+  return 'ok'
+}
 
 // 智能识别建议：仅作为提示，仍需用户点击（或一键采纳）后才生效
 function suggestOf(a) {
@@ -331,6 +355,8 @@ onBeforeUnmount(() => {
             <span class="pill info">罗盘 {{ compassAccounts.length }}</span>
             <span class="pill" :class="unassignedAccounts.length ? 'warn' : 'ok'">待分配 {{ unassignedAccounts.length }}</span>
             <span class="pill">视频额度合计 {{ fmtInt(quotaSum) }}</span>
+            <span v-if="quotaCounts.exhausted" class="pill danger">罗盘额度已用尽 {{ quotaCounts.exhausted }}</span>
+            <span v-if="quotaCounts.unknown" class="pill muted">罗盘额度未知 {{ quotaCounts.unknown }}</span>
             <span v-if="scanTimeText" class="small muted">资料获取于 {{ scanTimeText }}</span>
           </div>
           <span class="small muted">所有账号初始都是「待分配」，必须手动指定后才生效</span>
@@ -487,9 +513,19 @@ onBeforeUnmount(() => {
               </div>
               <span class="pill" :class="a.compass_logged_in ? 'ok' : 'warn'">{{ a.compass_logged_in ? '已登录' : '未登录' }}</span>
             </div>
-            <div class="kv"><span>视频地址余量</span><b>{{ a.preview_remaining ?? '未知' }}</b></div>
+            <div class="kv">
+              <span>视频地址余量</span>
+              <span v-if="quotaLevel(a) === 'unknown'" class="pill muted">未知</span>
+              <span v-else-if="quotaLevel(a) === 'exhausted'" class="pill danger">已用尽（剩余 0）</span>
+              <span v-else-if="quotaLevel(a) === 'low'" class="pill warn">剩余 {{ a.preview_remaining }}</span>
+              <span v-else class="pill ok">剩余 {{ a.preview_remaining }}</span>
+            </div>
             <div class="kv"><span>罗盘店铺ID</span><b class="mono">{{ a.shop_id || '-' }}</b></div>
-            <div class="kv"><span>可参与轮换</span><b>{{ a.switchable ? '是' : (a.switch_block_reason || '否') }}</b></div>
+            <div class="kv">
+              <span>可参与轮换</span>
+              <span v-if="a.switchable" class="pill ok">是</span>
+              <span v-else class="pill danger">{{ a.switch_block_reason || '否' }}</span>
+            </div>
             <div v-if="mismatchOf(a)" class="suggest warn">
               <Icon name="alert" :size="13" /> {{ mismatchOf(a) }}
               <button
@@ -552,7 +588,11 @@ onBeforeUnmount(() => {
                 <td><div class="cell-strong">{{ p.shop_name || '-' }}</div></td>
                 <td class="mono small">{{ (p.profiles || []).join(', ') || '-' }}</td>
                 <td class="num">
-                  <span class="pill" :class="p.preview_remaining === null || p.preview_remaining === undefined ? 'muted' : ((Number(p.preview_remaining) || 0) < 50 ? 'danger' : 'ok')">{{ p.preview_remaining ?? '-' }}</span>
+                  <span class="pill" :class="poolLevel(p)">
+                    <template v-if="p.preview_remaining === null || p.preview_remaining === undefined">未知</template>
+                    <template v-else-if="Number(p.preview_remaining) <= 0">0 · 已用尽</template>
+                    <template v-else>{{ p.preview_remaining }}</template>
+                  </span>
                 </td>
                 <td class="muted small">{{ p.last_observed_at ? fmtRelative(p.last_observed_at) : '-' }}</td>
               </tr>

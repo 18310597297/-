@@ -73,15 +73,9 @@ ACCOUNT_CHECK = os.environ.get("JULIANG_ACCOUNT_CHECK", "1").strip().lower() not
 # 按 docx「商品榜单→短视频榜→下载全部」：同一商品ID下的所有带货视频都要。
 # 0 = 不限（有多少下多少，翻页拉全量，仍受日额度/单任务上限约束）。
 VIDEOS_PER_PRODUCT = max(0, min(100, int(os.environ.get("JULIANG_VIDEOS_PER_PRODUCT", "0"))))
-# 罗盘短视频榜主类目固定为「服饰内衣/服装/全部」，三层缺一不可，最后一级必须是「全部」。
+# 罗盘短视频榜类目固定为「服饰内衣/服装/全部」，三层缺一不可，最后一级必须是「全部」。
+# 该商品ID在此类目下搜不到视频时直接记为「未搜索到」，不再切换其它类目兜底。
 RANK_CATEGORY_PATH = "服饰内衣/服装/全部"
-# 主类目下搜不到该商品视频时，按顺序尝试的兜底类目（同样三层点选、从页面真实请求捕获参数）。
-# 默认覆盖鞋靴类商品（店铺主营长靴/鞋），避免固定服装类目漏掉非服装商品。
-RANK_CATEGORY_FALLBACKS = tuple(
-    x.strip() for x in os.environ.get(
-        "JULIANG_RANK_CATEGORY_FALLBACKS", "鞋靴箱包/鞋靴/全部").split(",")
-    if x.strip()
-)
 # 旧「固定 N 天统计窗口」兜底值。
 # 下载闭环后默认窗口已改为**前端传入的日期范围**（未传 = 昨天单日），
 # VIDEO_DAYS 只在调用方没给 begin_date 且需要兜底时才会用到，不再作为默认文案。

@@ -130,7 +130,7 @@ function derivePipelineFromTask() {
     pipeline.message = t.message || j.message || `已下载 ${stat.value.downloaded} 个视频`
   } else if (downloadDone) {
     pipeline.stage = 'done'
-    pipeline.message = t.message || j.message || '罗盘未搜索到可下载视频，已跳过'
+    pipeline.message = t.message || j.message || '未搜索到可下载视频，已跳过'
   } else if (taskStage || j.stage) {
     pipeline.stage = taskStage || String(j.stage || '')
     pipeline.message = t.message || j.message || ''
@@ -206,7 +206,7 @@ function startResumePoll() {
       pipeline.steps = { fetch: 'done', download: 'done', upload: 'idle' }
       pipeline.stage = 'done'
       pipeline.awaitUpload = false
-      pipeline.message = j.message || '罗盘未搜索到可下载视频，已跳过'
+      pipeline.message = j.message || '未搜索到可下载视频，已跳过'
     }
     restoringPipeline = false
     persistPipeline()
@@ -340,7 +340,7 @@ function remClass(v) {
 // 结果表格状态文案与样式（每个商品一行：取数 + 下载视频 + 回传状态）
 const FLOW_LABELS = {
   done: '完成', complete: '完成', partial: '部分完成', quota_limited: '额度受限',
-  no_data: '罗盘未搜到', failed: '失败', pending: '待处理', waiting: '等待下载',
+  no_data: '未搜索到', failed: '失败', pending: '待处理', waiting: '等待下载',
   planned: '待执行', skipped_already_present: '已存在跳过', skipped: '已跳过',
   uploaded: '已上传', verified: '已核验', empty: '未执行',
   rejected_spec: '规格不符', downloaded: '已下载', downloaded_done: '已下载',
@@ -654,12 +654,12 @@ async function startPipeline() {
       return
     }
     if (!stat.value.downloaded) {
-      // 罗盘未搜索到视频：直接跳过，不算失败；结果区会逐商品展示「罗盘未搜到」
+      // 未搜索到视频：直接跳过，不算失败；结果区会逐商品展示「未搜索到」
       pipeline.steps.download = 'done'
       pipeline.awaitUpload = false
       pipeline.stage = 'done'
-      pipeline.message = j.message || '罗盘未搜索到可下载视频，已跳过'
-      msg.value = '罗盘未搜索到可下载视频，已在下方结果中标记跳过'
+      pipeline.message = j.message || '未搜索到可下载视频，已跳过'
+      msg.value = '未搜索到可下载视频，已在下方结果中标记跳过'
       return
     }
     pipeline.steps.download = 'done'

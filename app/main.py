@@ -3128,15 +3128,15 @@ def _run_download_single(task_id: str, account: Optional[str] = None,
             # 状态机制：成功数据全部跳过（不重复下载），不再误报 no_data
             summary_msg = (f"{_src_txt}无新增视频：已下载成功 {total_videos_now} 个（本次跳过已存在 "
                            f"{skipped_existing} 个，成功数据不重复处理）；商品成功 {done}，"
-                           f"罗盘未搜到跳过 {nodata}，失败 {failed}，额度跳过 {skipped}{qmsg}")
+                           f"未搜索到跳过 {nodata}，失败 {failed}，额度跳过 {skipped}{qmsg}")
             final_status = "done"
         elif int(nvids or 0) <= 0:
-            summary_msg = (f"{_src_txt}未下载到视频：商品成功 0，罗盘未搜到跳过 {nodata}，失败 {failed}，"
+            summary_msg = (f"{_src_txt}未下载到视频：商品成功 0，未搜索到跳过 {nodata}，失败 {failed}，"
                            f"额度跳过 {skipped}；视频 0 个{qmsg}")
             final_status = "no_data"
         else:
             skip_note = f"，已存在跳过 {skipped_existing}" if skipped_existing else ""
-            summary_msg = (f"{_src_txt}下载完成：商品成功 {done}，罗盘未搜到跳过 {nodata}，失败 {failed}，"
+            summary_msg = (f"{_src_txt}下载完成：商品成功 {done}，未搜索到跳过 {nodata}，失败 {failed}，"
                            f"额度跳过 {skipped}；新增视频 {nvids} 个{skip_note}{qmsg}")
             final_status = "done"
         if closure:
@@ -3275,7 +3275,7 @@ def _closure_summary(task_id: str, pids: List[str], per_product: int) -> str:
     if not buckets:
         return ""
     label = {"complete": "完成", "partial": "部分", "quota_limited": "额度不足",
-             "no_data": "罗盘未搜到跳过", "failed": "失败"}
+             "no_data": "未搜索到跳过", "failed": "失败"}
     parts = [f"{label.get(k, k)} {v}" for k, v in buckets.items()]
     return "商品状态：" + "，".join(parts)
 
@@ -4063,12 +4063,12 @@ def _run_download_auto(task_id: str, account: Optional[str],
                        f"成功商品 {done_cnt}，额度跳过 {skipped_cnt}；账号消耗：{acc_brief}")
         final_status = "done"
     elif int(videos_done or 0) <= 0:
-        summary_msg = (f"{_src_txt}未下载到视频（自动切换）：成功商品 {done_cnt}，罗盘未搜到跳过 {nodata_cnt}，"
+        summary_msg = (f"{_src_txt}未下载到视频（自动切换）：成功商品 {done_cnt}，未搜索到跳过 {nodata_cnt}，"
                        f"额度跳过 {skipped_cnt}，累计视频 0；账号消耗：{acc_brief}")
         final_status = "no_data"
     else:
         skip_note = (f"，已存在跳过 {skipped_existing_total}" if skipped_existing_total else "")
-        nodata_note = (f"，罗盘未搜到跳过 {nodata_cnt}" if nodata_cnt else "")
+        nodata_note = (f"，未搜索到跳过 {nodata_cnt}" if nodata_cnt else "")
         summary_msg = (f"{_src_txt}下载完成（自动切换）：成功商品 {done_cnt}，额度跳过 {skipped_cnt}{nodata_note}，"
                        f"累计新增视频 {videos_done}{skip_note}；账号消耗：{acc_brief}")
         final_status = "done"
@@ -4191,6 +4191,16 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             except Exception as e:  # noqa: BLE001
                 _LOG.warning("准备罗盘多账号标签页失败 task=%s: %s", task_id, str(e)[:200])
             discovery = discover_shop_channels(session)
+        # 记录各通道页面观测到的剩余额度（含 0=已用尽），账号分配页才能显示最新余量与耗尽状态。
+        for _c in discovery.channels:
+            if _c.remaining is None:
+                continue
+            try:
+                storage.record_quota(
+                    _c.key, int(_c.remaining), kind="preview",
+                    note=f"discover task={task_id} shop={_c.shop_name or _c.shop_id}")
+            except Exception:
+                pass
         # 页面未展示额度时，用**今天**已登记的额度台账兜底（不导航、不扣额度；跨天旧值不用）
         try:
             today0 = int(datetime.now().replace(hour=0, minute=0, second=0,

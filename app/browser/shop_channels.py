@@ -485,7 +485,10 @@ _PERMISSION_DENIED_MARKS = (
 
 
 def _tab_permission_blocked(tab) -> str:
-    """罗盘账号被限制查看榜单时返回原因（空串=正常）。"""
+    """罗盘页面明确提示无权限查看榜单时返回原因（空串=未发现无权限提示）。
+
+    只在罗盘标签已打开到榜单页时按页面真实文案判断，不消耗额度、不按 profile 名猜测。
+    """
     try:
         txt = str(tab.run_js(
             "return document.body ? document.body.innerText.slice(0, 1500) : ''",
@@ -494,7 +497,7 @@ def _tab_permission_blocked(tab) -> str:
         return ""
     for mark in _PERMISSION_DENIED_MARKS:
         if mark in txt:
-            return "该罗盘账号无权限查看商品榜单（需主账号在抖店后台授权），不参与分片"
+            return "罗盘页面提示无权限查看商品榜单，不参与本轮分片"
     return ""
 
 
@@ -620,7 +623,15 @@ def discover_shop_channels(session, read_remaining: bool = True,
 def format_discovery(res: DiscoveryResult) -> str:
     """把发现结果拼成一句进度文案（下载通道数/剩余额度/被忽略标签及原因）。"""
     if not res.channels:
-        return f"罗盘下载通道发现失败：{res.error or '无可用通道'}（共 {res.total_tabs} 个标签）"
+        msg = f"罗盘下载通道发现失败：{res.error or '无可用通道'}（共 {res.total_tabs} 个标签）"
+        if res.ignored:
+            ign = []
+            for it in res.ignored:
+                label = it.get("shop_name") or it.get("shop_id") or \
+                    f"标签{(it.get('tab_id') or '')[:8]}"
+                ign.append(f"{label}：{it.get('reason') or '忽略'}")
+            msg += "；忽略标签：" + "；".join(ign)
+        return msg
     parts = []
     for c in res.channels:
         rem = "未知" if c.remaining is None else str(c.remaining)
