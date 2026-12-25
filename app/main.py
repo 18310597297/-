@@ -4350,7 +4350,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                           f"source={_c.remaining_source or 'page'}"))
             except Exception:
                 pass
-        # 页面未展示额度时，用**今天**已登记的额度台账兜底（不导航、不扣额度；跨天旧值不用）
+        # 额度以页面/接口实测为准；台账只写日志提示，不再用旧台账把通道直接判死。
+        # 若实测失败（无任何 ref/接口异常）保留通道，下载时 entity_by_ref 会做真实额度校验。
         try:
             today0 = int(datetime.now().replace(hour=0, minute=0, second=0,
                                                 microsecond=0).timestamp())
@@ -4361,10 +4362,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     continue
                 rec = latest.get(c.key) or {}
                 if rec and int(rec.get("observed_at") or 0) >= today0:
-                    c.remaining = int(rec["remaining"])
-                    if c.remaining <= 0:
-                        c.usable = False
-                        c.reason = "额度台账显示今日剩余额度为 0，本通道不参与分片"
+                    _LOG.info(
+                        "通道 %s 本次未取得实时额度（台账今日记录=%s），保留通道由下载接口实测",
+                        c.shop_name or c.shop_id or c.tab_id[:8], rec.get("remaining"))
         except Exception:
             pass
         _LOG.info("罗盘通道发现 task=%s %s", task_id, format_discovery(discovery))
