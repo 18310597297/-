@@ -534,29 +534,108 @@ return (function(text){
         return None
 
 
+def _upload_panel_ready(tab) -> bool:
+    """判断是否真的进入了「上传视频」上传面板（必须出现『点击上传』区域，而不是停在素材列表）。"""
+    try:
+        if tab.ele('text:点击上传', timeout=1.5):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ready = tab.run_js("""
+return (function(){
+  var body=document.body?document.body.innerText:'';
+  if(body.indexOf('点击上传')>=0 || body.indexOf('拖拽上传')>=0) return true;
+  var ins=document.querySelectorAll('input[type=file]');
+  for(var i=0;i<ins.length;i++){
+    var r=ins[i].getBoundingClientRect();
+    if(r.width>0 && r.height>0) return true;
+  }
+  return false;
+})()
+""", timeout=6)
+        return bool(ready)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _click_exact_text_js(tab, text: str) -> bool:
+    """在页面内按完整可见文本 JS 点击（用于页签点击坐标被遮挡/未生效时兜底）。"""
+    js = """
+return (function(text){
+  var els=document.querySelectorAll('button,a,span,div,li,p,label');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var t=(e.innerText||'').replace(/\\s+/g,' ').trim();
+    if(t!==text) continue;
+    var r=e.getBoundingClientRect();
+    var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden'||st.opacity==='0') continue;
+    e.click();
+    return true;
+  }
+  return false;
+})(%s)
+""" % json.dumps(text, ensure_ascii=False)
+    try:
+        return bool(tab.run_js(js, timeout=8))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _open_upload_tab(tab, plan_id: str, timeout: float = 20.0) -> bool:
-    """打开「添加视频」抽屉并切到上传页签；失败自动重开素材抽屉 + 交替真实鼠标/元素点击重试。"""
+    """打开「添加视频」抽屉并真正切到「上传视频」页签。
+
+    关键：必须点击「上传视频」页签并确认上传面板（『点击上传』/拖拽上传区域）真的出现，
+    才能进行页面内选文件上传；不能只点完就返回，否则会停在「我的视频」列表导致：
+    - 文件其实没上传到上传页；
+    - 或上传后仍是「已选择 0/N」，最终「确定」不可用/不回传。
+    失败自动重开素材抽屉 + 交替真实鼠标/元素/JS 点击重试。
+    """
     end = time.time() + max(6.0, timeout)
     last_click_at = 0.0
     tries = 0
+
+    def _wait_ready(sec: float = 4.0) -> bool:
+        wait_end = time.time() + sec
+        while time.time() < wait_end:
+            if _upload_panel_ready(tab):
+                return True
+            time.sleep(0.5)
+        return False
+
     while time.time() < end:
+        if _upload_panel_ready(tab):
+            return True
         for label in ("上传视频", "本地上传"):
+            # 1) 真实鼠标坐标点击页签
             pos = _visible_text_center(tab, label)
             if pos:
                 try:
                     tab.actions.move_to(pos)
                     tab.actions.click()
-                    time.sleep(1.2)
-                    return True
+                    if _wait_ready(3.0):
+                        _LOG.info("已进入上传视频页签（坐标点击 %s）", label)
+                        return True
                 except Exception:  # noqa: BLE001
-                    el = tab.ele(f'text:{label}', timeout=2)
-                    if el:
-                        try:
-                            el.click()
-                            time.sleep(1.2)
-                            return True
-                        except Exception:  # noqa: BLE001
-                            pass
+                    pass
+            # 2) 元素点击
+            try:
+                el = tab.ele(f'text:{label}', timeout=2)
+                if el:
+                    try:
+                        el.click()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if _wait_ready(2.0):
+                        _LOG.info("已进入上传视频页签（元素点击 %s）", label)
+                        return True
+            except Exception:  # noqa: BLE001
+                pass
+            # 3) JS 精确文本点击
+            if _click_exact_text_js(tab, label) and _wait_ready(2.5):
+                _LOG.info("已进入上传视频页签（JS点击 %s）", label)
+                return True
         if time.time() - last_click_at >= 4:
             last_click_at = time.time()
             tries += 1
@@ -1016,7 +1095,7 @@ return (function(pid){
         # 3) 添加视频 → 上传视频（真实鼠标点击 + 自动重试/重开抽屉）
         if not _open_upload_tab(tab, str(plan_id), timeout=22):
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                    "message": "未找到『上传视频』页签（添加视频抽屉未打开；已自动重试并确认素材抽屉）"}
+                    "message": "未能进入『上传视频』上传页（未点中上传视频页签或添加视频抽屉未打开；已自动重试）"}
         time.sleep(2)
         # 4) 先启用文件选择拦截并设置文件，再用真实鼠标点击“点击上传”
         #    顺序反了会导致文件选择框没有被接管。
@@ -1064,17 +1143,31 @@ return (function(pid){
         if not seen:
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": "上传后文件未出现在文件列表或未完成勾选"}
-        # 上传完成后页面会自动勾选该文件（已选择 1/487）；
-        # 不要再点 checkbox，否则会把自动选中取消，导致「确定」不可用。
+        # 平台通常会自动勾选，但新版页面可能停在「已选择 0/N」；
+        # 仅当确实为 0 时按文件名补勾一次，避免把已自动选中的取消。
         time.sleep(1)
+        try:
+            _sel_body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+            _m_sel = re.search(r"已选择\s*(\d+)\s*/", _sel_body)
+            if _m_sel and int(_m_sel.group(1)) <= 0:
+                tab.run_js(_BATCH_SELECT_JS % json.dumps([name], ensure_ascii=False), timeout=8)
+                time.sleep(1.5)
+                _LOG.info("上传后平台未自动勾选，已按文件名补勾选 %s", name)
+        except Exception:  # noqa: BLE001
+            pass
         # 点击上传抽屉底部「确定」（只取 .oc-create-material-submit-bar-btn-group 里的按钮）
         confirm_btn = None
-        for b in tab.eles('css:.oc-create-material-submit-bar-btn-group button'):
-            try:
-                if (b.text or '').strip() == '确定' and b.states.is_enabled:
-                    confirm_btn = b
-            except Exception:
-                pass
+        _confirm_deadline = time.time() + 8.0
+        while time.time() < _confirm_deadline and confirm_btn is None:
+            for b in tab.eles('css:.oc-create-material-submit-bar-btn-group button'):
+                try:
+                    if (b.text or '').strip() == '确定' and b.states.is_enabled:
+                        confirm_btn = b
+                        break
+                except Exception:
+                    pass
+            if confirm_btn is None:
+                time.sleep(1.0)
         if not confirm_btn:
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": "『确定』按钮不可用（可能文件未勾选）"}
@@ -1371,7 +1464,7 @@ return (function(pid){
                 if not _click_text_real(tab, "添加视频"):
                     return _err_rest("failed", "点击添加视频失败")
         if not _open_upload_tab(tab, str(plan_id), timeout=22):
-            return _err_rest("failed", "未找到『上传视频』页签（添加视频抽屉未打开；已自动重试并确认素材抽屉）")
+            return _err_rest("failed", "未能进入『上传视频』上传页（未点中上传视频页签或添加视频抽屉未打开；已自动重试）")
         time.sleep(2)
 
         # 一次性把多个文件交给文件选择器，再点一次「点击上传」

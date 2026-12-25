@@ -1158,9 +1158,27 @@ def _listening_pids(port: int) -> list:
     return pids
 
 
-def _stop_port(port: int, label: str) -> bool:
-    """停止监听端口的旧进程，确保新拉取/新构建的代码真正生效。"""
-    pids = _listening_pids(port)
+def _stop_port(port: int, label: str, pid_file: Path = None) -> bool:
+    """停止旧服务进程，确保新拉取/新构建的代码真正生效。
+
+    优先用端口监听 PID；WMI 常驻进程在某些环境 netstat 看不到 LISTENING 行时，
+    再读取 logs/*.pid（启动时写入）作为兜底，避免旧后端停不掉导致无法重启。
+    """
+    pids = list(_listening_pids(port))
+    if pid_file and pid_file.exists():
+        try:
+            saved = int(pid_file.read_text(encoding="utf-8").strip())
+        except Exception:
+            saved = 0
+        if saved > 0 and str(saved) not in [str(x) for x in pids]:
+            try:
+                chk = subprocess.run(
+                    ["tasklist", "/FI", f"PID eq {saved}", "/NH"],
+                    capture_output=True, text=True, errors="replace", timeout=10)
+                if str(saved) in (chk.stdout or ""):
+                    pids.append(str(saved))
+            except Exception:
+                pass
     if not pids:
         return False
     log(f"[{label}] 发现旧进程（PID {', '.join(pids)}），正在重启以加载最新代码…")
@@ -1246,7 +1264,7 @@ def _launch_detached(cmd, cwd, log_path: Path, pid_path: Path) -> None:
 def start_backend() -> None:
     if port_in_use(PROBE_HOST, WEB_PORT):
         if service_alive(PROBE_HOST, WEB_PORT):
-            _stop_port(WEB_PORT, "后端")
+            _stop_port(WEB_PORT, "后端", ROOT / "logs" / "backend.pid")
         else:
             raise RuntimeError(f"端口 {WEB_PORT} 已被其它程序占用（不是本项目后端）")
     if port_in_use(PROBE_HOST, WEB_PORT):
@@ -1263,7 +1281,7 @@ def start_backend() -> None:
 
 def start_frontend() -> None:
     if port_in_use(FRONTEND_HOST, FRONTEND_PORT):
-        _stop_port(FRONTEND_PORT, "前端")
+        _stop_port(FRONTEND_PORT, "前端", ROOT / "logs" / "frontend.pid")
     if port_in_use(FRONTEND_HOST, FRONTEND_PORT):
         raise RuntimeError(f"旧前端进程未能停止，端口 {FRONTEND_PORT} 仍被占用")
     log(f"[前端] 启动 Vite：{FRONTEND_URL}")
