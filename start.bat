@@ -297,36 +297,19 @@ def git(*args: str, check: bool = False, timeout: int = 120) -> subprocess.Compl
     return cp
 
 
-def git_fetch_retry(timeout: int = 120, attempts: int = 3) -> subprocess.CompletedProcess:
-    """访问 GitHub 失败/连接被重置时自动重试；第二轮起改用 HTTP/1.1 兼容不稳定网络。"""
-    last = subprocess.CompletedProcess(["git", "fetch"], 1, "", "fetch failed")
-    for i in range(1, attempts + 1):
-        try:
-            cp = git("fetch", "origin", timeout=timeout)
-        except subprocess.TimeoutExpired:
-            cp = subprocess.CompletedProcess(["git", "fetch"], 1, "", "连接 GitHub 超时")
-        if cp.returncode == 0:
-            return cp
-        last = cp
-        if i < attempts:
-            msg = ((cp.stderr or cp.stdout or "").strip().splitlines() or [""])[-1][:140]
-            log(f"[git] 连接 GitHub 失败（{msg}），第 {i}/{attempts} 次重试…")
-            time.sleep(2 * i)
-            try:
-                cp2 = git("-c", "http.version=HTTP/1.1", "fetch", "origin", timeout=timeout)
-            except subprocess.TimeoutExpired:
-                cp2 = subprocess.CompletedProcess(["git", "fetch"], 1, "", "连接 GitHub 超时")
-            if cp2.returncode == 0:
-                return cp2
-            last = cp2
-    return last
-
+# Git 网络快速失败参数：直连无代理网络容易长时间卡住，限制低速/超时后迅速切换镜像
+_GIT_FAST_FAIL = [
+    "-c", "http.version=HTTP/1.1",
+    "-c", "http.lowSpeedLimit=1000",
+    "-c", "http.lowSpeedTime=15",
+]
 
 # 直连 GitHub 不通时自动尝试的国内镜像（可用 JULIANG_GITHUB_MIRROR 环境变量覆盖，多个用逗号分隔）
+# 顺序按国内实测可用性排列，ghfast 放最后避免首轮踩死镜像
 GITHUB_MIRRORS = [
-    "https://ghfast.top/",
     "https://ghproxy.net/",
     "https://gh-proxy.com/",
+    "https://ghfast.top/",
 ]
 
 
@@ -336,39 +319,116 @@ def _mirror_prefixes() -> list[str]:
     return [x if x.endswith("/") else x + "/" for x in items]
 
 
+def _sync_hint_path() -> Path:
+    return ROOT / ".git" / "juliang_sync_hint.json"
+
+
+def _read_sync_hint() -> str:
+    """读取上次成功的拉取方式（direct 或 mirror:<prefix>），下次优先使用减少失败等待。"""
+    try:
+        import json
+        raw = _sync_hint_path().read_text(encoding="utf-8")
+        return str(json.loads(raw).get("endpoint") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _write_sync_hint(endpoint: str) -> None:
+    try:
+        import json
+        p = _sync_hint_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"endpoint": endpoint, "updated": int(time.time())}), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _direct_fetch_timeout(timeout: int) -> int:
+    try:
+        return max(8, min(35, int(os.environ.get("JULIANG_GIT_DIRECT_TIMEOUT", "25"))))
+    except Exception:  # noqa: BLE001
+        return 25
+
+
+def _mirror_fetch_timeout(timeout: int) -> int:
+    try:
+        return max(10, min(90, int(os.environ.get("JULIANG_GIT_MIRROR_TIMEOUT", "45"))))
+    except Exception:  # noqa: BLE001
+        return 45
+
+
+def _fetch_direct_once(timeout: int) -> subprocess.CompletedProcess:
+    try:
+        return git(*_GIT_FAST_FAIL, "fetch", "origin", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(["git", "fetch"], 1, "", f"直连 GitHub 超时（>{timeout}s）")
+
+
+def _fetch_mirror_once(url: str, timeout: int) -> subprocess.CompletedProcess:
+    try:
+        return run(
+            ["git", "-c", "credential.helper=", *_GIT_FAST_FAIL,
+             "fetch", "--no-tags", url, "+refs/heads/*:refs/remotes/origin/*"],
+            cwd=ROOT, timeout=timeout,
+            env={"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"},
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(["git", "fetch"], 1, "", f"镜像超时（>{timeout}s）")
+
+
+def _tail_line(cp: subprocess.CompletedProcess) -> str:
+    return ((cp.stderr or cp.stdout or "").strip().splitlines() or [""])[-1][:140]
+
+
 def fetch_origin_with_mirrors(timeout: int = 120, attempts: int = 3) -> tuple[subprocess.CompletedProcess, str]:
-    """拉取远端：先直连 origin（带重试），全部失败后自动改用国内 GitHub 镜像。
+    """无代理网络拉取远端：快速失败直连 1 次 → 依次尝试国内镜像，并记住上次成功通道。
 
     返回 (CompletedProcess, 使用的镜像前缀)；直连成功时镜像前缀为空串。
     镜像仅用于拉取公开仓库代码，匿名访问，不发送本机 GitHub 凭据。
     """
-    cp = git_fetch_retry(timeout=timeout, attempts=attempts)
-    if cp.returncode == 0:
-        return cp, ""
     probe = git("remote", "get-url", "origin")
     base = probe.stdout.strip() if probe.returncode == 0 else ""
     if not base:
         base = REPO_URL
-    if "github.com" not in base:
-        return cp, ""
-    for prefix in _mirror_prefixes():
-        murl = prefix + base
-        log(f"[git] 直连 GitHub 不通，尝试国内镜像：{prefix}")
-        try:
-            mcp = run(
-                ["git", "-c", "credential.helper=", "-c", "http.version=HTTP/1.1",
-                 "fetch", "--no-tags", murl, "+refs/heads/*:refs/remotes/origin/*"],
-                cwd=ROOT, timeout=timeout,
-                env={"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"},
-            )
-        except subprocess.TimeoutExpired:
-            mcp = subprocess.CompletedProcess(["git", "fetch"], 1, "", "连接镜像超时")
-        if mcp.returncode == 0:
+    is_github = "github.com" in base
+    prefixes = _mirror_prefixes() if is_github else []
+    hint = _read_sync_hint()
+
+    jobs: list[tuple[str, str]] = []
+    if is_github:
+        jobs.append(("direct", ""))
+    for pre in prefixes:
+        jobs.append(("mirror", pre))
+    # 上次成功的通道放最前（若仍可用则直接成功，不再反复撞直连/其它镜像）
+    if hint:
+        want = ("direct", "") if hint == "direct" else ("mirror", hint[7:] if hint.startswith("mirror:") else "")
+        if want in jobs:
+            jobs.remove(want)
+            jobs.insert(0, want)
+
+    last = subprocess.CompletedProcess(["git", "fetch"], 1, "", "fetch failed")
+    dtimeout = _direct_fetch_timeout(timeout)
+    mtimeout = _mirror_fetch_timeout(timeout)
+    for kind, prefix in jobs:
+        if kind == "direct":
+            log(f"[git] 尝试直连 GitHub（限时 {dtimeout}s）…")
+            cp = _fetch_direct_once(dtimeout)
+            if cp.returncode == 0:
+                _write_sync_hint("direct")
+                return cp, ""
+            last = cp
+            log(f"[git] 直连不可用：{_tail_line(cp)}")
+            continue
+        url = prefix + base
+        log(f"[git] 尝试国内镜像：{prefix}")
+        cp = _fetch_mirror_once(url, mtimeout)
+        if cp.returncode == 0:
+            _write_sync_hint("mirror:" + prefix)
             log(f"[git] 已通过国内镜像获取代码/远端信息：{prefix}")
-            return mcp, prefix
-        msg = ((mcp.stderr or mcp.stdout or "").strip().splitlines() or [""])[-1][:140]
-        log(f"[git] 镜像 {prefix} 拉取失败：{msg}")
-    return cp, ""
+            return cp, prefix
+        last = cp
+        log(f"[git] 镜像 {prefix} 不可用：{_tail_line(cp)}")
+    return last, ""
 
 
 def port_in_use(host: str, port: int) -> bool:
@@ -1017,6 +1077,9 @@ def push_if_needed(can_push: bool, note: str) -> None:
     if not can_push:
         log(f"\n[git] {note}")
         return
+    if os.environ.get("JULIANG_SKIP_PUSH", "").strip() in ("1", "true", "True", "yes"):
+        log("\n[git] JULIANG_SKIP_PUSH 已开启，跳过推送（仅拉取/启动）")
+        return
     status = git("status", "--porcelain").stdout.strip()
     branch = git("branch", "--show-current").stdout.strip() or "main"
     ahead = "0"
@@ -1037,25 +1100,19 @@ def push_if_needed(can_push: bool, note: str) -> None:
                 raise RuntimeError("git commit 失败：" + text[:800])
     log(f"[git] 推送到 origin/{branch} …")
     push = subprocess.CompletedProcess(["git", "push"], 1, "", "push failed")
-    for i in range(1, 4):
+    for i in range(1, 3):
         try:
-            push = git("push", "origin", "HEAD", timeout=90)
+            push = git(*_GIT_FAST_FAIL, "push", "origin", "HEAD", timeout=45)
         except subprocess.TimeoutExpired:
-            push = subprocess.CompletedProcess(["git", "push"], 1, "", "连接 GitHub 超时")
+            push = subprocess.CompletedProcess(["git", "push"], 1, "", "推送 GitHub 超时（>45s）")
         if push.returncode == 0:
             break
-        if i < 3:
-            log(f"[git] 推送失败，第 {i}/3 次重试…")
-            time.sleep(3 * i)
-            try:
-                push = git("-c", "http.version=HTTP/1.1", "push", "origin", "HEAD", timeout=90)
-            except subprocess.TimeoutExpired:
-                push = subprocess.CompletedProcess(["git", "push"], 1, "", "连接 GitHub 超时")
-            if push.returncode == 0:
-                break
+        if i < 2:
+            log(f"[git] 推送失败（{_tail_line(push)}），重试一次…")
+            time.sleep(3)
     if push.returncode != 0:
-        log("[git] 推送失败（本地服务仍会启动）：请检查网络/代理，或手动执行 git push -u origin main 完成 GitHub 登录授权\n"
-            + (push.stderr or push.stdout).strip()[:800])
+        log("[git] 推送失败（本地服务仍会启动）：目标机器无代理时只需拉取可不推送（设置 JULIANG_SKIP_PUSH=1），"
+            "或稍后手动执行 git push -u origin main\n" + (push.stderr or push.stdout).strip()[:800])
     else:
         log("[git] 已推送")
 
