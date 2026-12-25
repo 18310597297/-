@@ -141,7 +141,7 @@ def _trimmed_copy(src: Path, max_secs: float) -> tuple:
         pass
     exe = _ffmpeg_exe()
     if not exe:
-        return None, "未找到 ffmpeg（可设 JULIANG_FFMPEG，或安装 imageio-ffmpeg）"
+        return None, _ffmpeg_missing_msg()
     cmd = [
         exe, "-y", "-i", str(src), "-t", f"{max_secs:.3f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
@@ -275,13 +275,33 @@ def _spec_problem(width: int, height: int) -> str:
 
 
 _FFMPEG_INSTALL_LOCK = threading.Lock()
-_FFMPEG_INSTALL_TRIED = False
+_FFMPEG_INSTALL_AT = 0.0
+_FFMPEG_LAST_ERROR = ""
+_FFMPEG_RETRY_SECONDS = 300.0
+_FFMPEG_PIP_INDEXES = [
+    "",  # 默认源
+    "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "https://mirrors.aliyun.com/pypi/simple/",
+]
 
 
 def _ffmpeg_lookup() -> str:
     env = os.environ.get("JULIANG_FFMPEG", "").strip()
     if env and Path(env).exists():
         return env
+    # 支持把 ffmpeg.exe 放到项目 tools/ 或 data/tools/ 目录，离线机器也能直接用
+    try:
+        root = Path(__file__).resolve().parents[2]
+        for cand in (
+            root / "tools" / "ffmpeg.exe",
+            root / "tools" / "ffmpeg",
+            root / "bin" / "ffmpeg.exe",
+            root / "data" / "tools" / "ffmpeg.exe",
+        ):
+            if cand.exists():
+                return str(cand)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import imageio_ffmpeg  # type: ignore
         exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -289,27 +309,80 @@ def _ffmpeg_lookup() -> str:
             return exe
     except Exception:  # noqa: BLE001
         pass
-    return shutil.which("ffmpeg") or ""
+    found = shutil.which("ffmpeg") or ""
+    if found:
+        return found
+    for p in (
+        r"C:\ffmpeg\bin\ffmpeg.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links\ffmpeg.exe"),
+        os.path.expandvars(r"%ProgramData%\chocolatey\bin\ffmpeg.exe"),
+    ):
+        try:
+            if Path(p).exists():
+                return p
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
+def _pip_install_imageio_ffmpeg() -> str:
+    """尝试从默认源及国内 PyPI 镜像安装 imageio-ffmpeg；成功返回空串，失败返回错误摘要。"""
+    env_idx = os.environ.get("JULIANG_PIP_INDEX", "").strip()
+    indexes = list(_FFMPEG_PIP_INDEXES)
+    if env_idx:
+        indexes = [env_idx] + [x for x in indexes if x != env_idx]
+    last_err = ""
+    for idx in indexes:
+        cmd = [sys.executable, "-m", "pip", "install", "--quiet",
+               "--disable-pip-version-check", "--timeout", "20", "--retries", "1",
+               "imageio-ffmpeg>=0.4.9"]
+        if idx:
+            cmd += ["-i", idx]
+        source = idx or "默认源"
+        try:
+            cp = subprocess.run(cmd, timeout=120, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+            if cp.returncode == 0 and _ffmpeg_lookup():
+                return ""
+            tail = ((cp.stderr or cp.stdout or "").strip().splitlines() or [""])[-1][:180]
+            last_err = f"{source}: {tail}"
+        except Exception as e:  # noqa: BLE001
+            last_err = f"{source}: {str(e).splitlines()[0][:160]}"
+        _LOG.info("imageio-ffmpeg 安装源 %s 失败：%s", source, last_err)
+    return last_err or "未知错误"
 
 
 def _ffmpeg_exe() -> str:
-    """定位 ffmpeg：环境变量 > imageio-ffmpeg 内置 > PATH；都缺时自动 pip 安装一次。"""
+    """定位 ffmpeg：环境变量/项目内置 > imageio-ffmpeg > PATH；缺失时自动 pip 安装（含国内镜像）。"""
     exe = _ffmpeg_lookup()
     if exe:
         return exe
-    global _FFMPEG_INSTALL_TRIED
+    global _FFMPEG_INSTALL_AT, _FFMPEG_LAST_ERROR
     with _FFMPEG_INSTALL_LOCK:
-        if not _FFMPEG_INSTALL_TRIED:
-            _FFMPEG_INSTALL_TRIED = True
-            try:
-                _LOG.info("未检测到 ffmpeg，尝试自动安装 imageio-ffmpeg（自带 ffmpeg 二进制）…")
-                subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "--quiet",
-                     "--disable-pip-version-check", "imageio-ffmpeg>=0.4.9"],
-                    timeout=180, check=True, capture_output=True)
-            except Exception as e:  # noqa: BLE001
-                _LOG.warning("自动安装 imageio-ffmpeg 失败：%s", str(e).splitlines()[0][:160])
-        return _ffmpeg_lookup()
+        exe = _ffmpeg_lookup()
+        if exe:
+            return exe
+        now = time.time()
+        if _FFMPEG_LAST_ERROR and now - _FFMPEG_INSTALL_AT < _FFMPEG_RETRY_SECONDS:
+            return ""
+        _FFMPEG_INSTALL_AT = now
+        _LOG.info("未检测到 ffmpeg，尝试自动安装 imageio-ffmpeg（自带 ffmpeg 二进制）…")
+        err = _pip_install_imageio_ffmpeg()
+        exe = _ffmpeg_lookup()
+        if exe:
+            _FFMPEG_LAST_ERROR = ""
+            _LOG.info("ffmpeg 已就绪：%s", exe)
+            return exe
+        _FFMPEG_LAST_ERROR = err[:220]
+        _LOG.warning("自动安装 imageio-ffmpeg 失败：%s", _FFMPEG_LAST_ERROR)
+        return ""
+
+
+def _ffmpeg_missing_msg() -> str:
+    if _FFMPEG_LAST_ERROR:
+        return (f"未找到 ffmpeg；自动安装 imageio-ffmpeg 失败：{_FFMPEG_LAST_ERROR}；"
+                "可设 JULIANG_FFMPEG 指向已有 ffmpeg.exe，或手动 pip install imageio-ffmpeg")
+    return "未找到 ffmpeg（可设 JULIANG_FFMPEG，或安装 imageio-ffmpeg）"
 
 
 def _upscaled_copy(src: Path, width: int, height: int) -> tuple:
@@ -337,7 +410,7 @@ def _upscaled_copy(src: Path, width: int, height: int) -> tuple:
         return out, ""
     exe = _ffmpeg_exe()
     if not exe:
-        return None, "未找到 ffmpeg（可设 JULIANG_FFMPEG，或安装 imageio-ffmpeg）"
+        return None, _ffmpeg_missing_msg()
     # force_original_aspect_ratio=increase + crop 保证输出精确目标宽高（如 720x1276→720x1280），
     # setsar=1 清除原片的非 1:1 采样比，避免 ffmpeg 为保持显示比例把宽度改成 722 导致平台拒绝。
     vf = (f"scale={width}:{height}:flags=lanczos:force_original_aspect_ratio=increase,"

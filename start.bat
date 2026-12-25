@@ -191,6 +191,7 @@ if sys.version_info < (3, 9):
         ("DrissionPage", "DrissionPage>=4.1.1.4"),
         ("requests", "requests>=2.31"),
         ("websocket", "websocket-client==1.6.4"),
+        ("imageio_ffmpeg", "imageio-ffmpeg==0.4.9"),
     ]
 else:
     REQUIRED_PKGS = [
@@ -200,6 +201,7 @@ else:
         ("DrissionPage", "DrissionPage>=4.1.1.4"),
         ("requests", "requests>=2.31"),
         ("websocket", "websocket-client>=1.7"),
+        ("imageio_ffmpeg", "imageio-ffmpeg>=0.4.9"),
     ]
 
 def _browser_candidates() -> list[str]:
@@ -923,16 +925,25 @@ def find_chrome() -> str | None:
 def pip_install(specs: list[str]) -> bool:
     if not specs:
         return True
-    cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-           "--no-input", *specs]
-    for attempt in (1, 2):
-        log(f"[安装] pip install {' '.join(specs)}" + ("（重试）" if attempt > 1 else ""))
+    env_idx = os.environ.get("JULIANG_PIP_INDEX", "").strip()
+    indexes = [env_idx] if env_idx else []
+    for m in ("https://pypi.tuna.tsinghua.edu.cn/simple",
+              "https://mirrors.aliyun.com/pypi/simple/"):
+        if m not in indexes:
+            indexes.append(m)
+    indexes.insert(0, "")  # 先试默认源，失败/超时再切国内镜像
+    for idx in indexes:
+        cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+               "--no-input", "--timeout", "20", "--retries", "1",
+               *(["-i", idx] if idx else []), *specs]
+        source = idx or "默认源"
+        log(f"[安装] pip install（{source}）{' '.join(specs)}")
         try:
             r = subprocess.run(cmd)
             if r.returncode == 0:
                 return True
         except Exception as e:  # noqa: BLE001
-            log(f"[错误] pip 安装失败：{e}")
+            log(f"[错误] pip 安装失败（{source}）：{e}")
         time.sleep(1)
     return False
 
