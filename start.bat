@@ -1098,6 +1098,10 @@ def push_if_needed(can_push: bool, note: str) -> None:
             text = (cp.stderr or cp.stdout or "").strip()
             if "nothing to commit" not in text:
                 raise RuntimeError("git commit 失败：" + text[:800])
+    if _read_sync_hint().startswith("mirror:") and os.environ.get("JULIANG_FORCE_PUSH", "").strip() not in ("1", "true", "True"):
+        log("[git] 当前网络需通过国内镜像拉取（直连 GitHub 不通），跳过自动推送；本地改动已提交，"
+            "联网后手动 git push 即可（需要强制尝试可设 JULIANG_FORCE_PUSH=1）")
+        return
     log(f"[git] 推送到 origin/{branch} …")
     push = subprocess.CompletedProcess(["git", "push"], 1, "", "push failed")
     for i in range(1, 3):
