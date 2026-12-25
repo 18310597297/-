@@ -2454,6 +2454,14 @@ def _build_product_flows(task_id: str) -> dict:
                 "downloaded_videos": max(int(dl.get("downloaded_videos") or 0), n_vid, dl_rec_n if fixed_dl else 0),
                 "missing_videos": int(dl.get("missing_videos") or 0),
                 "message": str(dl.get("message") or ""),
+                "rank_category": str(
+                    dl.get("rank_category")
+                    or (fixed_dl.get("rank_category") if fixed_dl else "")
+                    or ""
+                ),
+                "categories_checked": _parse_checked_categories(
+                    dl if dl.get("categories_checked") else (fixed_dl or {})
+                ),
                 "not_found": bool(dl_show_n == 0 and dl_status == "no_data"),
                 "issues": dl_issues,
                 "issues_count": len(dl_issues),
@@ -3251,8 +3259,13 @@ def _pending_targets(task_id: str, targets: List[Dict[str, str]], per_product: i
             d = downloads.get(pid) or {}
             fixed = _fixed_terminal_download(task_id, pid) or {}
             dst = str(fixed.get("download_status") or d.get("download_status") or "")
-            if dst in ("complete", "no_data"):
+            if dst == "complete":
                 continue
+            if dst == "no_data":
+                row_chk = fixed if str(fixed.get("download_status") or "") else d
+                if not _download_needs_category_recheck(row_chk):
+                    continue
+                # 旧类目配置下无结果：新增类目后允许重新搜索
             out.append(t)
         return out
     out: List[Dict[str, str]] = []
@@ -3312,6 +3325,59 @@ def _closure_summary(task_id: str, pids: List[str], per_product: int) -> str:
 _FIXED_DL_STATUSES = ("complete", "no_data", "failed")
 
 
+def _norm_rank_cat_path(raw) -> List[str]:
+    parts = [x.strip() for x in str(raw or "").split("/")]
+    if len(parts) != 3 or any(not x for x in parts):
+        return []
+    return parts
+
+
+def _configured_rank_categories() -> List[str]:
+    """当前配置的类目列表（主类目 + 兜底类目），按顺序返回三层路径字符串。"""
+    from . import config
+    main = _norm_rank_cat_path(getattr(config, "RANK_CATEGORY_PATH", "")) or [
+        "服饰内衣", "服装", "全部"
+    ]
+    out = ["/".join(main)]
+    for raw in (getattr(config, "RANK_CATEGORY_FALLBACKS", None) or []):
+        p = _norm_rank_cat_path(raw)
+        label = "/".join(p)
+        if label and label not in out:
+            out.append(label)
+    return out
+
+
+def _parse_checked_categories(row: Dict[str, object]) -> List[str]:
+    raw = (row or {}).get("categories_checked")
+    if isinstance(raw, list):
+        return [str(x) for x in raw if str(x)]
+    if not raw:
+        return []
+    try:
+        val = json.loads(str(raw))
+        if isinstance(val, list):
+            return [str(x) for x in val if str(x)]
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
+def _download_needs_category_recheck(row: Dict[str, object]) -> bool:
+    """旧 no_data 是否因当前类目配置变化（新增兜底类目）需要重新搜索。
+
+    只有当前配置的类目未全部包含在历史「已查类目」里时才重查；
+    历史没有记录已查类目的 no_data 视为需要重查一次（重查后会写入新记录）。
+    已下载成功的 complete/failed 不重查。
+    """
+    if not row:
+        return False
+    if str(row.get("download_status") or "") != "no_data":
+        return False
+    configured = set(_configured_rank_categories())
+    checked = set(_parse_checked_categories(row))
+    return not configured.issubset(checked)
+
+
 def _same_date_fixed_download(task_id: str, product_id: str) -> Dict[str, object]:
     """同一业务日期**其它任务**里已固定的终态下载记录（complete/no_data/failed）。
 
@@ -3332,8 +3398,11 @@ def _same_date_fixed_download(task_id: str, product_id: str) -> Dict[str, object
             if str(row.get("product_id") or "") != pid:
                 continue
             st = str(row.get("download_status") or "")
-            if st in _FIXED_DL_STATUSES:
-                latest[st] = row
+            if st not in _FIXED_DL_STATUSES:
+                continue
+            if st == "no_data" and _download_needs_category_recheck(row):
+                continue
+            latest[st] = row
         for st in ("complete", "no_data", "failed"):
             if st in latest:
                 return latest[st]
@@ -3347,7 +3416,8 @@ def _fixed_terminal_download(task_id: str, product_id: str) -> Dict[str, object]
     try:
         own = storage.get_download(task_id, product_id) or {}
         if str(own.get("download_status") or "") in _FIXED_DL_STATUSES:
-            return own
+            if not _download_needs_category_recheck(own):
+                return own
     except Exception:  # noqa: BLE001
         pass
     return _same_date_fixed_download(task_id, product_id)
@@ -3700,6 +3770,13 @@ def _persist_download_detail(task_id: str, detail: dict, round_targets: List, ac
             "date_to": date_to or "",
             "download_status": dl_status,
         }
+        # 记录实际命中/检查的罗盘类目；未查询的目标（额度跳过等）不覆盖旧值
+        if "rank_category" in r or "rank_categories_checked" in r:
+            fields["rank_category"] = str(r.get("rank_category") or "")
+            fields["categories_checked"] = json.dumps(
+                [str(x) for x in (r.get("rank_categories_checked") or []) if str(x)],
+                ensure_ascii=False,
+            )
         if dl_status == "complete" and legacy_status not in ("done", "no_data"):
             fields["status"] = "done" if combined_count > 0 else "no_data"
         elif dl_status == "quota_limited" and legacy_status in ("pending", "running", "skipped"):

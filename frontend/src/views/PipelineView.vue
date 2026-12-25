@@ -1104,6 +1104,8 @@ onBeforeUnmount(() => {
                   <span v-if="f.download?.status === 'no_data'" class="small muted">已跳过（商品级只下载一次，不重复重试）</span>
                   <span v-else class="small muted">{{ f.download?.video_count || 0 }} 个 · {{ fmtBytes(f.download?.video_bytes) }}</span>
                 </div>
+                <div v-if="f.download?.rank_category" class="cell-sub" style="color: var(--accent)">来源类目：{{ f.download.rank_category }}</div>
+                <div v-else-if="(f.download?.categories_checked || []).length" class="cell-sub faint" :title="(f.download?.categories_checked || []).join('、')">已查类目：{{ (f.download?.categories_checked || []).join('、') }}</div>
                 <button
                   v-if="(f.videos || []).length"
                   type="button"

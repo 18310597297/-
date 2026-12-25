@@ -236,6 +236,10 @@ _DOWNLOAD_EXTRA_COLS = {
     # 下载异常/不支持项（JSON 数组）：{video_id,author,video_fp,status,message}，
     # status=unsupported 为终态（下次跳过不重试），其余可重试；前端展示追溯。
     "issues_json": "TEXT DEFAULT '[]'",
+    # 罗盘短视频榜实际命中类目（如 服饰内衣/服装/全部、鞋靴箱包/鞋靴/全部）
+    "rank_category": "TEXT DEFAULT ''",
+    # 本次实际已检查的类目列表 JSON；配置新增类目后据此判断旧 no_data 是否需要重查
+    "categories_checked": "TEXT DEFAULT '[]'",
 }
 
 # tasks 表后加的列（老库自动迁移）

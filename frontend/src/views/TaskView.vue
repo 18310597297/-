@@ -1293,6 +1293,8 @@ onBeforeUnmount(() => {
                   <span class="pill" :class="flowPillClass(f.download.status)">{{ flowLabel(f.download.status) }}</span>
                   <div class="cell-sub">{{ f.download.video_count }} 个视频 · {{ fmtBytes(f.download.video_bytes) }}<template v-if="f.download.video_count"> · 已成功不再重复下载</template></div>
                   <div v-if="f.download.not_found" class="cell-sub" style="color: var(--amber)">未搜索到可下载视频</div>
+                  <div v-if="f.download.rank_category" class="cell-sub" style="color: var(--accent)">来源类目：{{ f.download.rank_category }}</div>
+                  <div v-else-if="(f.download.categories_checked || []).length" class="cell-sub faint" :title="(f.download.categories_checked || []).join('、')">已查类目：{{ (f.download.categories_checked || []).join('、') }}</div>
                   <div v-if="f.download.issues_count" class="cell-sub" style="color: var(--amber)">不支持/下载异常 {{ f.download.issues_count }} 条 · 见展开详情</div>
                   <div v-if="f.download.message" class="cell-sub faint" :title="f.download.message">{{ String(f.download.message).slice(0, 36) }}</div>
                 </td>
@@ -1344,6 +1346,8 @@ onBeforeUnmount(() => {
                       <span class="pill info">全部视频 {{ f.videos.length }} 个</span>
                       <span v-if="f.download.expected_videos" class="pill">榜单预期 {{ f.download.expected_videos }}</span>
                       <span v-if="f.download.missing_videos" class="pill warn">缺失 {{ f.download.missing_videos }}</span>
+                      <span v-if="f.download.rank_category" class="pill info">来源类目：{{ f.download.rank_category }}</span>
+                      <span v-else-if="(f.download.categories_checked || []).length" class="pill">已查类目：{{ (f.download.categories_checked || []).join('、') }}</span>
                       <span v-if="f.download.message" class="small muted">{{ f.download.message }}</span>
                       <span v-if="f.upload.message" class="small muted">{{ f.upload.message }}</span>
                     </div>
@@ -1351,6 +1355,7 @@ onBeforeUnmount(() => {
                       <div class="cell-strong">未搜索到可下载视频</div>
                       <div class="small" style="margin-top: 4px">
                         罗盘短视频榜未返回该商品ID的视频（状态：{{ flowLabel(f.download.status) }}）。
+                        <template v-if="(f.download.categories_checked || []).length">已检查类目：{{ (f.download.categories_checked || []).join('、') }}。</template>
                         <template v-if="f.download.message">原因：{{ f.download.message }}</template>
                       </div>
                     </div>
