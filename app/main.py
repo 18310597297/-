@@ -4385,9 +4385,11 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             if ch is None:
                 if created and tid:
                     _cleanup_ids([tid])
-                rec = (disc.channels or [{}])[0] if (disc.channels or []) else {}
+                rec = (disc.channels or [None])[0]
                 _LOG.info("罗盘用户未纳入并行 task=%s user=%s reason=%s",
-                          task_id, name, rec.get("reason") or disc.error or "未取得可用额度")
+                          task_id, name,
+                          (getattr(rec, "reason", "") if rec is not None else "")
+                          or disc.error or "未取得可用额度")
                 return []
             if created and ch.tab_id:
                 _remember_ids([str(ch.tab_id)])
