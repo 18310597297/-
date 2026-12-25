@@ -134,7 +134,8 @@ set "RC=%ERRORLEVEL%"
 
 echo.
 if "%RC%"=="0" (
-  echo [done] Launcher finished ^(service stopped, or was already running^).
+  echo [done] Backend/frontend are running in background.
+  echo        Closing this window will NOT stop them.
 ) else (
   echo [done] Startup script exited with code %RC%. See log above.
 )
@@ -1177,6 +1178,71 @@ def _stop_port(port: int, label: str) -> bool:
     return True
 
 
+def _powershell_exe() -> str:
+    ps = shutil.which("powershell") or shutil.which("powershell.exe")
+    if ps:
+        return ps
+    cand = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                        "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return cand if os.path.exists(cand) else ""
+
+
+def _launch_detached(cmd, cwd, log_path: Path, pid_path: Path) -> None:
+    """彻底脱离当前终端启动后台进程（WMI 创建，关闭终端/Launcher 后仍继续运行）。
+
+    直接 Popen(DETACHED_PROCESS) 在 Windows Terminal 等带 Kill-on-Close Job 的
+    终端里仍可能被一起结束；改由 WMI Win32_Process.Create 启动，父进程不属于
+    当前终端 Job，关闭终端不会停止后端/前端。失败时退回普通 DETACHED_PROCESS。
+    """
+    if os.name != "nt":
+        out = open(log_path, "ab")
+        subprocess.Popen(cmd, cwd=str(cwd), stdout=out, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        out.close()
+        return
+    import base64
+    ps = _powershell_exe()
+
+    def _q(s) -> str:
+        return "'" + str(s).replace("'", "''") + "'"
+
+    err_path = str(log_path) + ".err"
+    arg_line = " ".join('"' + str(c).replace('"', '\\"') + '"' for c in cmd[1:])
+    inner = (
+        "$ErrorActionPreference='Stop'; "
+        f"$p = Start-Process -FilePath {_q(cmd[0])} -ArgumentList {_q(arg_line)} "
+        f"-WorkingDirectory {_q(cwd)} -RedirectStandardOutput {_q(log_path)} "
+        f"-RedirectStandardError {_q(err_path)} -WindowStyle Hidden -PassThru; "
+        f"Set-Content -LiteralPath {_q(pid_path)} -Value $p.Id -Encoding Ascii"
+    )
+    if ps:
+        inner_b64 = base64.b64encode(inner.encode("utf-16le")).decode("ascii")
+        wmi_cmd = (f'"{ps}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden '
+                   f'-EncodedCommand {inner_b64}')
+        outer = (
+            "$ErrorActionPreference='Stop'; "
+            "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            f"-Arguments @{{CommandLine={_q(wmi_cmd)}; CurrentDirectory={_q(cwd)}}}; "
+            "if ($r.ReturnValue -ne 0) { exit 1 }"
+        )
+        outer_b64 = base64.b64encode(outer.encode("utf-16le")).decode("ascii")
+        try:
+            cp = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                 "-EncodedCommand", outer_b64],
+                                capture_output=True, text=True, timeout=25)
+            if cp.returncode == 0:
+                return
+        except Exception:
+            pass
+    # 回退：普通脱离进程组（至少不依赖 stdio，但可能受终端 Job 影响）
+    out = open(log_path, "ab")
+    subprocess.Popen(cmd, cwd=str(cwd), stdout=out, stderr=subprocess.STDOUT,
+                     stdin=subprocess.DEVNULL,
+                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS,
+                     close_fds=True)
+    out.close()
+
+
 def start_backend() -> None:
     if port_in_use(PROBE_HOST, WEB_PORT):
         if service_alive(PROBE_HOST, WEB_PORT):
@@ -1188,16 +1254,11 @@ def start_backend() -> None:
     log(f"\n[后端] 启动 uvicorn：{BACKEND_URL}")
     logs = ROOT / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    out = open(logs / "backend_auto.log", "a", encoding="utf-8")
     cmd = [sys.executable, "-u", "-m", "uvicorn", "app.main:app",
            "--host", WEB_HOST, "--port", str(WEB_PORT), "--log-level", "warning"]
-    flags = 0
-    if os.name == "nt":
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-    subprocess.Popen(cmd, cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    _launch_detached(cmd, ROOT, logs / "backend_auto.log", logs / "backend.pid")
     if not wait_backend(timeout=40):
-        raise RuntimeError(f"后端启动超时，请查看 {logs / 'backend_auto.log'}")
+        raise RuntimeError(f"后端启动超时，请查看 {logs / 'backend_auto.log'} 与 backend_auto.log.err")
 
 
 def start_frontend() -> None:
@@ -1206,20 +1267,24 @@ def start_frontend() -> None:
     if port_in_use(FRONTEND_HOST, FRONTEND_PORT):
         raise RuntimeError(f"旧前端进程未能停止，端口 {FRONTEND_PORT} 仍被占用")
     log(f"[前端] 启动 Vite：{FRONTEND_URL}")
-    npm = shutil.which("npm") or shutil.which("npm.cmd")
-    if not npm:
-        raise RuntimeError("未找到 npm，无法启动前端")
+    node = shutil.which("node") or shutil.which("node.exe")
+    if not node:
+        npm0 = shutil.which("npm") or shutil.which("npm.cmd")
+        if npm0:
+            cand = Path(npm0).with_name("node.exe")
+            if cand.exists():
+                node = str(cand)
+    if not node:
+        raise RuntimeError("未找到 node，无法启动前端")
+    vite_js = ROOT / "frontend" / "node_modules" / "vite" / "bin" / "vite.js"
+    if not vite_js.exists():
+        raise RuntimeError(f"未找到前端 Vite 入口：{vite_js}")
     logs = ROOT / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    out = open(logs / "frontend_auto.log", "a", encoding="utf-8")
-    cmd = [npm, "run", "dev", "--", "--host", FRONTEND_HOST, "--port", str(FRONTEND_PORT)]
-    flags = 0
-    if os.name == "nt":
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-    subprocess.Popen(cmd, cwd=str(ROOT / "frontend"), stdout=out, stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+    cmd = [node, str(vite_js), "--host", FRONTEND_HOST, "--port", str(FRONTEND_PORT)]
+    _launch_detached(cmd, ROOT / "frontend", logs / "frontend_auto.log", logs / "frontend.pid")
     if not wait_port(FRONTEND_HOST, FRONTEND_PORT, timeout=40):
-        raise RuntimeError(f"前端启动超时，请查看 {logs / 'frontend_auto.log'}")
+        raise RuntimeError(f"前端启动超时，请查看 {logs / 'frontend_auto.log'} 与 frontend_auto.log.err")
 
 
 # ---------------------------------------------------------------------------
@@ -1292,7 +1357,7 @@ def main() -> int:
         push_if_needed(can_push, note)
         start_backend()
         start_frontend()
-        log("\n[完成] 服务已就绪：")
+        log("\n[完成] 服务已在后台就绪（关闭本启动窗口不会停止服务）：")
         log(f"       前端：{FRONTEND_URL}")
         log(f"       后端：{BACKEND_URL}")
         return 0
