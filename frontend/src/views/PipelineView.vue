@@ -27,6 +27,8 @@ const runDate = ref(ymd(new Date(Date.now() - 86400000)))
 const runAccount = ref('')
 // 业务日期不能晚于今天（YYYY-MM-DD）
 const todayMax = ymd(new Date())
+// 选中过去日期（如昨天）时提供「补跑」：隔日额度刷新后重新下载缺失视频并补传
+const isRerunDate = computed(() => !!runDate.value && runDate.value < todayMax)
 // 每商品下载视频数量：0=不限（范围 0..100）；同一商品只下载一次，供多个子账号有单计划共用
 const perProduct = ref(0)
 const PER_PRODUCT_OPTIONS = [
@@ -611,6 +613,16 @@ async function waitJob(label) {
 
 // 一键开始：检查账号 → 千川取数 → 短视频榜按商品ID下载一次（多子账号有单计划分别回传）→ 停下等待确认回传
 async function startPipeline() {
+  await runPipeline(false)
+}
+
+// 补跑：选中过去日期（如昨天）时，复用该日期任务，重置未完成下载/异常回传，
+// 隔日额度刷新后重新下载缺失视频并补传；已下载完成/已成功回传的仍幂等跳过
+async function startRerun() {
+  await runPipeline(true)
+}
+
+async function runPipeline(rerun = false) {
   if (pipeline.running) return
   const today = ymd(new Date())
   if (!runDate.value) {
@@ -646,8 +658,10 @@ async function startPipeline() {
     // 1. 千川取数（拿到全部子账号的有单商品 ID；不再阻塞在罗盘商品卡取数）
     pipeline.stage = 'fetch'
     pipeline.steps.fetch = 'running'
-    pipeline.message = '正在取数…'
-    const r = await jpost('/api/tasks', { date: runDate.value, account: runAccount.value })
+    pipeline.message = rerun ? '正在准备补跑（复用该日期任务并重置未完成项）…' : '正在取数…'
+    const body = { date: runDate.value, account: runAccount.value }
+    if (rerun) body.rerun = true
+    const r = await jpost('/api/tasks', body)
     pipeline.taskId = r.task_id
     currentTask.value = r.task_id
     localStorage.setItem('jl.pipeline_task', r.task_id)
@@ -656,7 +670,9 @@ async function startPipeline() {
     let j
     if (r.reused) {
       // 当天任务已存在：复用已有取数结果，不重复取数/下载/上传已成功的数据
-      pipeline.message = '当天已有处理记录，正在复用已有任务（已处理数据不会二次处理）…'
+      pipeline.message = r.rerun
+        ? `补跑：已重置未完成下载 ${r.reset_downloads || 0} 项、异常回传 ${r.reset_uploads || 0} 项，正在重新下载缺失视频并补传…`
+        : '当天已有处理记录，正在复用已有任务（已处理数据不会二次处理）…'
       await refreshResult()
       if (!(detail.value?.products || []).length) throw new Error('复用任务缺少取数结果，请稍后重试')
     } else {
@@ -962,9 +978,20 @@ onBeforeUnmount(() => {
           </div>
           <div class="field" style="flex: 0 0 auto">
             <label>&nbsp;</label>
-            <button class="btn primary lg" :disabled="pipeline.running || !runAccount" @click="startPipeline">
-              <Icon name="spark" :size="16" />{{ pipeline.running ? '执行中…' : '一键开始' }}
-            </button>
+            <div class="row tight">
+              <button class="btn primary lg" :disabled="pipeline.running || !runAccount" @click="startPipeline">
+                <Icon name="spark" :size="16" />{{ pipeline.running ? '执行中…' : '一键开始' }}
+              </button>
+              <button
+                v-if="isRerunDate"
+                class="btn lg"
+                :disabled="pipeline.running || !runAccount"
+                title="补跑：复用该日期任务，重置未完成下载/异常回传，额度刷新后重新下载缺失视频并补传；已成功项跳过"
+                @click="startRerun"
+              >
+                <Icon name="refresh" :size="16" />{{ pipeline.running ? '执行中…' : '补跑' }}
+              </button>
+            </div>
           </div>
         </div>
 

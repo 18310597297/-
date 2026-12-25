@@ -569,6 +569,7 @@ def _shutdown() -> None:
 class CreateTaskBody(BaseModel):
     date: Optional[str] = None  # YYYY-MM-DD，默认昨天
     account: Optional[str] = None  # 用哪个账户(profile)的登录态取数；None=默认账户
+    rerun: bool = False  # 补跑：复用该日期任务并重置未完成下载/异常回传（含 failed 任务）
 
 
 class UploadBody(BaseModel):
@@ -3002,6 +3003,30 @@ def api_create_task(body: CreateTaskBody):
         )
     # 同一业务日期已有取数结果时复用已有任务：下载/回传按任务状态幂等跳过，
     # 避免当天已处理的数据被二次下载或二次上传。
+    # 补跑（rerun）：隔日额度刷新后，复用该日期任务（含 failed），重置未完成下载与异常回传，
+    # 重新下载缺失视频并补传；成功终态/已下载完成的商品仍幂等跳过。
+    if body.rerun:
+        existing_rerun = storage.find_rerun_task_by_date(biz_date)
+        if existing_rerun:
+            tid = existing_rerun["id"]
+            _dl_reset = storage.prepare_downloads_for_rerun(tid)
+            _other_reset = storage.clear_same_date_blocking_downloads(biz_date, tid)
+            try:
+                storage.reset_running_upload_targets(tid)
+            except Exception:  # noqa: BLE001
+                pass
+            _up_reset = storage.reset_upload_issue_targets(tid, include_failed=True)
+            storage.reset_upload_issue_materials(tid)
+            storage.update_task(
+                tid, status="partial",
+                message=(f"补跑已重置：未完成下载 {_dl_reset} 项、异常回传 {_up_reset} 项，"
+                         f"等待重新下载缺失视频并补传"),
+            )
+            _LOG.info("补跑重置任务 task=%s date=%s downloads=%d uploads=%d same_date_other=%d",
+                      tid, biz_date, _dl_reset, _up_reset, _other_reset)
+            return {"task_id": tid, "date": biz_date, "account": body.account,
+                    "reused": True, "rerun": True,
+                    "reset_downloads": _dl_reset, "reset_uploads": _up_reset}
     existing = storage.find_task_by_date(biz_date, body.account or "")
     if existing:
         return {"task_id": existing["id"], "date": biz_date,

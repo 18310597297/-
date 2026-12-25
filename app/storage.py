@@ -374,6 +374,91 @@ def find_task_by_date(date: str, account: str = "") -> dict | None:
         return fallback
 
 
+def find_rerun_task_by_date(date: str) -> dict | None:
+    """补跑用：查找同一业务日期可补跑的任务（允许状态为 failed，只要已有取数商品）。
+
+    优先复用已有视频/回传记录的任务；没有则取最近一个已有取数结果的任务。
+    """
+    if not date:
+        return None
+    with conn() as c:
+        rows = c.execute(
+            "SELECT t.* FROM tasks t WHERE t.date=? ORDER BY t.created_at DESC", (date,)
+        ).fetchall()
+        for r in rows:
+            task = dict(r)
+            cnt = c.execute(
+                "SELECT COUNT(*) AS n FROM products WHERE task_id=?", (task["id"],)
+            ).fetchone()
+            if not cnt or not cnt["n"]:
+                continue
+            vids = c.execute(
+                "SELECT COUNT(*) AS n FROM videos WHERE task_id=?", (task["id"],)
+            ).fetchone()
+            mats = c.execute(
+                "SELECT COUNT(*) AS n FROM materials WHERE task_id=?", (task["id"],)
+            ).fetchone()
+            if (vids and vids["n"]) or (mats and mats["n"]):
+                return task
+        for r in rows:
+            task = dict(r)
+            cnt = c.execute(
+                "SELECT COUNT(*) AS n FROM products WHERE task_id=?", (task["id"],)
+            ).fetchone()
+            if cnt and cnt["n"]:
+                return task
+    return None
+
+
+def prepare_downloads_for_rerun(task_id: str) -> int:
+    """补跑前重置未完成下载状态，让隔日刷新后的额度重新搜索/下载缺失视频。
+
+    - 已下载到视频且状态为 complete / 旧版 done 的保留不动；
+    - 其余（no_data/quota_limited/partial/failed/无视频的 complete 等）重置为 pending，
+      清空 download_status，允许重新查询短视频榜并补齐视频；
+    - 已下载的视频记录（videos 表/本地文件）不删除，下载时按已有数量补差。
+    """
+    try:
+        counts = count_videos_by_product(task_id)
+    except Exception:  # noqa: BLE001
+        counts = {}
+    reset = 0
+    for d in list_downloads(task_id):
+        pid = str(d.get("product_id") or "")
+        if not pid:
+            continue
+        cnt = int(counts.get(pid, 0) or 0)
+        dls = str(d.get("download_status") or "")
+        st = str(d.get("status") or "")
+        if cnt > 0 and (dls == "complete" or (not dls and st == "done")):
+            continue
+        upsert_download(
+            task_id, pid,
+            status="pending", download_status="",
+            message="补跑重置：额度已刷新，等待重新搜索/下载缺失视频",
+        )
+        reset += 1
+    return reset
+
+
+def clear_same_date_blocking_downloads(date: str, keep_task_id: str = "") -> int:
+    """补跑时清理同业务日其它任务的 no_data/failed 终态，避免同日终态继承阻止重新搜索。
+
+    保留 complete（已真正下载完成）；返回被重置的行数。
+    """
+    if not date:
+        return 0
+    now = _now()
+    with conn() as c:
+        cur = c.execute(
+            "UPDATE downloads SET status='pending', download_status='', message=?, updated_at=? "
+            "WHERE task_id IN (SELECT id FROM tasks WHERE date=?) AND task_id<>? "
+            "AND download_status IN ('no_data','failed')",
+            ("补跑重置：允许同日重新搜索/下载缺失视频", now, str(date), str(keep_task_id or "")),
+        )
+        return int(cur.rowcount or 0)
+
+
 # ---------- products ----------
 def replace_products(task_id: str, products: Iterable[dict]) -> None:
     """写入取数明细。**按 (product_id, advertiser_id) 聚合**（不做商品级去重）：
