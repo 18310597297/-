@@ -121,7 +121,8 @@ def list_page_targets(session) -> List[dict]:
             if not tid:
                 continue
             out.append({"tab_id": tid, "url": str(t.get("url") or ""),
-                        "title": str(t.get("title") or "")})
+                        "title": str(t.get("title") or ""),
+                        "browserContextId": str(t.get("browserContextId") or "")})
         return out
     # 兜底：DrissionPage 自己的标签列表
     try:
@@ -194,12 +195,28 @@ def identify_tab_shop(tab, timeout_ms: int = 8000) -> dict:
     """
     last = {"ok": False, "shop_id": None, "shop_name": None, "user_id": None,
             "code": None, "msg": "未登录罗盘或接口未返回店铺身份", "error": ""}
+    js_timeout = max(8, min(14, timeout_ms // 1000 + 5))
     for path in (ACCOUNT_INFO_PATH, LOGIN_INFO_PATH):
-        try:
-            raw = tab.run_js(_xhr_js(path, timeout_ms), timeout=max(10, timeout_ms // 1000 + 8))
-        except Exception as e:  # noqa: BLE001
+        raw = None
+        exc_text = ""
+        for _attempt in range(2):
+            try:
+                raw = tab.run_js(_xhr_js(path, timeout_ms), timeout=js_timeout)
+                exc_text = ""
+                break
+            except Exception as e:  # noqa: BLE001
+                exc_text = str(e)[:160]
+                # 仅对瞬时超时/上下文重建重试一次；"js运行环境出错"通常是该标签页面本身异常，
+                # 快速跳过避免 10+ 旧标签逐个卡住几十秒。
+                transient = _is_cdp_timeout_text(exc_text) or "context" in exc_text.lower() \
+                    or "navigat" in exc_text.lower()
+                if _attempt == 0 and transient:
+                    time.sleep(0.6)
+                    continue
+                break
+        if exc_text:
             return {"ok": False, "shop_id": None, "shop_name": None, "user_id": None,
-                    "code": None, "msg": "", "error": str(e)[:160]}
+                    "code": None, "msg": "", "error": exc_text}
         try:
             payload = json.loads(raw) if raw else None
         except (TypeError, ValueError):
@@ -622,12 +639,35 @@ def _probe_remaining_by_cached_ref(session, tab, shop_id) -> Optional[int]:
     return None
 
 
+def _get_tab_retry(page, tab_id: str):
+    """附加到指定标签；CDP 偶发卡顿时重试一次，仍失败抛出带类型的异常。"""
+    last = None
+    for attempt in range(2):
+        try:
+            return page.get_tab(str(tab_id))
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if attempt == 0:
+                time.sleep(0.8)
+    raise last  # type: ignore[misc]
+
+
+def _is_cdp_timeout_text(msg: str) -> bool:
+    s = str(msg or "").lower()
+    return any(k in s for k in ("timeout", "超时", "target.gettargets", "timed out"))
+
+
 def _discover_shop_channels_once(session, read_remaining: bool = True,
-                                 timeout_ms: int = 8000) -> DiscoveryResult:
+                                 timeout_ms: int = 8000,
+                                 preferred_tab_ids: Optional[List[str]] = None
+                                 ) -> DiscoveryResult:
     """枚举 9223 下所有标签，产出「已登录店铺通道」列表。
 
     只保留识别出店铺的标签；未登录/识别失败/非罗盘/同店铺冗余的标签都记录在
     ignored（含原因），不参与分片。不抛异常（失败写 error）。
+
+    preferred_tab_ids：准备阶段为各 profile 选定的标签，优先识别并跳过同一
+    browserContext 里的旧/多余罗盘标签，避免对已失效旧标签逐个执行 JS 导致卡死。
     """
     res = DiscoveryResult()
     try:
@@ -640,21 +680,43 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
         res.error = "没有枚举到任何标签页（请先在 9223 浏览器里打开各店铺的罗盘页面）"
         return res
 
+    pref_set = {str(x) for x in (preferred_tab_ids or []) if str(x)}
+    pref_ctxs = {
+        str(t.get("browserContextId") or "")
+        for t in targets if str(t.get("tab_id") or "") in pref_set
+    }
+    if pref_set:
+        targets = sorted(
+            targets,
+            key=lambda t: 0 if str(t.get("tab_id") or "") in pref_set else 1,
+        )
+
     page = session.page
     # 第一阶段：逐个罗盘标签识别身份（并把「能读到额度」的标签也记下来）
     cands: List[dict] = []
     for t in targets:
         url = str(t.get("url") or "")
-        item = {"tab_id": t.get("tab_id") or "", "url": url,
+        tid_now = str(t.get("tab_id") or "")
+        item = {"tab_id": tid_now, "url": url,
                 "shop_id": None, "shop_name": None, "reason": ""}
         if COMPASS_HOST_MARK not in url.lower():
             item["reason"] = "非罗盘域名标签，不参与分片"
             res.ignored.append(item)
             continue
+        if pref_set and tid_now not in pref_set:
+            ctx_now = str(t.get("browserContextId") or "")
+            if ctx_now in pref_ctxs:
+                item["reason"] = "同一 profile 已有准备阶段选定的罗盘标签，旧/多余标签不参与分片"
+                res.ignored.append(item)
+                continue
         try:
-            tab = page.get_tab(str(t.get("tab_id")))
+            tab = _get_tab_retry(page, tid_now)
         except Exception as e:  # noqa: BLE001
-            item["reason"] = "无法附加到该标签：" + str(e)[:100]
+            es = str(e)
+            if _is_cdp_timeout_text(es):
+                item["reason"] = "浏览器 CDP 无响应/超时，无法附加该标签：" + es[:100]
+            else:
+                item["reason"] = "无法附加到该标签：" + es[:100]
             res.ignored.append(item)
             continue
 
@@ -740,14 +802,17 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
 
 
 def discover_shop_channels(session, read_remaining: bool = True,
-                           timeout_ms: int = 8000, retry_empty: bool = True) -> DiscoveryResult:
+                           timeout_ms: int = 8000, retry_empty: bool = True,
+                           preferred_tab_ids: Optional[List[str]] = None) -> DiscoveryResult:
     """发现全部罗盘下载通道；首轮一个都没识别到时稍等重试一次（页面仍在加载/跳转）。"""
     res = _discover_shop_channels_once(session, read_remaining=read_remaining,
-                                       timeout_ms=timeout_ms)
+                                       timeout_ms=timeout_ms,
+                                       preferred_tab_ids=preferred_tab_ids)
     if retry_empty and not res.channels:
         time.sleep(2.0)
         res2 = _discover_shop_channels_once(session, read_remaining=read_remaining,
-                                            timeout_ms=timeout_ms)
+                                            timeout_ms=timeout_ms,
+                                            preferred_tab_ids=preferred_tab_ids)
         if res2.channels:
             return res2
     return res

@@ -4194,6 +4194,34 @@ def _run_download_auto(task_id: str, account: Optional[str],
                      "skipped_existing": skipped_existing_total, "accounts": list(per_account)})
 
 
+def _ignored_reason_brief(ignored) -> str:
+    """把被忽略标签原因压缩成计数摘要，避免错误信息被 10+ 条原始原因淹没。"""
+    buckets: Dict[str, int] = {}
+    for it in (ignored or []):
+        r = str((it or {}).get("reason") or "忽略")
+        if "非罗盘域名" in r:
+            key = "非罗盘标签"
+        elif "权限" in r:
+            key = "无榜单权限"
+        elif "冗余" in r or "多余" in r:
+            key = "同店铺/多余标签"
+        elif "js运行环境" in r:
+            key = "JS运行环境出错"
+        elif "js超时" in r or "执行js超时" in r.lower() or "JS执行超时" in r:
+            key = "JS执行超时"
+        elif "CDP" in r or "Target.getTargets" in r or "无法附加" in r:
+            key = "CDP超时无响应"
+        elif "未登录" in r:
+            key = "未登录罗盘"
+        else:
+            key = "其它忽略"
+        buckets[key] = buckets.get(key, 0) + 1
+    order = ["JS运行环境出错", "JS执行超时", "CDP超时无响应", "未登录罗盘",
+             "同店铺/多余标签", "无榜单权限", "非罗盘标签", "其它忽略"]
+    parts = [f"{k} {buckets[k]} 个" for k in order if buckets.get(k)]
+    return "、".join(parts)
+
+
 def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                           begin_date: Optional[str] = None, end_date: Optional[str] = None,
                           per_product: Optional[int] = None,
@@ -4260,6 +4288,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         # 多 profile 并行必须 attach 到当前这个 Chrome（绝不能因切换 profile 而重开浏览器）
         session = _get_session(None)
+        prep: List[dict] = []
         with _BROWSER_BUSY:
             # 为每个已分配罗盘的 profile 准备窗口+罗盘标签页，确保多账号能真正并发发现通道
             try:
@@ -4296,7 +4325,12 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                              f"正在识别各账号下载通道与今日剩余额度…")
             except Exception as e:  # noqa: BLE001
                 _LOG.warning("准备罗盘多账号标签页失败 task=%s: %s", task_id, str(e)[:200])
-            discovery = discover_shop_channels(session)
+            preferred_tab_ids = [
+                str(p.get("tab_id")) for p in (prep or [])
+                if p.get("ok") and p.get("tab_id")
+            ]
+            discovery = discover_shop_channels(
+                session, preferred_tab_ids=preferred_tab_ids)
         # 记录各通道页面观测到的剩余额度（含 0=已用尽），账号分配页才能显示最新余量与耗尽状态。
         for _c in discovery.channels:
             if _c.remaining is None:
@@ -4339,6 +4373,34 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             _LOG.info("关闭未使用罗盘标签/窗口 task=%s closed=%d/%d",
                       task_id, len(closed_unused), len(unused_created))
         if not usable:
+            ignored_brief = _ignored_reason_brief(discovery.ignored)
+            quota_zero = [
+                c for c in discovery.channels
+                if c.remaining is not None and int(c.remaining) <= 0
+            ]
+            if discovery.channels and len(quota_zero) == len(discovery.channels):
+                ch_txt = "、".join(
+                    f"{c.shop_name or c.shop_id}(剩余 0)" for c in quota_zero
+                )
+                tail = (f"；另有 {len(discovery.ignored)} 个标签未参与（{ignored_brief}），"
+                        "如还有其它已登录罗盘账号，请先关闭多余 Chrome 窗口再重试") \
+                    if discovery.ignored else ""
+                raise RuntimeError(
+                    f"所有罗盘通道今日视频地址额度已用尽：{ch_txt}。"
+                    f"请次日额度重置后再试，或登录其它有额度的罗盘账号{tail}"
+                )
+            reason_texts = [str((it or {}).get("reason") or "") for it in discovery.ignored]
+            cdp_bad = sum(
+                1 for r in reason_texts
+                if any(k in r for k in ("CDP", "js运行环境", "js超时", "执行js超时",
+                                        "JS执行超时", "无法附加"))
+            )
+            if not discovery.channels and cdp_bad:
+                raise RuntimeError(
+                    f"未识别到可用罗盘通道：{cdp_bad} 个罗盘标签无响应（JS 执行失败/CDP 超时，"
+                    f"Chrome 可能卡顿）。请关闭多余 Chrome 窗口后重新执行；"
+                    f"忽略摘要：{ignored_brief}"
+                )
             detail = discovery.error or format_discovery(discovery)
             prep_issues = [
                 f"{p.get('profile')}:{p.get('error') or p.get('action') or '未知'}"
