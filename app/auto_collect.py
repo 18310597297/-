@@ -27,13 +27,17 @@ _probe_state: Dict[str, object] = {
 }
 
 
-def _identity_key(ident: Optional[dict]) -> Optional[str]:
+def _identity_key(ident: Optional[dict], profile: str = "") -> Optional[str]:
+    """额度池键：只认真实店铺ID；缺ID时按 profile 隔离。
+
+    店铺名可能重复但额度不同，绝不按 shop_name 合并额度池。
+    """
     if not ident or not ident.get("ok"):
         return None
     if ident.get("shop_id") not in (None, ""):
         return "shop:" + str(ident["shop_id"])
-    if ident.get("shop_name") not in (None, ""):
-        return "shopname:" + str(ident["shop_name"])
+    if profile:
+        return "profile:" + str(profile)
     return None
 
 
@@ -84,7 +88,7 @@ def snapshot() -> dict:
         except Exception:
             has_login = False
         ident = identities.get(name) or {}
-        qk = _identity_key(ident)
+        qk = _identity_key(ident, name)
         if qk and qk not in keys:
             keys.append(qk)
         prepared.append((name, row, ident, qk, has_login))
@@ -181,7 +185,7 @@ def _probe_targets(profiles=None) -> List[str]:
         identities = {}
     out: List[str] = []
     for name, ident in identities.items():
-        if _identity_key(ident):
+        if _identity_key(ident, name):
             out.append(str(name))
     return out
 
@@ -210,7 +214,7 @@ def _probe_loop(targets: List[str], interval: int) -> None:
             session = session_factory.get_session(name)
             remaining = read_preview_remaining(session)
             if remaining is not None:
-                qk = _identity_key(identities.get(name) or {}) or name
+                qk = _identity_key(identities.get(name) or {}, name) or name
                 storage.record_quota(
                     qk, int(remaining), kind="preview",
                     note="source=page trigger=startup profile=" + name)

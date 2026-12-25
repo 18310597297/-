@@ -181,15 +181,16 @@ def get_identity(account: str) -> dict | None:
 
 
 def identity_key(account: str) -> str | None:
-    """额度台账使用的账号键：优先真实店铺，其次店铺名；未识别返回 None。"""
+    """额度台账使用的账号键：只认真实店铺ID；缺ID时按 profile 隔离。
+
+    店铺名可能重复但额度不同，绝不按 shop_name 合并额度池。
+    """
     ident = get_identity(account)
     if not ident or not ident.get("ok"):
         return None
     if ident.get("shop_id"):
         return "shop:" + str(ident["shop_id"])
-    if ident.get("shop_name"):
-        return "shopname:" + str(ident["shop_name"])
-    return None
+    return "profile:" + str(account)
 
 
 def clear_cache(port: int | None = None) -> None:

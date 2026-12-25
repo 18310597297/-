@@ -108,8 +108,9 @@ class CleanupResult:
 # 额度键 / 同池判定
 # ---------------------------------------------------------------------------
 def quota_key_for(profile: str, identities: Optional[dict] = None) -> Optional[str]:
-    """返回某 profile 的额度键（shop:<id> / shopname:<name>）；未识别返回 None。
+    """返回某 profile 的额度键（shop:<id>；缺ID时 profile:<profile>）；未识别返回 None。
 
+    只用真实店铺ID聚合同一店铺的多个 profile；绝不按店铺名合并（同名店铺额度可能不同）。
     优先使用显式传入的 identities（便于纯逻辑测试），否则走 compass_identity 缓存。
     """
     ident = None
@@ -126,9 +127,7 @@ def quota_key_for(profile: str, identities: Optional[dict] = None) -> Optional[s
         return None
     if ident.get("shop_id"):
         return "shop:" + str(ident["shop_id"])
-    if ident.get("shop_name"):
-        return "shopname:" + str(ident["shop_name"])
-    return None
+    return "profile:" + str(profile)
 
 
 def same_quota_pool(a, b) -> bool:

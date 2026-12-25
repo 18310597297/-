@@ -53,11 +53,9 @@ class ShopChannel:
 
     @property
     def key(self) -> str:
-        """通道唯一键：优先真实店铺ID，其次店铺名，最后标签ID（不参与额度聚合）。"""
+        """通道唯一键：只用真实店铺ID；没有ID时按标签隔离，绝不按店铺名合并（同名店铺额度可能不同）。"""
         if self.shop_id:
             return "shop:" + str(self.shop_id)
-        if self.shop_name:
-            return "shopname:" + str(self.shop_name)
         return "tab:" + str(self.tab_id or "")
 
     def to_dict(self) -> dict:
@@ -767,8 +765,9 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             res.ignored.append(item)
             continue
 
+        # 身份键只认真实店铺ID；缺ID时按标签隔离，不能按同名店铺合并。
         key = "shop:" + ident["shop_id"] if ident.get("shop_id") else \
-            "shopname:" + str(ident.get("shop_name"))
+            "tab:" + str(t.get("tab_id") or "")
         cands.append({
             "key": key,
             "ident": ident,
@@ -829,8 +828,8 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
         res.ignored.append({
             "tab_id": c["tab_id"], "url": c["url"],
             "shop_id": ident.get("shop_id"), "shop_name": ident.get("shop_name"),
-            "reason": (f"与通道 {ident.get('shop_name') or ident.get('shop_id')} 同一罗盘登录身份的冗余标签，"
-                       f"不参与分片（保留标签 {keep['tab_id']}）"),
+            "reason": (f"与通道 {ident.get('shop_name') or '未命名'}({ident.get('shop_id') or '-'}) "
+                       f"同一罗盘登录身份的冗余标签，不参与分片（保留标签 {keep['tab_id']}）"),
         })
 
     res.ok = bool(res.channels)

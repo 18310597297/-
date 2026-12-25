@@ -581,11 +581,12 @@ onBeforeUnmount(() => {
         <div class="table-wrap medium">
           <table>
             <thead>
-              <tr><th>店铺</th><th>Profiles</th><th class="num">视频地址</th><th>最后观测</th></tr>
+              <tr><th>店铺</th><th>店铺ID</th><th>Profiles</th><th class="num">视频地址</th><th>最后观测</th></tr>
             </thead>
             <tbody>
               <tr v-for="p in pools" :key="p.quota_key">
                 <td><div class="cell-strong">{{ p.shop_name || '-' }}</div></td>
+                <td class="mono small">{{ p.shop_id || '-' }}</td>
                 <td class="mono small">{{ (p.profiles || []).join(', ') || '-' }}</td>
                 <td class="num">
                   <span class="pill" :class="poolLevel(p)">
@@ -596,7 +597,7 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="muted small">{{ p.last_observed_at ? fmtRelative(p.last_observed_at) : '-' }}</td>
               </tr>
-              <tr v-if="!pools.length"><td colspan="4" class="muted small" style="padding: 14px">暂无额度池数据</td></tr>
+              <tr v-if="!pools.length"><td colspan="5" class="muted small" style="padding: 14px">暂无额度池数据</td></tr>
             </tbody>
           </table>
         </div>

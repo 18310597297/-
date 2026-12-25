@@ -4389,7 +4389,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             ]
             if discovery.channels and len(quota_zero) == len(discovery.channels):
                 ch_txt = "、".join(
-                    f"{c.shop_name or c.shop_id}(剩余 0)" for c in quota_zero
+                    (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
+                     else (c.shop_name or c.shop_id or c.tab_id[:8])) + "(剩余 0)"
+                    for c in quota_zero
                 )
                 if discovery.ignored:
                     raise RuntimeError(
@@ -4437,7 +4439,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         conc = resolve_concurrency(len(usable), concurrency)
         avail_brief = "、".join(
-            f"{c.shop_name or c.shop_id or c.tab_id[:8]}"
+            (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
+             else (c.shop_name or c.shop_id or c.tab_id[:8]))
             + (f"（剩余 {c.remaining}）" if c.remaining is not None else "")
             for c in usable) or "无"
         why_list: List[str] = []
