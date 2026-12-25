@@ -1114,12 +1114,25 @@ def upsert_upload_targets(rows: Iterable[dict]) -> int:
                      file_path, status, int(r.get("attempts") or 0), material_id, error, now),
                 )
                 written += 1
+                if status in _UPLOAD_TARGET_OK_STATUSES:
+                    c.execute(
+                        "DELETE FROM upload_targets WHERE task_id=? AND product_id=? AND advertiser_id=? "
+                        "AND ad_id='' AND status IN ('failed','rejected_spec','no_plan')",
+                        (task_id, product_id, advertiser_id),
+                    )
                 continue
 
             old_status = _norm_upload_target_status(hit["status"])
             # 成功终态：永不被覆盖（不降级、不丢 material_id）
             if old_status in _UPLOAD_TARGET_OK_STATUSES:
                 continue
+            # 该商品/子账号已有成功目标时，清理同侧「无计划专属」旧失败占位行
+            if status in _UPLOAD_TARGET_OK_STATUSES:
+                c.execute(
+                    "DELETE FROM upload_targets WHERE task_id=? AND product_id=? AND advertiser_id=? "
+                    "AND ad_id='' AND id<>? AND status IN ('failed','rejected_spec','no_plan')",
+                    (task_id, product_id, advertiser_id, hit["id"]),
+                )
             # 其余终态（rejected_spec/no_plan）不被回写为过程态/失败态
             if old_status in _UPLOAD_TARGET_LOCKED_STATUSES and status in (
                 "pending", "running", "failed",
@@ -1188,6 +1201,41 @@ def reset_failed_upload_targets(task_id: str) -> int:
         cur = c.execute(
             "UPDATE upload_targets SET status='pending', attempts=0, error='', updated_at=? "
             "WHERE task_id=? AND status='failed'",
+            (now, str(task_id)),
+        )
+        return int(cur.rowcount or 0)
+
+
+def reset_upload_issue_targets(task_id: str, include_failed: bool = True) -> int:
+    """人工「重置异常回传项」：把 failed/rejected_spec 目标恢复 pending/attempts=0。
+
+    - 成功终态不动；
+    - 无计划占位行（ad_id='' 的 no_plan/failed/rejected_spec）直接删除，避免空计划被再次领取；
+    - 返回恢复/清理的目标行数。
+    """
+    now = _now()
+    wanted = ["rejected_spec", "no_plan"] + (["failed"] if include_failed else [])
+    ph = ",".join("?" for _ in wanted)
+    with conn() as c:
+        cur_del = c.execute(
+            f"DELETE FROM upload_targets WHERE task_id=? AND ad_id='' AND status IN ({ph})",
+            tuple([str(task_id)] + wanted),
+        )
+        cur = c.execute(
+            f"UPDATE upload_targets SET status='pending', attempts=0, error='', updated_at=? "
+            f"WHERE task_id=? AND ad_id<>'' AND status IN ({ph})",
+            tuple([now, str(task_id)] + wanted),
+        )
+        return int(cur.rowcount or 0) + int(cur_del.rowcount or 0)
+
+
+def reset_upload_issue_materials(task_id: str) -> int:
+    """人工「重置异常回传项」：把旧失败/规格不符素材状态改为 empty，等待重新回传覆盖。"""
+    now = _now()
+    with conn() as c:
+        cur = c.execute(
+            "UPDATE materials SET status='empty', message='已重置异常状态，等待重新回传', created_at=? "
+            "WHERE task_id=? AND status IN ('failed','rejected_spec','no_plan')",
             (now, str(task_id)),
         )
         return int(cur.rowcount or 0)

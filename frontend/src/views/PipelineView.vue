@@ -311,6 +311,7 @@ const compassAccount = computed(() => {
   return dual ? accName(dual) : ''
 })
 const uploadMax = computed(() => Math.max(1, Number(status.value?.upload_max) || 20))
+const resettingIssues = ref(false)
 
 // 步骤条：只展示 3 个用户关心的阶段
 const stepItems = computed(() => [
@@ -778,6 +779,22 @@ async function confirmUpload() {
   }
 }
 
+// 人工重置异常回传项（失败/规格不符/无计划）为待回传，修好环境后可重新补跑
+async function resetUploadIssues() {
+  if (pipeline.running || resettingIssues.value || !pipeline.taskId) return
+  resettingIssues.value = true
+  err.value = ''
+  try {
+    const r = await jpost(`/api/tasks/${pipeline.taskId}/upload-targets/reset`, { include_failed: true })
+    msg.value = `已重置异常回传项：目标 ${r.reset_targets || 0} 条、旧异常记录 ${r.reset_materials || 0} 条；可点击「回传已下载的视频」或「一键开始」重新补跑`
+    await refreshResult()
+  } catch (e) {
+    err.value = e.message || String(e)
+  } finally {
+    resettingIssues.value = false
+  }
+}
+
 async function reloadManageTasks() {
   try {
     const t = await jget('/api/tasks?limit=500')
@@ -993,6 +1010,12 @@ onBeforeUnmount(() => {
         <div v-else-if="canUploadAgain && !pipeline.running" class="row tight">
           <button class="btn" @click="confirmUpload"><Icon name="upload" :size="15" />回传已下载的视频</button>
           <span class="small muted">仅回传当前任务已下载、尚未上传的视频</span>
+        </div>
+        <div v-if="(stat.failed + stat.rejected) > 0 && !pipeline.running" class="row tight" style="margin-top: 8px">
+          <button class="btn" :disabled="resettingIssues" @click="resetUploadIssues">
+            <Icon name="refresh" :size="14" />{{ resettingIssues ? '重置中…' : `重置异常回传项（${stat.failed + stat.rejected}）` }}
+          </button>
+          <span class="small muted">修好 ffmpeg / 启用计划后，把失败、规格不符、无计划项恢复为待回传再重试</span>
         </div>
       </div>
     </section>

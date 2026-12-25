@@ -5570,12 +5570,22 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
             # 状态机制：把「未找到计划」按视频持久化，服务重启后前端仍可追溯
             for v in vids:
                 fp_v = str(v.get("file_path") or "")
+                vid_v = str(v.get("video_id") or Path(fp_v).stem)
                 try:
                     storage.record_uploaded_material(
                         task_id, pid, fp_v, name=os.path.basename(fp_v),
-                        video_id=str(v.get("video_id") or Path(fp_v).stem),
+                        video_id=vid_v,
                         advertiser_id=adv, status="failed", message=msg_no_plan,
                         ad_id="", target_kind="plan_creative", profile=account)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    storage.upsert_upload_targets([{
+                        "task_id": task_id, "product_id": pid, "advertiser_id": adv,
+                        "advertiser_name": adv_names.get(adv, ""), "ad_id": "",
+                        "video_id": vid_v, "file_path": fp_v,
+                        "status": "no_plan", "error": msg_no_plan,
+                    }])
                 except Exception:  # noqa: BLE001
                     pass
             continue
@@ -5611,6 +5621,17 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                         status="skipped_already_present",
                         message=str(r.get("message") or ""),
                         ad_id=ad_id, target_kind="plan_creative", profile=account)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    storage.upsert_upload_targets([{
+                        "task_id": task_id, "product_id": pid,
+                        "advertiser_id": advertiser_id,
+                        "advertiser_name": adv_names.get(advertiser_id, ""),
+                        "ad_id": ad_id, "video_id": local_id, "file_path": fp,
+                        "status": "skipped_already_present",
+                        "error": str(r.get("message") or ""),
+                    }])
                 except Exception:  # noqa: BLE001
                     pass
                 _set_job(task_id, upload={
@@ -5701,6 +5722,20 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                     item_id=(material_id if r_status == "uploaded" else ""),
                     profile=used_account,
                 )
+                # 手动回传结果同步写入持久化队列，保证「一键开始」与「回传已下载视频」状态一致
+                try:
+                    storage.upsert_upload_targets([{
+                        "task_id": task_id, "product_id": j["product_id"],
+                        "advertiser_id": j["advertiser_id"],
+                        "advertiser_name": (adv_names.get(j["advertiser_id"])
+                                            or live_names.get(j["advertiser_id"], "")),
+                        "ad_id": str(r.get("ad_id") or j["ad_id"]),
+                        "video_id": str(r.get("video_id") or j["video_id"]),
+                        "file_path": fp, "status": r_status, "error": r_msg,
+                        "material_id": (material_id if r_status == "uploaded" else ""),
+                    }])
+                except Exception:  # noqa: BLE001
+                    pass
             _set_job(task_id, upload={
                 "target": "plan", "dry_run": False,
                 "total_plans": len(planned), "done_plans": len(results),
@@ -5979,6 +6014,34 @@ def api_upload(task_id: str, body: UploadBody):
     return {"ok": True, "accepted": True, "task_id": task_id,
             "target": target, "stage": "upload",
             "account": account, "account_note": account_note}
+
+
+class ResetUploadIssuesBody(BaseModel):
+    include_failed: bool = True
+
+
+@app.post("/api/tasks/{task_id}/upload-targets/reset")
+def api_reset_upload_issues(task_id: str, body: Optional[ResetUploadIssuesBody] = None):
+    """人工重置异常回传项：把 failed / rejected_spec / no_plan 恢复为 pending 等待补跑。
+
+    用于修好 ffmpeg、启用计划或修复规格后，不用删任务即可重新回传；
+    成功终态（uploaded/verified/skipped_already_present）不会受影响。
+    """
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    running_job = _get_job(task_id)
+    if running_job and running_job.get("running"):
+        raise HTTPException(409, "任务进行中，请等待当前任务完成后再重置")
+    include_failed = True if body is None else bool(body.include_failed)
+    targets = storage.reset_upload_issue_targets(task_id, include_failed=include_failed)
+    materials = storage.reset_upload_issue_materials(task_id)
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "reset_targets": targets,
+        "reset_materials": materials,
+        "summary": storage.upload_targets_summary(task_id),
+    }
 
 
 @app.get("/api/tasks/{task_id}/videos")
