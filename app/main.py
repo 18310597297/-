@@ -4407,25 +4407,35 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 added.extend(_activate_from_profile(name))
             return added
 
+        no_channel_error = ""
         with _BROWSER_BUSY:
             if not prof_names:
-                raise RuntimeError(
+                no_channel_error = (
                     "没有可用于罗盘下载的 Chrome 用户：请先在「账号分配」把用于下载的 Chrome 账号"
                     "设为「罗盘」，或确认该账号已登录罗盘")
-            _set_job(task_id, message=(
-                f"{_src_txt}多标签并行下载：按需准备罗盘用户窗口（并发上限 {conc_limit}，"
-                f"不会一次打开全部 {len(prof_names)} 个用户）…"))
-            active_channels = _fill_active([], conc_limit)
-            discovery = DiscoveryResult(
-                ok=bool(seen_channels), channels=list(seen_channels),
-                ignored=list(ignored_all),
-                total_tabs=len(seen_channels) + len(ignored_all) + len(profile_queue))
-        _LOG.info("罗盘通道发现 task=%s mode=on-demand active=%d usable=%d ignored=%d "
-                  "queued=%d %s", task_id, len(active_channels), len(usable),
-                  len(ignored_all), len(profile_queue), format_discovery(discovery))
-        _set_job(task_id, channels=discovery.to_dict(), shops=len(seen_channels),
-                 message=f"{_src_txt}多标签并行下载：{format_discovery(discovery)}")
-        if not active_channels:
+                active_channels = []
+                discovery = DiscoveryResult(ok=False, channels=[], ignored=[], total_tabs=0)
+            else:
+                _set_job(task_id, message=(
+                    f"{_src_txt}多标签并行下载：按需准备罗盘用户窗口（并发上限 {conc_limit}，"
+                    f"不会一次打开全部 {len(prof_names)} 个用户）…"))
+                active_channels = _fill_active([], conc_limit)
+                discovery = DiscoveryResult(
+                    ok=bool(seen_channels), channels=list(seen_channels),
+                    ignored=list(ignored_all),
+                    total_tabs=len(seen_channels) + len(ignored_all) + len(profile_queue))
+        if no_channel_error:
+            _LOG.warning("罗盘下载通道不可用 task=%s: %s", task_id, no_channel_error)
+            _set_job(task_id, channels=discovery.to_dict(), shops=len(seen_channels),
+                     message=f"{_src_txt}下载无法进行：{no_channel_error}；"
+                             f"正在检查是否有未完成回传任务…")
+        else:
+            _LOG.info("罗盘通道发现 task=%s mode=on-demand active=%d usable=%d ignored=%d "
+                      "queued=%d %s", task_id, len(active_channels), len(usable),
+                      len(ignored_all), len(profile_queue), format_discovery(discovery))
+            _set_job(task_id, channels=discovery.to_dict(), shops=len(seen_channels),
+                     message=f"{_src_txt}多标签并行下载：{format_discovery(discovery)}")
+        if not active_channels and not no_channel_error:
             ignored_brief = _ignored_reason_brief(discovery.ignored)
             quota_zero = [
                 c for c in discovery.channels
@@ -4451,30 +4461,36 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                             f"（{ignored_brief}）")
                 msg += ("。请确认对应 Chrome 用户已登录罗盘、有榜单权限且当天有剩余额度后重试，"
                         "或在「账号分配」逐个点「刷新额度」实时探测")
-                raise RuntimeError(msg)
-            reason_texts = [str((it or {}).get("reason") or "") for it in discovery.ignored]
-            cdp_bad = sum(
-                1 for r in reason_texts
-                if any(k in r for k in ("CDP", "js运行环境", "js超时", "执行js超时",
-                                        "JS执行超时", "无法附加"))
-            )
-            if not discovery.channels and cdp_bad:
-                raise RuntimeError(
-                    f"未识别到可用罗盘通道：{cdp_bad} 个罗盘标签无响应（JS 执行失败/CDP 超时，"
-                    f"Chrome 可能卡顿）。请关闭多余 Chrome 窗口后重新执行；"
-                    f"忽略摘要：{ignored_brief}"
+                no_channel_error = msg
+            else:
+                reason_texts = [str((it or {}).get("reason") or "") for it in discovery.ignored]
+                cdp_bad = sum(
+                    1 for r in reason_texts
+                    if any(k in r for k in ("CDP", "js运行环境", "js超时", "执行js超时",
+                                            "JS执行超时", "无法附加"))
                 )
-            detail = discovery.error or format_discovery(discovery)
-            prep_issues = [
-                f"{p.get('profile')}:{p.get('error') or p.get('action') or '未知'}"
-                for p in (prep or [])
-                if p.get("error") or not p.get("ok")
-            ]
-            if prep_issues:
-                detail += "；标签准备异常：" + "；".join(prep_issues[:6])[:400]
-            raise RuntimeError(
-                "没有可用的罗盘下载通道（需各 profile 已登录罗盘且打开罗盘页面）：" + detail
-            )
+                if not discovery.channels and cdp_bad:
+                    no_channel_error = (
+                        f"未识别到可用罗盘通道：{cdp_bad} 个罗盘标签无响应（JS 执行失败/CDP 超时，"
+                        f"Chrome 可能卡顿）。请关闭多余 Chrome 窗口后重新执行；"
+                        f"忽略摘要：{ignored_brief}"
+                    )
+                else:
+                    detail = discovery.error or format_discovery(discovery)
+                    prep_issues = [
+                        f"{p.get('profile')}:{p.get('error') or p.get('action') or '未知'}"
+                        for p in (prep or [])
+                        if p.get("error") or not p.get("ok")
+                    ]
+                    if prep_issues:
+                        detail += "；标签准备异常：" + "；".join(prep_issues[:6])[:400]
+                    no_channel_error = (
+                        "没有可用的罗盘下载通道（需各 profile 已登录罗盘且打开罗盘页面）：" + detail
+                    )
+            _LOG.warning("罗盘下载通道不可用 task=%s: %s", task_id, no_channel_error)
+            _set_job(task_id, channels=discovery.to_dict(), shops=len(seen_channels),
+                     message=f"{_src_txt}下载无法进行：{no_channel_error}；"
+                             f"正在检查是否有未完成回传任务…")
 
         # 每目标剩余量（按子账号×商品累计：只补 target - existing）
         _counts_now = storage.count_videos_by_product_adv(task_id)
@@ -4504,11 +4520,12 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     f"标签{(it.get('tab_id') or '')[:8]}"
                 why_list.append(f"{label}：{reason}")
         why_txt = ("；未纳入并行：" + " | ".join(dict.fromkeys(why_list[:5]))) if why_list else ""
-        _set_job(task_id, concurrency=conc,
-                 message=f"{_src_txt}多标签并行下载中：可用罗盘通道 {len(active_channels)} 个"
-                         f"（{avail_brief}）{why_txt}；待切换用户 {len(profile_queue)} 个；"
-                         f"并发 {conc}（当前仅打开 {len(active_channels)} 个罗盘窗口 + 1 个回传标签）；"
-                         f"共 {len(targets)} 个目标")
+        if not no_channel_error:
+            _set_job(task_id, concurrency=conc,
+                     message=f"{_src_txt}多标签并行下载中：可用罗盘通道 {len(active_channels)} 个"
+                             f"（{avail_brief}）{why_txt}；待切换用户 {len(profile_queue)} 个；"
+                             f"并发 {conc}（当前仅打开 {len(active_channels)} 个罗盘窗口 + 1 个回传标签）；"
+                             f"共 {len(targets)} 个目标")
 
         # 每个用户各自报进度（按用户名分组，避免互相覆盖）
         progress_state: Dict[str, dict] = {}
@@ -4971,13 +4988,17 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         # 多轮执行：当前用户额度耗尽/异常时关闭其窗口，按需打开下一个 Chrome 用户继续下载；
         # 活跃罗盘窗口数始终不超过并发上限，不会一次打开全部用户。
+        # 无可用下载额度/通道时跳过多轮下载，但保留上面的历史待回传队列继续执行。
+        if no_channel_error:
+            _set_job(task_id, message=(
+                f"{_src_txt}下载额度不足/通道不可用，跳过下载，先检查并执行未完成的回传任务…"))
         round_targets = list(targets)
         active_channels = list(active_channels)
         round_details: List[dict] = []
         final_pending: List[dict] = []
         round_no = 0
         max_rounds = max(3, len(prof_names) + 2)
-        while True:
+        while not no_channel_error:
             round_no += 1
             with _BROWSER_BUSY:
                 detail = run_shop_shards(
@@ -5192,6 +5213,47 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                             f"跳过已存在 {up_summary['skipped']}，"
                             f"规格不符 {up_summary['rejected_spec']}，"
                             f"失败 {up_summary['failed']}")
+        if no_channel_error:
+            # 没有下载额度/通道时，不直接中断：优先执行上面已构建的历史未完成回传任务，
+            # 并把「下载失败原因 + 回传执行结果」一起反馈。
+            up_total = int(upload_stats["total"])
+            if upload_thread is not None:
+                upl_txt = (f"已优先补传未完成的回传任务：成功 {up_summary['uploaded']}，"
+                           f"跳过已存在 {up_summary['skipped']}，"
+                           f"规格不符 {up_summary['rejected_spec']}，"
+                           f"失败 {up_summary['failed']}")
+                final_status = "partial" if up_total > 0 else "failed"
+                job_stage = "upload_done"
+            else:
+                try:
+                    _ts_end = storage.upload_targets_summary(task_id)
+                    _left_n = sum(int(_ts_end.get(k) or 0)
+                                  for k in ("pending", "running", "failed"))
+                    _term_n = sum(int(_ts_end.get(k) or 0)
+                                  for k in ("rejected_spec", "no_plan"))
+                except Exception:  # noqa: BLE001
+                    _left_n = 0
+                    _term_n = 0
+                if _left_n > 0:
+                    upl_txt = (f"仍有未完成回传目标 {_left_n} 条，"
+                               f"但未找到对应的本地已下载视频，无法补传")
+                    final_status = "partial"
+                elif _term_n > 0:
+                    upl_txt = (f"有 {_term_n} 条异常回传目标（规格不符/无计划），"
+                               f"需处理后点「重置异常回传项」补跑")
+                    final_status = "partial"
+                else:
+                    upl_txt = "没有未完成的回传任务"
+                    final_status = "failed"
+                job_stage = "download"
+            summary_msg = f"{_src_txt}下载未完成：{no_channel_error}；{upl_txt}"
+            storage.update_task(task_id, status=final_status, stage=job_stage, done=0,
+                                message=summary_msg)
+            _set_job(task_id, stage=job_stage, running=False, message=summary_msg,
+                     error=summary_msg[:1000], shops=len(usable), concurrency=conc,
+                     source=src, channels=[], pending_targets=[],
+                     upload=up_summary, auto_upload=(upload_thread is not None))
+            return
         storage.update_task(task_id, status=final_status, stage="upload_done"
                             if upload_thread is not None else "download_done",
                             done=int(detail.get("done") or 0), message=summary_msg)
