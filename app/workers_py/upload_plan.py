@@ -519,7 +519,11 @@ return (function(text){
     var r=e.getBoundingClientRect();
     var st=getComputedStyle(e);
     if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden'||st.opacity==='0') continue;
-    return JSON.stringify({x:Math.round(r.x+r.width/2), y:Math.round(r.y+r.height/2)});
+    var hx=r.x+r.width/2, hy=r.y+r.height/2;
+    if(hx<0||hy<0||hx>window.innerWidth||hy>window.innerHeight) continue;
+    var hit=document.elementFromPoint(hx,hy);
+    if(hit && !(e===hit||e.contains(hit)||hit.contains(e))) continue;
+    return JSON.stringify({x:Math.round(hx), y:Math.round(hy)});
   }
   return '';
 })(%s)
@@ -588,8 +592,95 @@ return (function(){
     return hit
 
 
+def _upload_tab_active(tab) -> bool:
+    """素材抽屉当前激活页签是否是「上传视频」（没有页签结构的老版返回 True）。"""
+    js = """
+return (function(){
+  // 必须限定在素材抽屉的页签栏内，页面主区域也有 ovui-tabs__tab--active（如「素材」）
+  var sels=['.oc-drawer-header .ovui-tabs__tab--active','.ovui-drawer__header .ovui-tabs__tab--active','.oc-drawer .ovui-tabs__tab--active'];
+  var act=null;
+  for(var i=0;i<sels.length;i++){
+    var parts=document.querySelectorAll(sels[i]);
+    if(parts.length){ act=parts[parts.length-1]; break; }
+  }
+  if(!act) return true;
+  var t=(act.innerText||'').replace(/\\s+/g,'').trim();
+  return t.indexOf('上传视频')>=0;
+})()
+"""
+    try:
+        return bool(tab.run_js(js, timeout=6))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _upload_tab_center(tab):
+    """只在素材抽屉页签容器内定位「上传视频」页签中心坐标（带可见性/命中测试）。"""
+    js = """
+return (function(){
+  var sels=['.oc-drawer-header .ovui-tabs__tab','.oc-drawer .ovui-tabs__tab','.ovui-tabs__tab','[role=tab]'];
+  for(var s=0;s<sels.length;s++){
+    var els=document.querySelectorAll(sels[s]);
+    for(var i=0;i<els.length;i++){
+      var e=els[i];
+      var t=(e.innerText||'').replace(/\\s+/g,'').trim();
+      if(t.indexOf('上传视频')<0) continue;
+      var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
+      if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden'||st.opacity==='0') continue;
+      var hx=r.x+r.width/2, hy=r.y+r.height/2;
+      if(hx<0||hy<0||hx>window.innerWidth||hy>window.innerHeight) continue;
+      var hit=document.elementFromPoint(hx,hy);
+      if(hit && !(e===hit||e.contains(hit)||hit.contains(e))) continue;
+      return JSON.stringify({x:Math.round(hx), y:Math.round(hy)});
+    }
+  }
+  return '';
+})()
+"""
+    try:
+        raw = tab.run_js(js, timeout=8)
+        if not raw:
+            return None
+        p = json.loads(raw)
+        return (int(p["x"]), int(p["y"]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _click_upload_tab_js(tab) -> bool:
+    """在抽屉页签容器内对「上传视频」页签派发真实鼠标事件并 click（坐标点击失败时兜底）。"""
+    js = """
+return (function(){
+  var sels=['.oc-drawer-header .ovui-tabs__tab','.oc-drawer .ovui-tabs__tab','.ovui-tabs__tab','[role=tab]'];
+  for(var s=0;s<sels.length;s++){
+    var els=document.querySelectorAll(sels[s]);
+    for(var i=0;i<els.length;i++){
+      var e=els[i];
+      var t=(e.innerText||'').replace(/\\s+/g,'').trim();
+      if(t.indexOf('上传视频')<0) continue;
+      var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
+      if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden') continue;
+      var target=e.querySelector('.ovui-tabs__tab-btn')||e;
+      try{
+        ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){
+          target.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,view:window}));
+        });
+      }catch(err){}
+      e.click();
+      return true;
+    }
+  }
+  return false;
+})()
+"""
+    try:
+        return bool(tab.run_js(js, timeout=8))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _upload_panel_ready(tab) -> bool:
-    """判断是否真的进入了「上传视频」上传面板（可见的『点击上传』/拖拽区域，而不是隐藏面板）。"""
+    """判断是否真的进入了「上传视频」上传面板（可见的『点击上传』/拖拽区域，带命中测试防隐藏/遮挡误判）。"""
     try:
         if _visible_text_center(tab, "点击上传") is not None:
             return True
@@ -598,14 +689,21 @@ def _upload_panel_ready(tab) -> bool:
     try:
         ready = tab.run_js("""
 return (function(){
-  var body=document.body?document.body.innerText:'';
-  if(body.indexOf('将文件拖拽到此处')>=0) return true;
-  var active=document.querySelector('.ovui-tabs__tab--active');
-  if(active && (active.innerText||'').trim()==='上传视频' && body.indexOf('点击上传')>=0) return true;
-  var ins=document.querySelectorAll('.ovui-drawer input[type=file]');
-  for(var i=0;i<ins.length;i++){
-    var r=ins[i].getBoundingClientRect();
-    if(r.width>0 && r.height>0) return true;
+  function hitOk(e){
+    var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden'||st.opacity==='0') return false;
+    var cx=r.x+r.width/2, cy=r.y+r.height/2;
+    if(cx<0||cy<0||cx>window.innerWidth||cy>window.innerHeight) return false;
+    var hit=document.elementFromPoint(cx,cy);
+    if(hit && !(e===hit||e.contains(hit)||hit.contains(e))) return false;
+    return true;
+  }
+  var els=document.querySelectorAll('span,div,p,button,a,label');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var t=(e.innerText||'').replace(/\\s+/g,' ').trim();
+    if(t!=='点击上传' && t.indexOf('将文件拖拽到此处')<0) continue;
+    if(hitOk(e)) return true;
   }
   return false;
 })()
@@ -613,6 +711,11 @@ return (function(){
         return bool(ready)
     except Exception:  # noqa: BLE001
         return False
+
+
+def _upload_page_ready(tab) -> bool:
+    """必须当前激活页签为『上传视频』且上传面板可见，才算真正进入上传页。"""
+    return _upload_tab_active(tab) and _upload_panel_ready(tab)
 
 
 def _click_exact_text_js(tab, text: str) -> bool:
@@ -655,7 +758,7 @@ def _open_upload_tab(tab, plan_id: str, timeout: float = 20.0) -> bool:
     def _wait_ready(sec: float = 4.0) -> bool:
         wait_end = time.time() + sec
         while time.time() < wait_end:
-            if _upload_panel_ready(tab):
+            if _upload_page_ready(tab):
                 return True
             time.sleep(0.5)
         return False
@@ -663,8 +766,23 @@ def _open_upload_tab(tab, plan_id: str, timeout: float = 20.0) -> bool:
     while time.time() < end:
         if _close_upgrade_modal(tab):
             continue
-        if _upload_panel_ready(tab):
+        if _upload_page_ready(tab):
             return True
+        # 0) 专用：只认素材抽屉内的「上传视频」页签，带可见/命中测试；
+        #    必须确认激活页签真的是上传视频，不能停在「我的视频」。
+        pos_tab = _upload_tab_center(tab)
+        if pos_tab:
+            try:
+                tab.actions.move_to(pos_tab)
+                tab.actions.click()
+                if _wait_ready(2.0):
+                    _LOG.info("已进入上传视频页签（页签坐标点击 %s）", pos_tab)
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            if _click_upload_tab_js(tab) and _wait_ready(2.0):
+                _LOG.info("已进入上传视频页签（页签JS点击 %s）", pos_tab)
+                return True
         for label in ("上传视频", "本地上传"):
             # 1) 真实鼠标坐标点击页签
             pos = _visible_text_center(tab, label)
