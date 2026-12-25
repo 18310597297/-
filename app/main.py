@@ -658,6 +658,7 @@ def status():
         "download_default_single_day": bool(getattr(config, "DOWNLOAD_DEFAULT_SINGLE_DAY", True)),
         "download_per_product_max": int(getattr(config, "DOWNLOAD_PER_PRODUCT_MAX", 100)),
         "rank_category_path": getattr(config, "RANK_CATEGORY_PATH", ""),
+        "rank_category_fallbacks": list(getattr(config, "RANK_CATEGORY_FALLBACKS", []) or []),
         "upload_max": int(getattr(config, "QC_UPLOAD_MAX", 20)),
         "upload_batch": int(getattr(config, "QC_UPLOAD_BATCH", 20)),
         "quota_login": config.QUOTA_LOGIN_NAME,
@@ -5263,7 +5264,7 @@ def api_download(task_id: str, body: Optional[DownloadBody] = None):
         raise HTTPException(400, "选中商品不在任务商品中：" + ", ".join(unknown[:8]))
     selected_targets = _select_targets(task_id, selected)
 
-    # 下载来源固定为罗盘短视频榜；类目固定「服饰内衣/服装/全部」，按商品 ID 搜索。
+    # 下载来源固定为罗盘短视频榜；主类目「服饰内衣/服装/全部」，主类目无结果时尝试配置的兜底类目（如鞋靴）。
     src = "rank"
     category_path = [x.strip() for x in str(getattr(config, "RANK_CATEGORY_PATH", "")).split("/")
                      if x.strip()]

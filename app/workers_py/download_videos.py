@@ -1178,19 +1178,52 @@ def download_videos(
             def _rank_ok(d) -> bool:
                 return bool(d) and not d.get("error") and d.get("st") in (0, None)
 
-            cand = compass_rank.collect_product_videos(
-                session, pid, begin_date, end_date, query=rank_query, dedup=False,
-                tab=tab,
-            )
-            _LOG.info("短视频榜搜索 pid=%s st=%s rows=%s videos=%d",
-                      pid, cand.get("st"), cand.get("rows"),
-                      len(cand.get("videos") or []))
-            if _rank_ok(cand):
-                data = cand
-            elif _rank_ok(page_data):
-                data = page_data
-            else:
-                data = cand or page_data
+            # 主类目优先；无结果时按配置顺序尝试兜底类目（如 鞋靴箱包/鞋靴/全部）
+            cand = None
+            data = None
+            _first_empty: tuple[dict, str] | None = None
+            _last_invalid = None
+            _searched: list[str] = []
+            _used_label = ""
+            for _parts in _category_paths:
+                _label = "/".join(_parts)
+                try:
+                    _q = rank_query if _label == _main_label else _query_for(_parts)
+                except Exception as _ce:  # noqa: BLE001
+                    _LOG.warning("短视频榜类目切换失败 pid=%s path=%s err=%s",
+                                 pid, _label, str(_ce)[:160])
+                    continue
+                _searched.append(_label)
+                _cand = compass_rank.collect_product_videos(
+                    session, pid, begin_date, end_date, query=_q, dedup=False,
+                    tab=tab,
+                )
+                _LOG.info("短视频榜搜索 pid=%s path=%s st=%s rows=%s videos=%d",
+                          pid, _label, _cand.get("st"), _cand.get("rows"),
+                          len(_cand.get("videos") or []))
+                if _rank_ok(_cand):
+                    if _cand.get("videos"):
+                        data = _cand
+                        _used_label = _label
+                        cand = _cand
+                        break
+                    if _first_empty is None:
+                        _first_empty = (_cand, _label)
+                else:
+                    _last_invalid = _cand
+            if data is None:
+                if _first_empty is not None:
+                    data, _used_label = _first_empty
+                elif _rank_ok(page_data):
+                    data = page_data
+                    _used_label = "页面搜索兜底"
+                else:
+                    data = _last_invalid or page_data
+                    _used_label = _searched[-1] if _searched else _main_label
+                cand = data
+            if _used_label:
+                rec["rank_category"] = _used_label
+            rec["rank_categories_checked"] = _searched
             st = (data or {}).get("st")
             msg = (data or {}).get("msg") or ""
             # 榜单接口提示登录失效 → 抛出，交由上层中止
@@ -1227,9 +1260,12 @@ def download_videos(
                 return rec
 
             if not videos:
-                # 未搜索到该商品视频：直接标记跳过，不再换账号重试
+                # 已按顺序检查主类目与兜底类目仍无结果：直接标记跳过，不再换账号重试
                 rec["status"] = "no_data"
-                rec["message"] = f"未搜索到该商品视频，已跳过（st={st}, msg={msg}）"
+                _checked_text = "、".join(_searched) if _searched else _main_label
+                rec["message"] = (
+                    f"未搜索到该商品视频，已跳过（已查类目：{_checked_text}；st={st}, msg={msg}）"
+                )
                 merge_closure(rec, pid, expected)
                 emit(phase="product", index=idx, total=total, product_id=pid,
                      advertiser_id=adv, file="", status="no_data", found=0)
@@ -1285,20 +1321,41 @@ def download_videos(
     results: list[dict] = []
     total = len(targets)
 
-    # 类目固定为「服饰内衣/服装/全部」：类目参数从页面真实请求捕获，再按商品ID搜索。
+    # 主类目「服饰内衣/服装/全部」 + 兜底「鞋靴箱包/鞋靴/全部」：
+    # 只查询主类目时复用已捕获参数；仅当主类目无结果时才按需切换兜底类目（不消耗下载额度）。
     from app import config as _config
     from app.browser import compass_rank
 
-    _cat_parts = [x.strip() for x in str(
-        getattr(_config, "RANK_CATEGORY_PATH", "") or "服饰内衣/服装/全部").split("/")]
-    if len(_cat_parts) != 3 or any(not x for x in _cat_parts):
-        _cat_parts = ["服饰内衣", "服装", "全部"]
+    def _norm_cat_path(raw) -> list[str]:
+        parts = [x.strip() for x in str(raw or "").split("/")]
+        if len(parts) != 3 or any(not x for x in parts):
+            return []
+        return parts
+
+    _main_parts = _norm_cat_path(getattr(_config, "RANK_CATEGORY_PATH", "")) or [
+        "服饰内衣", "服装", "全部"
+    ]
+    _category_paths: list[list[str]] = [_main_parts]
+    for _raw in (getattr(_config, "RANK_CATEGORY_FALLBACKS", None) or []):
+        _p = _norm_cat_path(_raw)
+        if _p and _p not in _category_paths:
+            _category_paths.append(_p)
+    _category_queries: dict[str, dict] = {}
+
+    def _query_for(_parts: list[str]) -> dict:
+        _key = "/".join(_parts)
+        if _key not in _category_queries:
+            _category_queries[_key] = compass_rank.select_category(
+                session, path=_parts, tab=tab)
+        return _category_queries[_key]
+
     try:
-        rank_query = compass_rank.select_category(session, path=_cat_parts, tab=tab)
+        rank_query = _query_for(_main_parts)
     except RuntimeError as e:
         if str(e).startswith("NOT_LOGGED_IN"):
             raise NotLoggedIn(str(e))
         raise
+    _main_label = "/".join(_main_parts)
 
     try:
         for idx, t in enumerate(targets, 1):
