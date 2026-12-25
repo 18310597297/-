@@ -810,6 +810,23 @@ def latest_video_ref(account: str, since_ts: int = 0) -> str | None:
         return str(row["video_ref"]) if row and row["video_ref"] else None
 
 
+def latest_video_ref_by_shop(shop_id: str, since_ts: int = 0) -> str | None:
+    """按罗盘店铺ID取 since_ts 之后成功下载记录的 video_ref。
+
+    仅可用「当天」已换过的 ref 零消耗探测额度：跨天 ref 重查会重新扣次数，
+    因此调用方必须传当天 0 点时间戳；查不到当天 ref 就不要探测。
+    """
+    if not shop_id:
+        return None
+    with conn() as c:
+        row = c.execute(
+            "SELECT video_ref FROM videos WHERE shop_id=? AND video_ref<>'' AND created_at>=? "
+            "ORDER BY id DESC LIMIT 1",
+            (str(shop_id), int(since_ts or 0)),
+        ).fetchone()
+        return str(row["video_ref"]) if row and row["video_ref"] else None
+
+
 def stats_by_account(task_id: str) -> list[dict]:
     """按账号聚合某任务的下载/视频统计（videos/downloads 两表 LEFT 兼容）。
 

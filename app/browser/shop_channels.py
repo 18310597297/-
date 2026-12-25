@@ -583,6 +583,45 @@ def _tab_permission_blocked(tab) -> str:
     return ""
 
 
+def _probe_remaining_by_cached_ref(session, tab, shop_id) -> Optional[int]:
+    """零消耗探测店铺今日剩余额度：仅用当天已下载视频的 ref 调 entity_by_ref。
+
+    服务端同一天同 ref 会命中缓存，不再扣次数并返回最新 remaining_cnt；
+    如果该店铺当天还没有消费过 ref，则不探测（避免无谓扣 1 次），返回 None。
+    """
+    if not shop_id:
+        return None
+    try:
+        from datetime import datetime
+
+        from app import storage
+        from app.workers_py.download_videos import ENTITY_API
+
+        today0 = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        ref = storage.latest_video_ref_by_shop(str(shop_id), today0)
+        if not ref:
+            return None
+        j = session.fetch_json(
+            ENTITY_API,
+            method="POST",
+            body={"ref": ref, "access_type": 1},
+            headers={
+                "content-type": "application/json",
+                "Accept": "application/json, text/plain, */*",
+                "x-e2e-platform": "compass",
+                "Agw-Js-Conv": "str",
+            },
+            timeout=20000,
+            tab=tab,
+        )
+        rem = j.get("remaining_cnt") if isinstance(j, dict) else None
+        if isinstance(rem, (int, float)):
+            return int(rem)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def _discover_shop_channels_once(session, read_remaining: bool = True,
                                  timeout_ms: int = 8000) -> DiscoveryResult:
     """枚举 9223 下所有标签，产出「已登录店铺通道」列表。
@@ -646,6 +685,18 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             "url": url,
             "remaining": _read_tab_remaining(tab) if read_remaining else None,
         })
+
+    # 页面现在通常不渲染额度文案；用「当天已换过的视频 ref」重查 entity_by_ref，
+    # 同 ref 当天命中缓存不扣额度，可读取真实 remaining_cnt（跨天 ref 会扣，故只查当天）。
+    if read_remaining:
+        for c in cands:
+            if c.get("remaining") is not None:
+                continue
+            ident = c.get("ident") or {}
+            rem = _probe_remaining_by_cached_ref(
+                session, c.get("tab"), ident.get("shop_id"))
+            if rem is not None:
+                c["remaining"] = rem
 
     # 第二阶段：同店铺只保留一个标签（优先能读到额度的，其次先出现的），其余记冗余
     picked: dict[str, dict] = {}

@@ -204,12 +204,18 @@ def build_profile_views(profile_rows: Optional[List[dict]] = None,
     if quota_by_key is None:
         quota_by_key = {}
         try:
+            from datetime import datetime
+            today0 = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
             prev = storage.latest_quota_many(keys, kind="preview")
             for k in prev.keys():
                 p = prev.get(k) or {}
+                obs = p.get("observed_at")
+                # 罗盘额度每日重置：昨天及更早的台账不能当作今日剩余展示，等实时探测/下载后更新
+                if obs is not None and int(obs) < today0:
+                    continue
                 quota_by_key[k] = {
                     "preview_remaining": p.get("remaining"),
-                    "preview_observed_at": p.get("observed_at"),
+                    "preview_observed_at": obs,
                     "preview_note": p.get("note", ""),
                 }
         except Exception:

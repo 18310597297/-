@@ -1280,16 +1280,23 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
             ident = {}
         remaining = compass_accounts.read_preview_remaining(session)
         source = "page" if remaining is not None else "unavailable"
-        # 页面不再展示额度时，用“今天已换过的 ref”零消耗读取 remaining_cnt（同 ref 不重复扣）
+        # 页面不再展示额度时，用“今天已换过的 ref”零消耗读取 remaining_cnt（同 ref 不重复扣）。
+        # 优先按真实店铺ID查（videos.account 存的是千川账号，不一定等于 profile 名）。
         if remaining is None:
             try:
                 since = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-                ref = storage.latest_video_ref(account, since)
+                ref = None
+                if ident.get("ok") and ident.get("shop_id"):
+                    ref = storage.latest_video_ref_by_shop(str(ident["shop_id"]), since)
+                if not ref:
+                    ref = storage.latest_video_ref(account, since)
                 if ref:
                     jj = session.fetch_json(
-                        "/compass_api/shop/common/market/entity_by_ref",
+                        "https://compass.jinritemai.com/compass_api/shop/common/market/entity_by_ref",
                         method="POST", body={"ref": ref, "access_type": 1},
-                        headers={"content-type": "application/json"}, timeout=20000,
+                        headers={"content-type": "application/json",
+                                 "Accept": "application/json, text/plain, */*",
+                                 "x-e2e-platform": "compass"}, timeout=20000,
                     )
                     r2 = jj.get("remaining_cnt") if isinstance(jj, dict) else None
                     if isinstance(r2, (int, float)):
@@ -1306,15 +1313,19 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
             storage.record_quota(key, int(remaining), kind="preview",
                                  note=f"live refresh account={account}")
         observed_at = int(time.time())
-        msg = "" if remaining is not None else "页面未解析到额度文本，请确认该 profile 已登录罗盘"
+        msg = "" if remaining is not None else (
+            "罗盘页面已不展示额度；该账号今日尚无已缓存视频 ref，无法零消耗读取实时额度"
+            "（首次下载成功后会自动记录真实剩余次数）"
+        )
         if remaining is None:
             meta = storage.latest_quota_meta(key, kind="preview") or {}
             ledger_remaining = meta.get("remaining")
-            if ledger_remaining is not None:
+            today0 = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+            if ledger_remaining is not None and int(meta.get("observed_at") or 0) >= today0:
                 remaining = ledger_remaining
                 source = "ledger"
                 observed_at = int(meta.get("observed_at") or observed_at)
-                msg = "罗盘页面已不展示额度，返回最近一次观测值"
+                msg = "罗盘页面已不展示额度，返回今日最近一次观测值"
         return {
             "ok": remaining is not None,
             "account": account,
