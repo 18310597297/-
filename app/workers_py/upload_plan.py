@@ -718,6 +718,118 @@ def _upload_page_ready(tab) -> bool:
     return _upload_tab_active(tab) and _upload_panel_ready(tab)
 
 
+def _wait_upload_chooser(tab, timeout: float = 3.0) -> bool:
+    """等待 DrissionPage 捕获到文件选择器并注入文件（_upload_list 被清空即成功）。"""
+    end = time.time() + max(0.2, float(timeout))
+    while time.time() < end:
+        if not getattr(tab, "_upload_list", None):
+            return True
+        time.sleep(0.1)
+    return not getattr(tab, "_upload_list", None)
+
+
+def _click_upload_link_js(tab) -> bool:
+    """在可见的“点击上传”叶子元素及其可点击祖先上派发真实鼠标事件并 click（兜底）。"""
+    js = """
+return (function(){
+  function norm(s){return (s||'').replace(/\\s+/g,' ').trim();}
+  function vis(e){
+    var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden'||st.opacity==='0') return false;
+    var cx=r.x+r.width/2, cy=r.y+r.height/2;
+    if(cx<0||cy<0||cx>window.innerWidth||cy>window.innerHeight) return false;
+    var hit=document.elementFromPoint(cx,cy);
+    return !hit || e===hit || e.contains(hit) || hit.contains(e);
+  }
+  function dep(e){var d=0; while(e){d++; e=e.parentElement;} return d;}
+  var all=document.querySelectorAll('a,span,div,p,button,label');
+  var cand=[];
+  for(var i=0;i<all.length;i++){
+    var e=all[i];
+    if(norm(e.innerText)!=='点击上传') continue;
+    if(!vis(e)) continue;
+    cand.push(e);
+  }
+  cand.sort(function(a,b){return dep(b)-dep(a);});
+  for(var k=0;k<cand.length;k++){
+    var el=cand[k];
+    var targets=[el, el.closest('a,button,label,[role="button"]')];
+    for(var t=0;t<targets.length;t++){
+      var x=targets[t]; if(!x||!vis(x)) continue;
+      try{
+        ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){
+          x.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,view:window}));
+        });
+      }catch(err){}
+      try{ x.click(); }catch(err){}
+      return true;
+    }
+  }
+  return false;
+})()
+"""
+    try:
+        return bool(tab.run_js(js, timeout=8))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _click_upload_entry(tab, files: list[str], attempts: int = 3):
+    """可靠触发「点击上传」：每次点击后检查文件选择器是否真的被拦截/注入，失败则换点击方式重试。
+
+    之前 coordinate click 无论是否命中都直接当作成功，导致页面上视频一直没开始上传，
+    必须人工点蓝色『点击上传』。这里以 DrissionPage 的 _upload_list 是否被消费为准。
+    返回 (ok, err_message)。
+    """
+    files = [str(Path(p).absolute()) for p in files if str(p or "").strip()]
+    if not files:
+        return False, "没有可上传的文件"
+    last_err = ""
+    for attempt in range(1, max(1, int(attempts)) + 1):
+        try:
+            tab.set.upload_files(files)
+            if not getattr(tab, "_upload_list", None):
+                last_err = "文件选择拦截未就绪"
+                continue
+        except Exception as e:  # noqa: BLE001
+            last_err = (f"{type(e).__name__}: {str(e).splitlines()[0][:120]}"
+                        if str(e).strip() else type(e).__name__)
+            continue
+        # 1) 真实鼠标坐标点击
+        pos_up = _visible_text_center(tab, "点击上传")
+        if pos_up:
+            try:
+                tab.actions.move_to(pos_up)
+                time.sleep(0.1)
+                tab.actions.click()
+            except Exception as e:  # noqa: BLE001
+                last_err = (f"coordinate: {type(e).__name__}: {str(e).splitlines()[0][:100]}"
+                            if str(e).strip() else f"coordinate: {type(e).__name__}")
+            if _wait_upload_chooser(tab, 3.0):
+                _LOG.info("点击上传成功（坐标 %s，第%d次）", pos_up, attempt)
+                return True, ""
+        # 2) 元素点击
+        try:
+            upload_el = tab.ele('text:点击上传', timeout=2)
+            if upload_el:
+                upload_el.click()
+                if _wait_upload_chooser(tab, 2.5):
+                    _LOG.info("点击上传成功（元素点击，第%d次）", attempt)
+                    return True, ""
+        except Exception as e:  # noqa: BLE001
+            last_err = (f"element: {type(e).__name__}: {str(e).splitlines()[0][:100]}"
+                        if str(e).strip() else f"element: {type(e).__name__}")
+        # 3) JS 派发真实鼠标事件 + click（叶子链接及祖先）
+        if _click_upload_link_js(tab) and _wait_upload_chooser(tab, 3.0):
+            _LOG.info("点击上传成功（JS点击链接，第%d次）", attempt)
+            return True, ""
+        last_err = last_err or "点击未触发文件选择器"
+        _LOG.warning("点击上传未触发文件选择器 attempt=%d pos=%s err=%s",
+                     attempt, pos_up, last_err)
+        time.sleep(0.8)
+    return False, last_err
+
+
 def _click_exact_text_js(tab, text: str) -> bool:
     """在页面内按完整可见文本 JS 点击（用于页签点击坐标被遮挡/未生效时兜底）。"""
     js = """
@@ -1275,43 +1387,12 @@ return (function(pid){
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": "未能进入『上传视频』上传页（未点中上传视频页签或添加视频抽屉未打开；已自动重试）"}
         time.sleep(2)
-        # 4) 先启用文件选择拦截并设置文件，再用真实鼠标点击“点击上传”
-        #    顺序反了会导致文件选择框没有被接管。
-        try:
-            tab.set.upload_files([str(path)])
-        except Exception as e:  # noqa: BLE001
-            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                    "message": f"设置上传文件失败：{str(e).splitlines()[0][:160]}"}
-        clicked_upload = False
-        click_err = ""
-        try:
-            upload_el = tab.ele('text:点击上传', timeout=5)
-            if not upload_el:
-                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                        "message": "未找到『点击上传』"}
-            # 优先真实鼠标坐标点击（元素点击在部分 ovui 文本节点上会空异常）
-            pos_up = _visible_text_center(tab, "点击上传")
-            if pos_up:
-                try:
-                    tab.actions.move_to(pos_up)
-                    tab.actions.click()
-                    clicked_upload = True
-                except Exception as e:  # noqa: BLE001
-                    click_err = f"{type(e).__name__}: {str(e).splitlines()[0][:120]}" if str(e).strip() else type(e).__name__
-            if not clicked_upload:
-                try:
-                    upload_el.click()
-                    clicked_upload = True
-                except Exception as e:  # noqa: BLE001
-                    click_err = f"{type(e).__name__}: {str(e).splitlines()[0][:120]}" if str(e).strip() else type(e).__name__
-            if not clicked_upload:
-                clicked_upload = _click_exact_text_js(tab, "点击上传")
-        except Exception as e:  # noqa: BLE001
-            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                    "message": f"点击上传失败：{str(e).splitlines()[0][:160]}"}
+        # 4) 先启用文件选择拦截并设置文件，再真实点击“点击上传”；
+        #    以文件选择器是否真的被注入为准，点不中就换方式重试。
+        clicked_upload, click_err = _click_upload_entry(tab, [str(path)])
         if not clicked_upload:
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                    "message": f"点击上传失败：{click_err or '点击未生效'}"}
+                    "message": f"点击上传失败：{click_err or '点击未触发上传'}"}
         # 5) 等待文件出现在列表并完成自动勾选（已选择 1/487）
         #    平台会对不合规素材直接拒绝（例如「素材尺寸（宽度）不符合规范」）：
         #    罗盘下载的是 540×960 转码版，千川要求竖版 ≥720×1280，必须显式区分，
@@ -1685,37 +1766,11 @@ return (function(pid){
             return _err_rest("failed", "未能进入『上传视频』上传页（未点中上传视频页签或添加视频抽屉未打开；已自动重试）")
         time.sleep(2)
 
-        # 一次性把多个文件交给文件选择器，再点一次「点击上传」
-        try:
-            tab.set.upload_files([str(p) for _, p, _, _ in to_upload])
-        except Exception as e:  # noqa: BLE001
-            return _err_rest("failed", f"设置批量上传文件失败：{str(e).splitlines()[0][:160]}")
-        clicked_upload = False
-        click_err = ""
-        try:
-            upload_el = tab.ele('text:点击上传', timeout=5)
-            if not upload_el:
-                return _err_rest("failed", "未找到『点击上传』")
-            pos_up = _visible_text_center(tab, "点击上传")
-            if pos_up:
-                try:
-                    tab.actions.move_to(pos_up)
-                    tab.actions.click()
-                    clicked_upload = True
-                except Exception as e:  # noqa: BLE001
-                    click_err = type(e).__name__
-            if not clicked_upload:
-                try:
-                    upload_el.click()
-                    clicked_upload = True
-                except Exception as e:  # noqa: BLE001
-                    click_err = type(e).__name__
-            if not clicked_upload:
-                clicked_upload = _click_exact_text_js(tab, "点击上传")
-        except Exception as e:  # noqa: BLE001
-            return _err_rest("failed", f"点击上传失败：{str(e).splitlines()[0][:160]}")
+        # 一次性把多个文件交给文件选择器，再点一次「点击上传」；以选择器是否被触发为准
+        clicked_upload, click_err = _click_upload_entry(
+            tab, [str(p) for _, p, _, _ in to_upload])
         if not clicked_upload:
-            return _err_rest("failed", f"点击上传失败：{click_err or '点击未生效'}")
+            return _err_rest("failed", f"点击上传失败：{click_err or '点击未触发上传'}")
 
         names = [p.name for _, p, _, _ in to_upload]
         vids = [vid for _, _, vid, _ in to_upload]
