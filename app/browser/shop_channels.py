@@ -17,9 +17,11 @@
    `/ecomauth/loginv1/get_account_info?login_source=compass`（失败再试
    `/ecomauth/loginv1/get_login_info?...`），从返回的 data.account_id / account_name
    读出该标签当前登录的店铺；
-4. 同一店铺的多个标签只保留一个（其余记冗余）；未登录/识别失败的标签记录原因；
-5. 每店剩余额度优先读页面文案；页面不展示时用 entity_by_ref 实测（当天同店 ref 免费；
-   若无则借用当天/历史 ref，可能消耗 1 次），确保每个已识别账号都有真实额度值。
+4. 按用户(profile 登录态)分组：同一 profile 的多余标签只保留一个（其余记冗余）；
+   不同 profile 即使登录了同名/同 shop_id 的店铺，也各自独立成通道、独立判定，
+   绝不因同名或同店铺跳过；
+5. 每个用户剩余额度优先读页面文案；页面不展示时用 entity_by_ref 实测（当天同店 ref 免费；
+   若无则借用当天/历史 ref，可能消耗 1 次），确保每个已识别用户都有真实额度值。
 """
 from __future__ import annotations
 
@@ -39,10 +41,11 @@ COMPASS_HOST_MARK = "compass.jinritemai.com"
 
 @dataclass
 class ShopChannel:
-    """一个店铺通道 = 一个已登录罗盘的标签（该标签所在 profile 的登录店铺）。"""
+    """一个下载通道 = 一个已登录罗盘的用户(profile)标签（按登录态独立判定）。"""
 
     shop_id: Optional[str] = None
     shop_name: Optional[str] = None
+    profile: str = ""               # 所属 Chrome 用户(profile)名；未知为空
     tab: Any = None                 # 该通道专用的标签页（同通道内串行使用）
     tab_id: str = ""
     url: str = ""
@@ -53,14 +56,18 @@ class ShopChannel:
 
     @property
     def key(self) -> str:
-        """通道唯一键：只用真实店铺ID；没有ID时按标签隔离，绝不按店铺名合并（同名店铺额度可能不同）。"""
-        if self.shop_id:
-            return "shop:" + str(self.shop_id)
+        """通道/额度键：按用户(profile)独立；未知 profile 时按标签隔离。
+
+        同名店铺或同 shop_id 的不同用户不合并，保证每个用户都被独立判定与实测。
+        """
+        if self.profile:
+            return "profile:" + str(self.profile)
         return "tab:" + str(self.tab_id or "")
 
     def to_dict(self) -> dict:
         """可 JSON 序列化的通道信息（不含 tab 对象，供 job/日志展示）。"""
         return {
+            "profile": self.profile,
             "shop_id": self.shop_id,
             "shop_name": self.shop_name,
             "quota_key": self.key,
@@ -683,8 +690,9 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
                                  ) -> DiscoveryResult:
     """枚举 9223 下所有标签，产出「已登录店铺通道」列表。
 
-    只保留识别出店铺的标签；未登录/识别失败/非罗盘/同店铺冗余的标签都记录在
-    ignored（含原因），不参与分片。不抛异常（失败写 error）。
+    只保留识别出店铺的标签；未登录/识别失败/非罗盘/同一用户多余标签都记录在
+    ignored（含原因），不参与分片。同名或同 shop_id 的不同用户各自独立成通道。
+    不抛异常（失败写 error）。
 
     preferred_tab_ids：准备阶段为各 profile 选定的标签，优先识别并跳过同一
     browserContext 里的旧/多余罗盘标签，避免对已失效旧标签逐个执行 JS 导致卡死。
@@ -712,12 +720,37 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
         )
 
     page = session.page
+    # 标签 -> Chrome 用户(profile) 映射：按用户登录态分组，不按店铺名/shop_id 合并。
+    ctx_to_prof: dict = {}
+    default_prof = ""
+    try:
+        from .session_factory import _live_profile_name, _map_contexts
+        try:
+            ctx_to_prof = {str(c): str(p) for c, p in (_map_contexts(page) or {}).items() if p}
+        except Exception:  # noqa: BLE001
+            ctx_to_prof = {}
+        try:
+            default_prof = str(_live_profile_name() or "")
+        except Exception:  # noqa: BLE001
+            default_prof = ""
+    except Exception:  # noqa: BLE001
+        ctx_to_prof = {}
+        default_prof = ""
+
+    def _prof_of_target(t: dict) -> str:
+        ctx = str(t.get("browserContextId") or "")
+        if ctx and ctx in ctx_to_prof:
+            return str(ctx_to_prof[ctx])
+        if not ctx:
+            return default_prof
+        return ""
+
     # 第一阶段：逐个罗盘标签识别身份（并把「能读到额度」的标签也记下来）
     cands: List[dict] = []
     for t in targets:
         url = str(t.get("url") or "")
         tid_now = str(t.get("tab_id") or "")
-        item = {"tab_id": tid_now, "url": url,
+        item = {"tab_id": tid_now, "url": url, "profile": _prof_of_target(t),
                 "shop_id": None, "shop_name": None, "reason": ""}
         if COMPASS_HOST_MARK not in url.lower():
             item["reason"] = "非罗盘域名标签，不参与分片"
@@ -765,21 +798,23 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             res.ignored.append(item)
             continue
 
-        # 身份键只认真实店铺ID；缺ID时按标签隔离，不能按同名店铺合并。
-        key = "shop:" + ident["shop_id"] if ident.get("shop_id") else \
-            "tab:" + str(t.get("tab_id") or "")
+        # 身份键按用户(profile)登录态隔离；只有 profile 未知时按标签隔离。
+        # 同名店铺/同一 shop_id 的不同用户也各自独立成通道，不能跳过判定。
+        prof = _prof_of_target(t)
+        key = ("profile:" + prof) if prof else ("tab:" + tid_now)
         cands.append({
             "key": key,
+            "profile": prof,
             "ident": ident,
             "tab": tab,
-            "tab_id": str(t.get("tab_id") or ""),
+            "tab_id": tid_now,
             "url": url,
             "remaining": _read_tab_remaining(tab) if read_remaining else None,
             "remaining_source": "page" if read_remaining else "",
         })
 
-    # 第二阶段：同店铺去重；页面无额度文案时对每个店铺做真实接口探测
-    # （优先当天同店铺 ref；没有则用当天/历史任意 ref，确保每个已识别账号都实测额度）。
+    # 第二阶段：同一用户(profile)内只保留一个标签；页面无额度文案时
+    # 对每个已登录用户做真实接口探测（同名/同店也逐一实测，不跳过）。
     grouped: dict[str, List[dict]] = {}
     for c in cands:
         grouped.setdefault(c["key"], []).append(c)
@@ -809,6 +844,7 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             ch = ShopChannel(
                 shop_id=ident.get("shop_id"),
                 shop_name=ident.get("shop_name"),
+                profile=c.get("profile") or "",
                 tab=c["tab"],
                 tab_id=c["tab_id"],
                 url=c["url"],
@@ -816,7 +852,7 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
                 remaining_source=str(c.get("remaining_source") or ""),
             )
             if ch.remaining is not None and int(ch.remaining) <= 0:
-                # 已登录但本店额度用尽：保留通道信息，但不参与分片
+                # 已登录但本用户额度用尽：保留通道信息，但不参与分片
                 ch.usable = False
                 src_txt = {"page": "页面", "entity_ref": "接口", "entity_ref_live": "接口实测"}.get(
                     ch.remaining_source, "实时探测")
@@ -826,10 +862,10 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
         keep = picked[c["key"]]
         ident = c["ident"]
         res.ignored.append({
-            "tab_id": c["tab_id"], "url": c["url"],
+            "tab_id": c["tab_id"], "url": c["url"], "profile": c.get("profile") or "",
             "shop_id": ident.get("shop_id"), "shop_name": ident.get("shop_name"),
-            "reason": (f"与通道 {ident.get('shop_name') or '未命名'}({ident.get('shop_id') or '-'}) "
-                       f"同一罗盘登录身份的冗余标签，不参与分片（保留标签 {keep['tab_id']}）"),
+            "reason": (f"与用户 {c.get('profile') or keep['tab_id'][:8]} 的罗盘标签重复，"
+                       f"冗余标签不参与分片（保留标签 {keep['tab_id']}）"),
         })
 
     res.ok = bool(res.channels)
@@ -870,8 +906,10 @@ def format_discovery(res: DiscoveryResult) -> str:
     parts = []
     for c in res.channels:
         rem = "未知" if c.remaining is None else str(c.remaining)
-        tag = f"{c.shop_name or '未识别罗盘'}({c.shop_id or '-'})" if c.shop_id or c.shop_name \
-            else f"标签{c.tab_id[:8]}"
+        who = c.profile or f"标签{c.tab_id[:8]}"
+        shop = f"{c.shop_name or '未识别罗盘'}({c.shop_id or '-'})" if c.shop_id or c.shop_name \
+            else "未识别店铺"
+        tag = f"{who}·{shop}"
         parts.append(f"{tag} 剩余 {rem}" + ("" if c.usable else f"（{c.reason}）"))
     msg = f"罗盘下载通道 {len(res.channels)} 个（可用 {len(res.usable)}）：" + "；".join(parts)
     if res.ignored:

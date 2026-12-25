@@ -578,7 +578,7 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div>
           <div class="card-title"><Icon name="wallet" :size="16" />额度池</div>
-          <div class="card-sub">按罗盘店铺聚合，同店铺多个 profile 共享同一份额度（仅下载用）</div>
+          <div class="card-sub">按 Chrome 用户(profile)独立记录，按罗盘登录态实测（同名/同店铺不合并，仅下载用）</div>
         </div>
         <span class="pill">合计 {{ fmtInt(quotaSum) }}</span>
       </div>

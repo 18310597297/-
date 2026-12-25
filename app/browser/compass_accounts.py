@@ -4,9 +4,9 @@
 避免把账号池决策散落到路由层与页面 worker。
 
 设计要点（见 spec/compass-account-failover/plan.md）：
-- 额度按**店铺**记账，键统一走 compass_identity.identity_key()（shop:<id>）；
-  同一店铺的多个 profile 共享一份额度，切换时跳过。
-- 切换计划排除「未登录罗盘 / 未识别店铺 / 当前 profile / 与当前同店铺」的 profile。
+- 额度按**用户(profile)登录态**独立记账，键统一走 compass_identity.identity_key()
+  （profile:<profile>）；同名/同店铺的不同用户不合并，也不因同名跳过判定。
+- 切换计划排除「未登录罗盘 / 当前 profile」，其余已登录用户按顺序逐一判定与实测。
 - 额度探测读罗盘商品榜页的「今日剩余可预览视频数量」，**不打开详情页**、
   **不调用 entity_by_ref**，因此不消耗视频/详情额度；读不到返回 None（未知，不虚构 200）。
 - 陈旧身份清理只作用于 data/ 内的 compass_identities.json 与 login_check_*.json，
@@ -41,7 +41,7 @@ class CompassProfileView:
     last_observed_at: Optional[int] = None
     switchable: bool = False
     switch_block_reason: str = ""
-    # 同店铺共享的额度池标识（= quota_key）；前端据此给同池 profile 打同一标签。
+    # 该用户独立的额度键（= quota_key）；同名/同店铺的不同用户也各自独立。
     pool_key: Optional[str] = None
 
     def to_dict(self) -> dict:
@@ -108,9 +108,9 @@ class CleanupResult:
 # 额度键 / 同池判定
 # ---------------------------------------------------------------------------
 def quota_key_for(profile: str, identities: Optional[dict] = None) -> Optional[str]:
-    """返回某 profile 的额度键（shop:<id>；缺ID时 profile:<profile>）；未识别返回 None。
+    """返回某 profile 的额度键 profile:<profile>；未登录/未识别返回 None。
 
-    只用真实店铺ID聚合同一店铺的多个 profile；绝不按店铺名合并（同名店铺额度可能不同）。
+    按用户登录态独立判定与记账，绝不按店铺名或 shop_id 合并（同名/同店也可能登录态不同）。
     优先使用显式传入的 identities（便于纯逻辑测试），否则走 compass_identity 缓存。
     """
     ident = None
@@ -125,8 +125,6 @@ def quota_key_for(profile: str, identities: Optional[dict] = None) -> Optional[s
             ident = None
     if not ident or not ident.get("ok"):
         return None
-    if ident.get("shop_id"):
-        return "shop:" + str(ident["shop_id"])
     return "profile:" + str(profile)
 
 
@@ -269,9 +267,10 @@ def build_profile_views(profile_rows: Optional[List[dict]] = None,
 def build_switch_plan(current_profile: Optional[str],
                       views: List[CompassProfileView],
                       switch_order: Optional[List[str]] = None) -> List[SwitchPlanItem]:
-    """生成切换计划：排除未登录/无店铺/当前/与当前同店铺的 profile。
+    """生成切换计划：排除未登录/无店铺/当前 profile。
 
-    同一额度池只保留一个候选（避免同店铺重复尝试）；按 switch_order 或视图顺序排列。
+    每个已登录用户按自己的登录态独立判定，不因店铺名或 shop_id 相同而跳过；
+    按 switch_order 或视图顺序排列。
     """
     switch_order = switch_order if switch_order is not None else getattr(config, "SWITCH_ORDER", [])
     order_index = {str(n): i for i, n in enumerate(switch_order or [])}
@@ -306,7 +305,7 @@ def build_switch_plan(current_profile: Optional[str],
     selected.sort(key=sort_key)
     return [
         SwitchPlanItem(profile=v.profile, quota_key=v.quota_key, order=i,
-                       reason_included="已登录罗盘且店铺与当前不同")
+                       reason_included="已登录罗盘的用户（按登录态独立判定）")
         for i, v in enumerate(selected)
     ]
 

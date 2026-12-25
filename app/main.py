@@ -211,12 +211,12 @@ def _default_profile_name(names, accounts=None) -> Optional[str]:
 
 
 def _quota_key(account_name: str) -> str:
-    """额度台账键：已识别罗盘店铺时按店铺，否则按账号名。"""
+    """额度台账键：按 Chrome 用户(profile)独立记账，不按店铺名/店铺ID合并。"""
     try:
         from .browser.compass_identity import identity_key
-        return identity_key(account_name) or account_name
+        return identity_key(account_name) or ("profile:" + str(account_name))
     except Exception:
-        return account_name
+        return "profile:" + str(account_name)
 
 
 def _shop_id_for(account: Optional[str]) -> str:
@@ -813,55 +813,63 @@ def _save_account_classes(classes: Dict[str, str]) -> Dict[str, str]:
 
 
 def _compass_profile_names() -> List[str]:
-    """可用于罗盘下载/商品卡的 profile 列表。
+    """可用于罗盘下载/商品卡的 profile：按每个用户的罗盘登录态判定。
 
-    1) 优先：人工分类为「罗盘」且真实存在于 Chrome profile 列表的账号；
-    2) 兼容回退：如果人工还没有分配任何「罗盘」账号（例如只有单账号同时登录
-       千川+罗盘），则使用已登录罗盘（身份已识别或最近检测 compass.ok）的 profile，
-       保证单账号环境也能跑通，同时不改变已有明确分类时的严格隔离。
+    - 人工分类为「罗盘」的用户始终保留（便于识别未登录并给出明确原因）；
+    - 其它用户只要登录态显示已登录罗盘（身份缓存 / 最近登录检测 / 全量扫描），
+      也纳入罗盘通道候选。同名/同店铺的不同用户逐个纳入，绝不因同名跳过判定。
     """
     try:
         from . import chrome_profiles as profiles
         rows = [str(p.get("name") or "") for p in profiles.list_profiles()]
     except Exception:  # noqa: BLE001
         rows = []
-    classes = _load_account_classes()
-    out: List[str] = []
-    for nm in rows:
-        if nm and classes.get(nm) == "compass" and nm not in out:
-            out.append(nm)
-    if out:
-        return out
-    # 未人工分配罗盘账号时的兼容回退：只取确实已登录罗盘的 profile
     try:
         from .browser.compass_identity import load_map
         idents = load_map() or {}
     except Exception:  # noqa: BLE001
         idents = {}
-    fallback: List[str] = []
-    for nm in rows:
-        if not nm:
-            continue
-        ident = idents.get(nm) or {}
-        if bool(ident.get("ok")):
-            fallback.append(nm)
-            continue
+    scan_ok: Set[str] = set()
+    try:
+        from . import profile_scan
+        rep = profile_scan.load_report() or {}
+        for r in rep.get("profiles") or []:
+            nm = str(r.get("profile") or "")
+            if nm and bool((r.get("compass") or {}).get("ok")):
+                scan_ok.add(nm)
+    except Exception:  # noqa: BLE001
+        scan_ok = set()
+
+    def _compass_logged(nm: str) -> bool:
+        if bool((idents.get(nm) or {}).get("ok")):
+            return True
+        if nm in scan_ok:
+            return True
         try:
             fp = config.DATA_DIR / f"login_check_{nm}.json"
             if fp.exists():
                 d = json.loads(fp.read_text(encoding="utf-8"))
                 if bool((d.get("compass") or {}).get("ok")):
-                    fallback.append(nm)
+                    return True
         except Exception:  # noqa: BLE001
             pass
-    return fallback
+        return False
+
+    classes = _load_account_classes()
+    out: List[str] = []
+    for nm in rows:
+        if not nm or nm in out:
+            continue
+        if classes.get(nm) == "compass" or _compass_logged(nm):
+            out.append(nm)
+    return out
 
 
 def _resolve_compass_account(account: Optional[str] = None) -> str:
-    """解析下载/商品卡要使用的罗盘账号：必须是人工分类为「罗盘」的 profile。
+    """解析下载/商品卡要使用的罗盘账号：按用户登录态判定（含人工设为罗盘的用户）。
 
-    显式指定且属于罗盘 → 用它；指定了非罗盘账号或未指定 → 按分类顺序取第一个罗盘账号。
-    没有任何罗盘账号时抛出明确错误，绝不回退到未分类/巨量账号。
+    显式指定且可用 → 用它；未指定 → 取第一个已登录罗盘的用户。
+    没有任何可用用户时抛出明确错误。
     """
     names = _compass_profile_names()
     if not names:
@@ -1314,10 +1322,10 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
             except Exception:
                 pass
         key = None
-        if ident.get("ok") and ident.get("shop_id"):
-            key = "shop:" + str(ident["shop_id"])
+        if ident.get("ok"):
+            key = "profile:" + str(account)
         if not key:
-            key = compass_identity.identity_key(account) or account
+            key = compass_identity.identity_key(account) or ("profile:" + str(account))
         if remaining is not None:
             storage.record_quota(key, int(remaining), kind="preview",
                                  note=f"live refresh account={account}")
@@ -1352,9 +1360,10 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
 
 @app.get("/api/quota")
 def api_quota():
-    """罗盘额度视图：以 profile 为主体（accounts[]）+ 按店铺聚合的额度池（pools[]）。
+    """罗盘额度视图：以用户(profile)为主体（accounts[]）+ 按用户登录态独立记录的额度池（pools[]）。
 
-    额度和键统一走 compass_identity.identity_key()（shop:<id>）；同店铺 profile 共享同一池。
+    额度和键统一走 compass_identity.identity_key()（profile:<profile>）；同名/同店铺的
+    不同用户不合并、不跳过判定。
     保留旧字段（login_name / remaining / history）以兼容旧前端。不返回任何 cookie/token。
     """
     from .browser.compass_accounts import build_profile_views
@@ -1407,7 +1416,7 @@ def api_quota():
         "login_name": alias,
         "remaining": legacy_remaining,
         "history": storage.quota_history(alias),
-        "note": "额度按罗盘登录店铺计算（同一店铺多 profile 共享一份额度）。"
+        "note": "额度按每个 Chrome 用户的罗盘登录态独立实测与记账（同名/同店铺的不同用户不合并）。"
                 "视频地址每换一个不同视频扣 1。",
     }
 
@@ -3818,7 +3827,7 @@ def _run_download_auto(task_id: str, account: Optional[str],
                        begin_date: Optional[str] = None, end_date: Optional[str] = None,
                        per_product: Optional[int] = None,
                        product_ids: Optional[List] = None) -> None:
-    """多账号自动切换下载：视频额度耗尽时切下一个不同店铺的已登录 profile，续跑未完成目标。
+    """多用户自动切换下载：视频额度耗尽时切下一个已登录罗盘的用户(profile)，续跑未完成目标。
 
     目标维度是 (子账号, 商品)：同一商品在 N 个子账号下各下各的。
     每轮先用 videos 表按子账号统计已下载数，计算 remaining = target - existing，
@@ -3956,10 +3965,10 @@ def _run_download_auto(task_id: str, account: Optional[str],
                                "切换后未识别到罗盘店铺，跳过（不猜测账号/店铺）")
                 continue
 
-            # 同店铺额度池已用过 → 跳过（不重复消耗视频地址额度）
+            # 该用户本轮已使用过 → 跳过（不重复消耗视频地址额度）；不同用户即使同名/同店也照常判定
             if qkey in processed_pools:
-                _record_switch(prev_profile or "", prof, prev_key or "", qkey, "same_pool",
-                               prev_remaining, True, "同店铺共享额度，跳过")
+                _record_switch(prev_profile or "", prof, prev_key or "", qkey, "same_user_used",
+                               prev_remaining, True, "该罗盘用户本轮已使用，跳过")
                 continue
 
             # 读取页面余量（不扣视频/详情额度）；读不到记未知，不虚构
@@ -4212,7 +4221,7 @@ def _ignored_reason_brief(ignored) -> str:
         elif "权限" in r:
             key = "无榜单权限"
         elif "冗余" in r or "多余" in r:
-            key = "同店铺/多余标签"
+            key = "同用户/多余标签"
         elif "js运行环境" in r:
             key = "JS运行环境出错"
         elif "js超时" in r or "执行js超时" in r.lower() or "JS执行超时" in r:
@@ -4225,7 +4234,7 @@ def _ignored_reason_brief(ignored) -> str:
             key = "其它忽略"
         buckets[key] = buckets.get(key, 0) + 1
     order = ["JS运行环境出错", "JS执行超时", "CDP超时无响应", "未登录罗盘",
-             "同店铺/多余标签", "无榜单权限", "非罗盘标签", "其它忽略"]
+             "同用户/多余标签", "无榜单权限", "非罗盘标签", "其它忽略"]
     parts = [f"{k} {buckets[k]} 个" for k in order if buckets.get(k)]
     return "、".join(parts)
 
@@ -4389,8 +4398,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             ]
             if discovery.channels and len(quota_zero) == len(discovery.channels):
                 ch_txt = "、".join(
-                    (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
-                     else (c.shop_name or c.shop_id or c.tab_id[:8])) + "(剩余 0)"
+                    (f"{c.profile or c.tab_id[:8]}·" +
+                     (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
+                      else (c.shop_name or c.shop_id or "未识别店铺"))) + "(剩余 0)"
                     for c in quota_zero
                 )
                 if discovery.ignored:
@@ -4439,18 +4449,20 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         conc = resolve_concurrency(len(usable), concurrency)
         avail_brief = "、".join(
-            (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
-             else (c.shop_name or c.shop_id or c.tab_id[:8]))
+            f"{c.profile or c.tab_id[:8]}·"
+            + (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
+               else (c.shop_name or c.shop_id or "未识别店铺"))
             + (f"（剩余 {c.remaining}）" if c.remaining is not None else "")
             for c in usable) or "无"
         why_list: List[str] = []
         for c in discovery.channels:
             if not c.usable:
-                why_list.append(f"{c.shop_name or c.shop_id or '标签'}：{c.reason or '不可用'}")
+                why_list.append(
+                    f"{c.profile or c.shop_name or c.shop_id or '标签'}：{c.reason or '不可用'}")
         for it in discovery.ignored:
             reason = str(it.get("reason") or "")
             if any(k in reason for k in ("无权限", "剩余额度", "未登录")):
-                label = it.get("shop_name") or it.get("shop_id") or \
+                label = it.get("profile") or it.get("shop_name") or it.get("shop_id") or \
                     f"标签{(it.get('tab_id') or '')[:8]}"
                 why_list.append(f"{label}：{reason}")
         why_txt = ("；未纳入并行：" + " | ".join(dict.fromkeys(why_list[:5]))) if why_list else ""
@@ -4459,7 +4471,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                          f"{why_txt}；并发 {conc}（min(通道数, DOWNLOAD_CONCURRENCY)）；"
                          f"共 {len(targets)} 个目标")
 
-        # 每个店铺各自报进度（按店铺名分组，避免互相覆盖）
+        # 每个用户各自报进度（按用户名分组，避免互相覆盖）
         progress_state: Dict[str, dict] = {}
         dl_stats = {"downloaded": 0, "failed": 0}
 
@@ -4467,7 +4479,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             try:
                 if not isinstance(ev, dict):
                     return
-                who = str(ev.get("shop_name") or ev.get("shop_id") or ev.get("channel") or "")
+                who = str(ev.get("profile") or ev.get("shop_name") or ev.get("shop_id")
+                          or ev.get("channel") or "")
                 if who:
                     progress_state[who] = ev
                 ph = str(ev.get("phase") or "")
@@ -4968,9 +4981,10 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     continue
                 if q_exh or (rem_after is not None and int(rem_after) <= 0):
                     _LOG.info(
-                        "罗盘通道额度耗尽 task=%s channel=%s remaining=%s，剩余目标切换其它账号",
+                        "罗盘通道额度耗尽 task=%s channel=%s remaining=%s，剩余目标切换其它用户",
                         task_id,
-                        rec.get("shop_name") or rec.get("shop_id") or repr(getattr(ch, "tab_id", ""))[:12],
+                        rec.get("profile") or rec.get("shop_name") or rec.get("shop_id")
+                        or repr(getattr(ch, "tab_id", ""))[:12],
                         rem_after,
                     )
                     continue
@@ -4982,8 +4996,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             _LOG.info("罗盘下载切换账号重试 task=%s round=%d pending=%d next_channels=%d",
                       task_id, round_no + 1, len(pending_round), len(next_channels))
             _set_job(task_id, message=(
-                f"{_src_txt}多标签并行下载中：当前账号额度不足/异常，"
-                f"剩余 {len(pending_round)} 个目标切换到其它可用罗盘账号额度重试"
+                f"{_src_txt}多标签并行下载中：当前用户额度不足/异常，"
+                f"剩余 {len(pending_round)} 个目标切换到其它可用罗盘用户额度重试"
                 f"（第 {round_no + 1} 轮）…"))
             round_targets = [dict(t) for t in pending_round]
             active_channels = next_channels
@@ -5040,7 +5054,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     "自动回传线程未在等待时间内结束，已停止新增回传并保留剩余目标待补跑 task=%s",
                     task_id)
 
-        # 额度台账：按店铺分别记账（同一店铺多个标签共享一份额度）
+        # 额度台账：按用户(profile)分别记账（同名/同店铺的不同用户不合并）
         for ch in detail.get("channels") or []:
             last = (ch.get("quota") or {}).get("last_remaining")
             qk = str(ch.get("quota_key") or "")
@@ -5059,7 +5073,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         # 每店铺统计（进度消息与 job 都带上，便于核对额度分配）
         per_shop = "；".join(
             "{name}: 目标 {tg}，视频 {v}，剩余 {rem}".format(
-                name=(c.get("shop_name") or c.get("shop_id") or str(c.get("tab_id") or "")[:8]),
+                name=(c.get("profile") or c.get("shop_name") or c.get("shop_id")
+                      or str(c.get("tab_id") or "")[:8]),
                 tg=c.get("targets"),
                 v=c.get("videos"),
                 rem=("未知" if (c.get("quota") or {}).get("last_remaining") is None

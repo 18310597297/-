@@ -455,6 +455,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="row tight" style="margin-top: 6px; flex-wrap: wrap">
               <span class="pill" :class="a.qianchuan_logged_in ? 'ok' : 'warn'">千川 {{ a.qianchuan_logged_in ? '已登录' : '未登录' }}</span>
+              <span class="pill" :class="a.compass_logged_in ? 'ok' : 'muted'">罗盘 {{ a.compass_logged_in ? '已登录' : '未登录' }}</span>
               <span class="pill">子账号 {{ subAccounts(a).length }} 个</span>
             </div>
             <div v-if="mismatchOf(a)" class="suggest warn">
@@ -499,7 +500,7 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div>
           <div class="card-title"><Icon name="compass" :size="16" />③ 罗盘账号（下载视频时自动轮换）</div>
-          <div class="card-sub">下载时自动切换，无需手动操作；同店铺多个账号共享额度</div>
+          <div class="card-sub">按用户罗盘登录态独立判定与实测额度；同名/同店铺不合并、不跳过</div>
         </div>
         <span class="pill info">{{ compassAccounts.length }} 个罗盘账号</span>
       </div>
@@ -574,7 +575,7 @@ onBeforeUnmount(() => {
         <div class="card-head">
           <div>
             <div class="card-title"><Icon name="wallet" :size="16" />额度池</div>
-            <div class="card-sub">按罗盘店铺聚合，仅下载用</div>
+            <div class="card-sub">按 Chrome 用户独立记录，仅下载用</div>
           </div>
           <span class="pill">合计 {{ fmtInt(quotaSum) }}</span>
         </div>

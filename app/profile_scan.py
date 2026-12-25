@@ -201,8 +201,22 @@ def _scan_one(name: str, capture: bool) -> dict:
         try:
             from app.browser.compass_accounts import read_preview_remaining
             remaining = read_preview_remaining(session)
+            source = "page" if remaining is not None else "unknown"
+            if remaining is None:
+                # 页面不再展示额度时，按该用户自己的登录态调接口实测；
+                # 同名/同店铺的不同用户也逐个实测，不跳过。
+                try:
+                    from app.browser.shop_channels import _probe_remaining_by_cached_ref
+                    shop_id = (shop or {}).get("shop_id") if isinstance(shop, dict) else None
+                    rem2, _src2 = _probe_remaining_by_cached_ref(
+                        session, getattr(session, "tab", None), shop_id)
+                    if rem2 is not None:
+                        remaining = int(rem2)
+                        source = "api"
+                except Exception as e:  # noqa: BLE001
+                    res["error"] += f"quota_probe:{str(e)[:100]};"
             if remaining is not None:
-                res["quota"] = {"preview_remaining": int(remaining), "source": "page",
+                res["quota"] = {"preview_remaining": int(remaining), "source": source,
                                 "observed_at": int(time.time())}
                 qkey = res.get("quota_key")
                 if qkey:
@@ -210,7 +224,7 @@ def _scan_one(name: str, capture: bool) -> dict:
                         from app import storage
                         storage.record_quota(
                             qkey, int(remaining), kind="preview",
-                            note=f"source=page trigger=scan profile={name}",
+                            note=f"source={source} trigger=scan profile={name}",
                         )
                     except Exception as e:  # noqa: BLE001
                         res["error"] += f"record_quota:{str(e)[:120]};"

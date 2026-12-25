@@ -1,7 +1,8 @@
 """解析罗盘「当前登录主体（店铺）」，用于额度归属。
 
-背景：罗盘额度（视频地址 ~200/天）是**按登录店铺**计算的，
-不是按 Chrome profile 计算的。同一个 profile 换登不同店铺时，额度必须跟着店铺走。
+背景：罗盘额度（视频地址 ~200/天）按当前登录态实时实测；本模块只负责识别
+「某个人(profile)当前登录的罗盘店铺身份」，额度台账按用户(profile)独立记录与判定，
+同名或同 shop_id 的不同用户不合并、不跳过（必须逐个实测）。
 
 实现（2026-12-11 实测）：
 - 打开罗盘页面时，站点自身会发起
@@ -181,15 +182,14 @@ def get_identity(account: str) -> dict | None:
 
 
 def identity_key(account: str) -> str | None:
-    """额度台账使用的账号键：只认真实店铺ID；缺ID时按 profile 隔离。
+    """额度台账键：按 Chrome 用户(profile)独立记账，不按店铺名/店铺ID合并。
 
-    店铺名可能重复但额度不同，绝不按 shop_name 合并额度池。
+    同名或同 shop_id 的不同用户也可能登录态/额度不同，必须按用户分别实测；
+    shop_id/shop_name 仅用于展示与按店铺查已缓存 ref。
     """
     ident = get_identity(account)
     if not ident or not ident.get("ok"):
         return None
-    if ident.get("shop_id"):
-        return "shop:" + str(ident["shop_id"])
     return "profile:" + str(account)
 
 

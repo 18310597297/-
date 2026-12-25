@@ -29,7 +29,7 @@ def _partition(items: list[str], n: int) -> list[list[str]]:
 
 
 def _account_quota_key(acc: dict) -> str:
-    """额度键：已识别罗盘店铺时按店铺，否则按账号名。"""
+    """额度键：按 Chrome 用户(profile)独立，同名/同店铺不合并。"""
     nm = str(acc.get("name"))
     try:
         from app.browser.compass_identity import identity_key

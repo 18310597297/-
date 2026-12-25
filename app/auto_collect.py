@@ -28,14 +28,9 @@ _probe_state: Dict[str, object] = {
 
 
 def _identity_key(ident: Optional[dict], profile: str = "") -> Optional[str]:
-    """额度池键：只认真实店铺ID；缺ID时按 profile 隔离。
-
-    店铺名可能重复但额度不同，绝不按 shop_name 合并额度池。
-    """
+    """额度池键：按 Chrome 用户(profile)登录态独立记账，不按店铺名/店铺ID合并。"""
     if not ident or not ident.get("ok"):
         return None
-    if ident.get("shop_id") not in (None, ""):
-        return "shop:" + str(ident["shop_id"])
     if profile:
         return "profile:" + str(profile)
     return None

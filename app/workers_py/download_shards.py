@@ -1,17 +1,17 @@
-"""按店铺并行分片下载（单 Chrome · 多 Chrome 用户/profile · 一店一登录 · 叠加额度）。
+"""按用户并行分片下载（单 Chrome · 多 Chrome 用户/profile · 按登录态独立额度）。
 
 解决的问题
 ----------
-罗盘视频地址额度按**登录店铺**计算；同一个 Chrome 里多个 profile 各自登录一个店铺，
-额度可以叠加。`page.new_tab()` 无法把标签建到其它 profile，所以并行只能复用
-`app.browser.shop_channels` 发现的**已存在标签**：一个店铺 = 一个通道 = 一个标签。
+罗盘视频地址额度按**用户登录态**计算；同一个 Chrome 里多个 profile 各自登录罗盘，
+额度独立判定与实测。`page.new_tab()` 无法把标签建到其它 profile，所以并行只能复用
+`app.browser.shop_channels` 发现的**已存在标签**：一个用户(profile) = 一个通道 = 一个标签。
 
 模型
 ----
 - **通道内串行**：同一标签不能被多线程同时驱动，故一个通道的所有目标顺序处理；
-- **店铺之间并行**：通道并行执行，并发上限 = min(通道数, config.DOWNLOAD_CONCURRENCY)；
-- **分片**：目标按店铺轮转分配（round-robin），每个目标只由一个店铺的标签处理；
-- **额度约束**：每通道视频上限 = min(全局上限, 该店铺页面剩余额度)，额度见底即停
+- **用户之间并行**：通道并行执行，并发上限 = min(通道数, config.DOWNLOAD_CONCURRENCY)；
+- **分片**：目标按用户轮转分配（round-robin），每个目标只由一个用户的标签处理；
+- **额度约束**：每通道视频上限 = min(全局上限, 该用户实测剩余额度)，额度见底即停
   该通道；未完成目标进入待处理（pending_targets），不影响其它通道继续跑完；
 - **结果兼容**：返回结构与 `download_videos` 单通道版一致（results/videos/quota/
   concurrency 等字段不变），额外给 `channels[]`（每店铺统计）与 `pending_targets[]`。
@@ -50,10 +50,10 @@ def resolve_concurrency(channel_count: int, requested=None) -> int:
 
 
 def shard_targets(targets, channels) -> List[tuple]:
-    """把 (子账号, 商品) 目标按店铺轮转分片。
+    """把 (子账号, 商品) 目标按用户轮转分片。
 
     返回 [(channel, [target, ...]), ...]，顺序与 channels 一致（含空分片）。
-    轮转分配让各店铺下载量接近，避免单店铺额度先被单个大目标吃光。
+    轮转分配让各用户下载量接近，避免单个用户额度先被单个大目标吃光。
     """
     usable = [c for c in (channels or []) if getattr(c, "usable", True)]
     if not usable:
@@ -84,24 +84,29 @@ def channel_cap(channel, max_videos: int = 0) -> int:
 
 
 def _channel_json_path(out_json: str, channel) -> str:
-    """每通道独立的结果 JSON 路径（避免多线程写同一文件互相覆盖）。"""
+    """每通道独立的结果 JSON 路径（避免多线程写同一文件互相覆盖）。
+
+    优先按用户(profile)/标签区分：同名或同 shop_id 的不同用户不能共用输出文件。
+    """
     p = str(out_json or "")
     if not p:
         return p
     base, ext = os.path.splitext(p)
-    tag = str(getattr(channel, "shop_id", "") or getattr(channel, "tab_id", "") or "ch")
+    tag = str(getattr(channel, "profile", "") or getattr(channel, "tab_id", "")
+              or getattr(channel, "shop_id", "") or "ch")
     safe = "".join(c for c in tag if c.isalnum() or c in "-_") or "ch"
     return f"{base}__{safe}{ext or '.json'}"
 
 
 def _wrap_progress(progress_cb, channel):
-    """给通道的进度回调补上店铺标识（前端可显示「哪个店铺、哪个文件」）。"""
+    """给通道的进度回调补上用户/店铺标识（前端可显示「哪个用户、哪个文件」）。"""
     if progress_cb is None:
         return None
 
     def cb(ev):
         try:
             e = dict(ev or {})
+            e["profile"] = getattr(channel, "profile", "") or None
             e["shop_id"] = getattr(channel, "shop_id", None)
             e["shop_name"] = getattr(channel, "shop_name", None)
             e["channel"] = getattr(channel, "key", "")
@@ -130,7 +135,7 @@ def run_shop_shards(
     existing_by_target=None,
     result_cb=None,
 ) -> dict:
-    """按店铺并行分片下载并合并结果。
+    """按用户并行分片下载并合并结果。
 
     parameters
     ----------
@@ -161,6 +166,7 @@ def run_shop_shards(
     def run_channel(ch, shard) -> dict:
         """执行单个通道（该函数在一个工作线程里跑，通道内串行）。"""
         rec = {
+            "profile": getattr(ch, "profile", "") or "",
             "shop_id": getattr(ch, "shop_id", None),
             "shop_name": getattr(ch, "shop_name", None),
             "quota_key": getattr(ch, "key", ""),
@@ -181,7 +187,7 @@ def run_shop_shards(
         except (TypeError, ValueError):
             rem_zero = False
         if rem_zero:
-            rec["skipped_reason"] = "该店铺页面剩余额度为 0，通道未执行"
+            rec["skipped_reason"] = "该用户今日剩余额度为 0，通道未执行"
             return rec
         if not shard:
             rec["skipped_reason"] = "该通道分片为空"

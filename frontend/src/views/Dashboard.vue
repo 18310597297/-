@@ -176,7 +176,7 @@ onBeforeUnmount(() => {
       <StatCard
         label="视频地址余量"
         :value="fmtInt(videoRemaining)"
-        :hint="`${pools.length} 个店铺额度池 · ${loggedIn} 个账号已登录${quotaUnknown ? ` · ${quotaUnknown} 个未观测` : ''}`"
+        :hint="`${pools.length} 个用户额度 · ${loggedIn} 个账号已登录${quotaUnknown ? ` · ${quotaUnknown} 个未观测` : ''}`"
         icon="wallet"
         tone="green"
       />
@@ -231,7 +231,7 @@ onBeforeUnmount(() => {
         <div class="card-head">
           <div>
             <div class="card-title"><Icon name="chart" :size="16" />罗盘额度分布</div>
-            <div class="card-sub">按店铺聚合的视频地址余量（同店铺多 profile 共享）</div>
+            <div class="card-sub">按用户独立记录的罗盘视频地址余量</div>
           </div>
           <button class="btn ghost sm" @click="load"><Icon name="refresh" :size="14" />刷新</button>
         </div>
