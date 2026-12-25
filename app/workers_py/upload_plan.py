@@ -589,7 +589,75 @@ return (function(){
     if hit:
         _LOG.info("已关闭千川乘方升级引导弹窗，继续后续操作")
         time.sleep(0.8)
-    return hit
+        return True
+    # 「我知道了」提示弹窗/引导气泡：真实坐标点击优先，JS 兜底
+    for txt in ("我知道了", "知道了"):
+        try:
+            pos = _visible_text_center(tab, txt)
+            if pos:
+                tab.actions.move_to(pos)
+                tab.actions.click()
+                _LOG.info("已关闭提示弹窗（点击『%s』 %s），继续后续操作", txt, pos)
+                time.sleep(0.8)
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    js_known = """
+return (function(){
+  function norm(s){return (s||'').replace(/\\s+/g,' ').trim();}
+  function vis(e){
+    var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden'||st.opacity==='0') return false;
+    var cx=r.x+r.width/2, cy=r.y+r.height/2;
+    if(cx<0||cy<0||cx>window.innerWidth||cy>window.innerHeight) return false;
+    var hit=document.elementFromPoint(cx,cy);
+    return !hit || e===hit || e.contains(hit) || hit.contains(e);
+  }
+  function dep(e){var d=0; while(e){d++; e=e.parentElement;} return d;}
+  var els=document.querySelectorAll('button,a,span,div,p');
+  var cand=[];
+  for(var i=0;i<els.length;i++){
+    var e=els[i]; var t=norm(e.innerText);
+    if(t!=='我知道了' && t!=='知道了') continue;
+    if(!vis(e)) continue;
+    cand.push(e);
+  }
+  cand.sort(function(a,b){return dep(b)-dep(a);});
+  for(var k=0;k<cand.length;k++){
+    var x=cand[k];
+    var target=x.closest('button,a,[role="button"]')||x;
+    try{
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){
+        target.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,view:window}));
+      });
+    }catch(err){}
+    try{ target.click(); }catch(err){}
+    return true;
+  }
+  return false;
+})()
+"""
+    try:
+        if bool(tab.run_js(js_known, timeout=8)):
+            _LOG.info("已关闭提示弹窗（点击『我知道了』JS），继续后续操作")
+            time.sleep(0.8)
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _dismiss_blocking_popups(tab, max_rounds: int = 3) -> bool:
+    """连续关闭可能叠加的引导/提示弹窗（乘方升级 X、我知道了等）。"""
+    hit_any = False
+    for _ in range(max(1, int(max_rounds))):
+        try:
+            if not _close_upgrade_modal(tab):
+                break
+            hit_any = True
+        except Exception:  # noqa: BLE001
+            break
+    return hit_any
 
 
 def _upload_tab_active(tab) -> bool:
@@ -786,6 +854,8 @@ def _click_upload_entry(tab, files: list[str], attempts: int = 3):
         return False, "没有可上传的文件"
     last_err = ""
     for attempt in range(1, max(1, int(attempts)) + 1):
+        # 上传前先关闭可能遮挡「点击上传」的提示弹窗（我知道了/升级引导等）
+        _dismiss_blocking_popups(tab)
         try:
             tab.set.upload_files(files)
             if not getattr(tab, "_upload_list", None):
@@ -876,7 +946,7 @@ def _open_upload_tab(tab, plan_id: str, timeout: float = 20.0) -> bool:
         return False
 
     while time.time() < end:
-        if _close_upgrade_modal(tab):
+        if _dismiss_blocking_popups(tab):
             continue
         if _upload_page_ready(tab):
             return True
@@ -1289,7 +1359,7 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
                     "message": "目标 profile 的千川页面跳转到登录页，请先登录千川"}
         # 0) 有的千川账号打开 uni-prom 会先落到「选择账户」，此时按真实 advertiser_id 选择；
         #    不猜测账号，页面没有该 ID 就明确失败。
-        _close_upgrade_modal(tab)
+        _dismiss_blocking_popups(tab)
         try:
             _body0 = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
         except Exception:
@@ -1327,7 +1397,7 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
         if not _chk.get("ok"):
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": str(_chk.get("message") or "进页子账号校验失败")}
-        _close_upgrade_modal(tab)
+        _dismiss_blocking_popups(tab)
         # 1) 搜索计划ID（等待页面加载，最多 25 秒）
         inp = None
         end = time.time() + 25
@@ -1654,7 +1724,7 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, ta
             return _err_rest("failed", "目标 profile 的千川页面跳转到登录页，请先登录千川")
 
         # 选择账户页兜底（按真实 advertiser_id）
-        _close_upgrade_modal(tab)
+        _dismiss_blocking_popups(tab)
         try:
             _body0 = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
         except Exception:
