@@ -1160,6 +1160,22 @@ def reset_running_upload_targets(task_id: str | None = None) -> int:
         return int(cur.rowcount or 0)
 
 
+def reset_failed_upload_targets(task_id: str) -> int:
+    """用户显式再次「一键开始/补跑」时，把 failed 目标恢复为 pending 且 attempts=0。
+
+    成功终态（uploaded/verified/skipped_already_present）与 rejected_spec/no_plan 不受影响。
+    否则失败 3 次后即使修好环境（如装好 ffmpeg、启用计划）也无法再次补跑。
+    """
+    now = _now()
+    with conn() as c:
+        cur = c.execute(
+            "UPDATE upload_targets SET status='pending', attempts=0, error='', updated_at=? "
+            "WHERE task_id=? AND status='failed'",
+            (now, str(task_id)),
+        )
+        return int(cur.rowcount or 0)
+
+
 def claim_upload_targets(task_id: str, limit: int = 200, *, max_attempts: int = 3) -> list[dict]:
     """原子领取待回传目标：状态置 running、attempts+1，返回领取到的行。
 

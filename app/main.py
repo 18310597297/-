@@ -245,6 +245,11 @@ def _set_job(task_id: str, **kw) -> None:
     with _JOBS_LOCK:
         job = _JOBS.setdefault(task_id, {})
         job.update(kw)
+        # 新一轮任务开始（running=True）时清掉上一轮遗留的 error/trace，
+        # 否则补跑成功后前端仍会读到旧 error 误判为再次失败。
+        if kw.get("running") is True and "error" not in kw:
+            job["error"] = ""
+            job.pop("trace", None)
         job["updated_at"] = time.time()
 
 
@@ -3227,14 +3232,26 @@ def _pending_targets(task_id: str, targets: List[Dict[str, str]], per_product: i
     downloads = {d["product_id"]: d for d in storage.list_downloads(task_id)}
     target = int(per_product or 0)
     if target <= 0:
-        # 0=不限：本次搜索返回多少就下载多少；不因历史已下载而跳过（不去重）。
-        return list(targets)
+        # 0=不限：已固定为 complete/no_data 的商品不再重复搜索；其余（未完成/中断/失败）继续补跑。
+        out: List[Dict[str, str]] = []
+        for t in targets:
+            pid = t.get("product_id", "")
+            d = downloads.get(pid) or {}
+            fixed = _fixed_terminal_download(task_id, pid) or {}
+            dst = str(fixed.get("download_status") or d.get("download_status") or "")
+            if dst in ("complete", "no_data"):
+                continue
+            out.append(t)
+        return out
     out: List[Dict[str, str]] = []
     for t in targets:
         pid = t.get("product_id", "")
         d = downloads.get(pid) or {}
         done_cnt = _done_count_for(t, counts_pair, counts_pid)
         st = str(d.get("download_status") or "")
+        fixed = _fixed_terminal_download(task_id, pid) or {}
+        if str(fixed.get("download_status") or "") == "no_data" and done_cnt <= 0:
+            continue
         # complete 且目标未提高 → 跳过；若本次目标数上调（done_cnt < target）则继续补
         if st == "complete" and (target <= 0 or done_cnt >= target):
             continue
@@ -4314,6 +4331,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         # 每个商品完成即增量落库：即使下载仍在进行，前端也能实时看到已下载的视频/数量
         persist_lock = threading.Lock()
         upload_queue = queue.Queue()
+        upload_stop = threading.Event()
 
         def _upload_tab():
             """取得/创建回传账号（已登录千川的巨量账号）profile 内的专用上传标签。"""
@@ -4552,6 +4570,12 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 if item is None:
                     upload_queue.task_done()
                     return
+                if upload_stop.is_set():
+                    # 浏览器即将关闭：把未开始处理的商品放回队列（对应目标仍是 pending，
+                    # 下次一键开始/回传已下载视频时补跑），避免关掉 Chrome 后继续空跑失败。
+                    upload_queue.put(item)
+                    upload_queue.task_done()
+                    return
                 try:
                     _upload_one_result(item)
                 except Exception as e:  # noqa: BLE001
@@ -4680,6 +4704,13 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     _slot.append({"file": _fp, "video_id": _vid0})
             try:
                 storage.reset_running_upload_targets(task_id)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                _reset_failed_n = storage.reset_failed_upload_targets(task_id)
+                if _reset_failed_n:
+                    _LOG.info("补跑重置失败回传目标 task=%s failed->pending=%d",
+                              task_id, _reset_failed_n)
             except Exception:  # noqa: BLE001
                 pass
             from .upload_queue import build_product_upload_targets
@@ -4829,12 +4860,18 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             merged["shops"] = len(usable)
         detail = merged
 
-        # 下载结束：等待已入队的逐商品自动回传收尾（通常只剩最后 1~2 个商品）
+        # 下载结束：等待已入队的逐商品自动回传收尾
         if upload_thread is not None and upload_queue is not None:
             upload_queue.put(None)
-            upload_thread.join(timeout=600)
+            upload_thread.join(timeout=1200)
             if upload_thread.is_alive():
-                _LOG.warning("自动回传线程仍未结束，继续关闭浏览器 task=%s", task_id)
+                # 通知 worker 不再领取新商品；未处理的目标保持 pending，关闭浏览器后由下次补跑。
+                upload_stop.set()
+                upload_queue.put(None)
+                upload_thread.join(timeout=180)
+                _LOG.warning(
+                    "自动回传线程未在等待时间内结束，已停止新增回传并保留剩余目标待补跑 task=%s",
+                    task_id)
 
         # 额度台账：按店铺分别记账（同一店铺多个标签共享一份额度）
         for ch in detail.get("channels") or []:
@@ -4922,7 +4959,19 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                                             message="任务中断：" + str(e).splitlines()[0][:120])
         except Exception:
             pass
-        storage.update_task(task_id, status="failed", message=str(e)[:300])
+        # 下载阶段报错：若已取到商品（或已有部分视频），保留为可复用任务，
+        # 下次点「一键开始」会复用同任务只补未完成部分；避免标 failed 后被迫新任务全量重下。
+        try:
+            _reusable = bool(_dedup_pids(task_id))
+        except Exception:  # noqa: BLE001
+            _reusable = False
+        try:
+            storage.update_task(
+                task_id, status=("partial" if _reusable else "failed"),
+                message=("下载中断，可再次点击一键开始补跑：" if _reusable else "")
+                        + str(e)[:280])
+        except Exception:  # noqa: BLE001
+            storage.update_task(task_id, status="failed", message=str(e)[:300])
         _set_job(task_id, stage="download", running=False,
                  message="多标签并行下载失败：" + str(e).splitlines()[0][:120],
                  error=str(e)[:500], trace=traceback.format_exc()[-1500:])

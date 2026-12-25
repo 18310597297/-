@@ -113,6 +113,16 @@ function derivePipelineFromTask() {
     restoringPipeline = false
     return
   }
+  const unfinishedDl = dls.some((d) => ['running', 'pending'].includes(String(d.status || '')))
+  if (!j.running && !j.stage && unfinishedDl) {
+    restoringPipeline = true
+    pipeline.steps = { fetch: 'done', download: 'failed', upload: 'idle' }
+    pipeline.awaitUpload = false
+    pipeline.stage = 'download'
+    pipeline.message = '上次下载任务未正常结束（后端可能已重启）；请点击「一键开始」补跑，已完成部分会自动跳过'
+    restoringPipeline = false
+    return
+  }
   restoringPipeline = true
   pipeline.steps = {
     fetch: hasProducts || downloadDone ? 'done' : 'idle',
@@ -187,6 +197,17 @@ function startResumePoll() {
       return
     }
     const s = String(j.stage || '')
+    const taskStage = String(detail.value?.task?.stage || '')
+    const terminalStage = ['download_done', 'compass_done', 'upload_done'].includes(taskStage)
+    const unfinishedDl = (detail.value?.downloads || [])
+      .some((d) => ['running', 'pending'].includes(String(d.status || '')))
+    if (!s && !terminalStage && (unfinishedDl || detail.value?.task?.status === 'running')) {
+      err.value = '后台任务状态已丢失（后端可能已重启）；请点击「一键开始」补跑，已完成部分会自动跳过'
+      pipeline.message = err.value
+      markRunningFailed()
+      restoringPipeline = false
+      return
+    }
     if (j.auto_upload) {
       pipeline.steps = { fetch: 'done', download: 'done', upload: 'done' }
       pipeline.stage = 'done'
@@ -473,11 +494,13 @@ async function loadTasks() {
 }
 
 async function refreshDetail() {
-  if (!pipeline.taskId) return
+  if (!pipeline.taskId) return false
   try {
     detail.value = await jget(`/api/tasks/${pipeline.taskId}`)
+    return true
   } catch {
-    /* 轮询偶发失败忽略 */
+    /* 轮询偶发失败忽略，由调用方判断是否长时间失联 */
+    return false
   }
 }
 
@@ -546,12 +569,24 @@ async function verifyEnv(account) {
 async function waitJob(label) {
   const started = Date.now()
   let sawRunning = false
-  while (Date.now() - started < 30 * 60 * 1000) {
+  let lastOkAt = Date.now()
+  let missingSince = 0
+  // 后台线程什么时候执行由后端决定：只要 job.running=true 就持续轮询，
+  // 不设 30 分钟前端超时（86 个商品 × 单通道可能跑很久），避免误报“等待超时”但后端仍在跑。
+  while (Date.now() - started < 12 * 60 * 60 * 1000) {
     await sleep(2000)
-    await refreshDetail()
+    const ok = await refreshDetail()
+    if (!ok) {
+      if (Date.now() - lastOkAt > 30000) {
+        throw new Error(`${label}状态获取失败（后端可能已重启）；请点击「一键开始」补跑，已完成部分会自动跳过`)
+      }
+      continue
+    }
+    lastOkAt = Date.now()
     const j = detail.value?.job || {}
     if (j.running) {
       sawRunning = true
+      missingSince = 0
       if (j.message) pipeline.message = j.message
       continue
     }
@@ -560,9 +595,17 @@ async function waitJob(label) {
       if (j.message) pipeline.message = j.message
       return j
     }
-    if (!sawRunning && Date.now() - started > 15000) throw new Error(`${label}未检测到后台任务`)
+    if (sawRunning) {
+      // 曾经处于运行中，但现在 job 状态消失：后端重启/进程被结束后台线程丢失
+      if (!missingSince) missingSince = Date.now()
+      if (Date.now() - missingSince > 8000) {
+        throw new Error(`${label}后台任务状态已丢失（后端可能已重启）；请点击「一键开始」补跑，已完成部分会自动跳过`)
+      }
+      continue
+    }
+    if (Date.now() - started > 15000) throw new Error(`${label}未检测到后台任务`)
   }
-  throw new Error(`${label}等待超时`)
+  throw new Error(`${label}等待超时（已超过 12 小时）`)
 }
 
 // 一键开始：检查账号 → 千川取数 → 短视频榜按商品ID下载一次（多子账号有单计划分别回传）→ 停下等待确认回传
@@ -628,13 +671,20 @@ async function startPipeline() {
     pipeline.stage = 'download'
     pipeline.steps.download = 'running'
     pipeline.message = '正在准备罗盘并发下载（短视频榜按商品ID搜索，每商品下载一次）…'
-    await jpost(`/api/tasks/${pipeline.taskId}/download-shards`, {
-      date_from: runDate.value,
-      date_to: runDate.value,
-      per_product: Number(perProduct.value) || 0,
-      product_ids: null,
-      download_dir: null,
-    })
+    // 若后端同一任务仍在执行（例如上次前端超时/断线后再次点一键开始），直接接回轮询，不再重复提交 409。
+    await refreshDetail()
+    if (detail.value?.job?.running) {
+      pipeline.message = detail.value.job.message || '后台下载仍在执行，继续等待…'
+      await refreshResult()
+    } else {
+      await jpost(`/api/tasks/${pipeline.taskId}/download-shards`, {
+        date_from: runDate.value,
+        date_to: runDate.value,
+        per_product: Number(perProduct.value) || 0,
+        product_ids: null,
+        download_dir: null,
+      })
+    }
     j = await waitJob('视频下载')
     await refreshResult()
     if (j?.auto_upload) {

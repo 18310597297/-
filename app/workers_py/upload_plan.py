@@ -9,13 +9,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
+
+_LOG = logging.getLogger("juliang")
 
 QC_UNI_PROM = "https://qianchuan.jinritemai.com/uni-prom?aavid={aavid}&ct=1"
 QC_PAGE_SETTLE = 6.0
@@ -269,8 +274,11 @@ def _spec_problem(width: int, height: int) -> str:
     return ""
 
 
-def _ffmpeg_exe() -> str:
-    """定位 ffmpeg：环境变量 > imageio-ffmpeg 内置 > PATH。都没有返回空串。"""
+_FFMPEG_INSTALL_LOCK = threading.Lock()
+_FFMPEG_INSTALL_TRIED = False
+
+
+def _ffmpeg_lookup() -> str:
     env = os.environ.get("JULIANG_FFMPEG", "").strip()
     if env and Path(env).exists():
         return env
@@ -282,6 +290,26 @@ def _ffmpeg_exe() -> str:
     except Exception:  # noqa: BLE001
         pass
     return shutil.which("ffmpeg") or ""
+
+
+def _ffmpeg_exe() -> str:
+    """定位 ffmpeg：环境变量 > imageio-ffmpeg 内置 > PATH；都缺时自动 pip 安装一次。"""
+    exe = _ffmpeg_lookup()
+    if exe:
+        return exe
+    global _FFMPEG_INSTALL_TRIED
+    with _FFMPEG_INSTALL_LOCK:
+        if not _FFMPEG_INSTALL_TRIED:
+            _FFMPEG_INSTALL_TRIED = True
+            try:
+                _LOG.info("未检测到 ffmpeg，尝试自动安装 imageio-ffmpeg（自带 ffmpeg 二进制）…")
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "--quiet",
+                     "--disable-pip-version-check", "imageio-ffmpeg>=0.4.9"],
+                    timeout=180, check=True, capture_output=True)
+            except Exception as e:  # noqa: BLE001
+                _LOG.warning("自动安装 imageio-ffmpeg 失败：%s", str(e).splitlines()[0][:160])
+        return _ffmpeg_lookup()
 
 
 def _upscaled_copy(src: Path, width: int, height: int) -> tuple:
@@ -858,8 +886,8 @@ return (function(pid){
                             "message": "点击添加视频失败"}
         # 等待上传抽屉页签出现（真实页面可能不只 .ovui-tabs__tab 一种结构）
         upload_tab = None
-        end = time.time() + 15
-        clicked_fallback = False
+        end = time.time() + 18
+        last_click_at = time.time()
         while time.time() < end:
             try:
                 for el in tab.eles('text:上传视频'):
@@ -873,9 +901,16 @@ return (function(pid){
                 pass
             if upload_tab:
                 break
-            if not clicked_fallback:
-                # 抽屉可能没被第一次点击打开，真实鼠标再补一次
-                clicked_fallback = _click_text_real(tab, "添加视频")
+            # 抽屉可能没被第一次点击打开：每 4 秒重试真实鼠标点击/按元素点击一次
+            if time.time() - last_click_at >= 4:
+                last_click_at = time.time()
+                try:
+                    if add_btn is not None:
+                        add_btn.click()
+                    else:
+                        _click_text_real(tab, "添加视频")
+                except Exception:  # noqa: BLE001
+                    _click_text_real(tab, "添加视频")
             time.sleep(1)
         if not upload_tab:
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
@@ -1240,8 +1275,8 @@ return (function(pid){
                 if not _click_text_real(tab, "添加视频"):
                     return _err_rest("failed", "点击添加视频失败")
         upload_tab = None
-        end = time.time() + 15
-        clicked_fallback = False
+        end = time.time() + 18
+        last_click_at = time.time()
         while time.time() < end:
             try:
                 for el in tab.eles('text:上传视频'):
@@ -1255,8 +1290,15 @@ return (function(pid){
                 pass
             if upload_tab:
                 break
-            if not clicked_fallback:
-                clicked_fallback = _click_text_real(tab, "添加视频")
+            if time.time() - last_click_at >= 4:
+                last_click_at = time.time()
+                try:
+                    if add_btn is not None:
+                        add_btn.click()
+                    else:
+                        _click_text_real(tab, "添加视频")
+                except Exception:  # noqa: BLE001
+                    _click_text_real(tab, "添加视频")
             time.sleep(1)
         if not upload_tab:
             return _err_rest("failed", "未找到『上传视频』页签（添加视频抽屉未打开）")
