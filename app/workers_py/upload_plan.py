@@ -647,14 +647,244 @@ return (function(){
     return False
 
 
-def _dismiss_blocking_popups(tab, max_rounds: int = 3) -> bool:
-    """连续关闭可能叠加的引导/提示弹窗（乘方升级 X、我知道了等）。"""
+_POPUP_DANGER_RE = "删除|退出|投放|提交|保存|授权|支付|发布|启用|停用|重新登录|取消上传|放弃"
+
+
+def _find_popup_close_target(tab):
+    """通用定位遮挡弹窗的安全关闭控件（支持大叉图标、点击关闭、我知道了等）。
+
+    只在可见弹窗/浮层容器内查找，跳过素材抽屉与确认业务弹窗；返回
+    {"x","y","kind","text","title"} 或 {"unknown": True, "title", "buttons"}；
+    没有遮挡弹窗返回 None。
+    """
+    js = """
+return (function(){
+  var DANGER=new RegExp('""" + _POPUP_DANGER_RE + """');
+  function norm(s){return (s||'').replace(/\\s+/g,' ').trim();}
+  function vis(e){
+    if(!e) return false;
+    var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0) return false;
+    if(st.display==='none'||st.visibility==='hidden'||st.opacity==='0') return false;
+    var cx=r.x+r.width/2, cy=r.y+r.height/2;
+    if(cx<0||cy<0||cx>window.innerWidth||cy>window.innerHeight) return false;
+    return true;
+  }
+  function hitOk(e){
+    var r=e.getBoundingClientRect();
+    var cx=r.x+r.width/2, cy=r.y+r.height/2;
+    var hit=document.elementFromPoint(cx,cy);
+    return !hit || e===hit || e.contains(hit) || hit.contains(e);
+  }
+  function mark(ele, kind, text, wrap){
+    var target=ele.closest('button,a,[role="button"]')||ele;
+    if(!vis(target)) target=ele;
+    var r=target.getBoundingClientRect();
+    var old=document.querySelectorAll('[data-jl-popup-close],[data-jl-popup-close-hit],[data-jl-popup-wrap]');
+    for(var i=0;i<old.length;i++){
+      old[i].removeAttribute('data-jl-popup-close');
+      old[i].removeAttribute('data-jl-popup-close-hit');
+      old[i].removeAttribute('data-jl-popup-wrap');
+    }
+    target.setAttribute('data-jl-popup-close','1');
+    ele.setAttribute('data-jl-popup-close-hit','1');
+    wrap.setAttribute('data-jl-popup-wrap','1');
+    return {
+      x:Math.round(r.x+r.width/2), y:Math.round(r.y+r.height/2),
+      kind:kind, text:text, title:norm(wrap.innerText).slice(0,100)
+    };
+  }
+  function panelRect(ie, wrap){
+    // 全屏遮罩弹窗：往上找真正的弹窗内容面板作为右上角判断基准
+    var ref=wrap.getBoundingClientRect();
+    var p=ie.parentElement;
+    while(p && p!==wrap){
+      var r=p.getBoundingClientRect();
+      if(r.width>=150 && r.height>=60 && (r.width<ref.width*0.92 || r.height<ref.height*0.92)){
+        ref=r; break;
+      }
+      p=p.parentElement;
+    }
+    return ref;
+  }
+  // 1) 收集可见的弹窗/引导浮层（排除素材抽屉）
+  var wrapSels=['.tools-wak-plugin-modal__wrap','[role="dialog"]','.ovui-modal__wrap',
+                '.ovui-modal','[class*="modal"]','[class*="dialog"]','[class*="popup"]',
+                '[class*="guide"]','[class*="tour"]'];
+  var wraps=[]; var seen=[];
+  for(var s=0;s<wrapSels.length;s++){
+    var ws=document.querySelectorAll(wrapSels[s]);
+    for(var w=0;w<ws.length;w++){
+      var el=ws[w];
+      if(seen.indexOf(el)>=0) continue; seen.push(el);
+      if(!vis(el)) continue;
+      if(el.closest('.oc-drawer,.ovui-drawer,[class*="drawer"]')) continue;
+      var txt=norm(el.innerText);
+      if(txt.indexOf('确认添加并开始投放')>=0 || txt.indexOf('确认添加')>=0) continue;
+      var st=getComputedStyle(el);
+      var cls=(el.className||'').toString().toLowerCase();
+      if(st.position!=='fixed' && st.position!=='absolute' &&
+         cls.indexOf('modal')<0 && cls.indexOf('dialog')<0 &&
+         cls.indexOf('popup')<0 && cls.indexOf('guide')<0 && cls.indexOf('tools-wak')<0) continue;
+      wraps.push(el);
+    }
+  }
+  for(var wi=wraps.length-1; wi>=0; wi--){
+    var wrap=wraps[wi];
+    var wtext=norm(wrap.innerText);
+    if(DANGER.test(wtext) && wtext.indexOf('我知道了')<0 && wtext.indexOf('知道了')<0 &&
+       wtext.indexOf('关闭')<0) continue;
+    // 1.1 结构化关闭属性/class
+    var structSel='[aria-label*="关闭"],[title*="关闭"],[class*="close"],[class*="dismiss"],[data-testid*="close"]';
+    var cs=wrap.querySelectorAll(structSel);
+    for(var c=0;c<cs.length;c++){
+      var e=cs[c];
+      if(!vis(e) || !hitOk(e)) continue;
+      var et=norm(e.innerText);
+      if(DANGER.test(et)) continue;
+      var ec=((e.className||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')).toString().toLowerCase();
+      if(ec.indexOf('hide')>=0 && ec.indexOf('close')>=0 && et==='' &&
+         !e.getAttribute('aria-label') && !e.getAttribute('title')) continue;
+      if(e.tagName==='IMG' || e.querySelector('img')) continue;
+      return mark(e,'struct',et||ec.slice(0,30),wrap);
+    }
+    // 1.2 安全文案（短文本受控匹配）
+    var safeRe=/^(点击)?关闭(弹窗)?$|^(我)?知道了(，?不再提示|,?不再提示)?$|^我已知晓$|^明白了$|^稍后再说$|^不再提示$|^点此关闭$/;
+    var ts=wrap.querySelectorAll('button,a,span,div,p');
+    for(var t=0;t<ts.length;t++){
+      var te=ts[t]; var tt=norm(te.innerText);
+      if(!tt || tt.length>12 || !safeRe.test(tt)) continue;
+      if(DANGER.test(tt) || !vis(te) || !hitOk(te)) continue;
+      return mark(te,'text:'+tt,tt,wrap);
+    }
+    // 1.3 大叉图标（×/✕ 或只含 svg 的小按钮），优先弹窗右上角
+    var icons=wrap.querySelectorAll('button,i,span,div,a,svg');
+    var best=null, bestScore=-1e9;
+    for(var g=0;g<icons.length;g++){
+      var ie=icons[g];
+      if(!vis(ie) || !hitOk(ie)) continue;
+      var ir=ie.getBoundingClientRect();
+      if(ir.width>80 || ir.height>80) continue;
+      var it=norm(ie.innerText);
+      var isGlyph=['×','✕','✖','╳','⨯','X','x'].indexOf(it)>=0;
+      var tag=ie.tagName.toLowerCase();
+      var hasSvg=tag==='svg' || (!!ie.querySelector && !!ie.querySelector('svg'));
+      if(!isGlyph && !(hasSvg && it==='')) continue;
+      if(DANGER.test(it)) continue;
+      // 评分：以弹窗内容面板为基准，越靠右上角越像大叉关闭
+      var pr=panelRect(ie, wrap);
+      var cx=ir.x+ir.width/2, cy=ir.y+ir.height/2;
+      var relX=(cx-pr.x)/Math.max(1,pr.width), relY=(cy-pr.y)/Math.max(1,pr.height);
+      if(relX<0.5 || relY>0.45) continue;
+      var score=relX + 1.2*(1-relY);
+      if(score>bestScore){bestScore=score; best=ie;}
+    }
+    if(best){
+      return mark(best,'icon-x',norm(best.innerText)||'svg',wrap);
+    }
+    // 1.4 有遮挡弹窗但找不到安全关闭控件：上报，不盲点
+    var btns=wrap.querySelectorAll('button,a,[role="button"]');
+    var labels=[];
+    for(var b=0;b<btns.length && labels.length<6;b++){
+      var bt=norm(btns[b].innerText);
+      if(bt) labels.push(bt.slice(0,20));
+    }
+    return {unknown:true, title:wtext.slice(0,100), buttons:labels};
+  }
+  return null;
+})()
+"""
+    try:
+        raw = tab.run_js(js, timeout=8)
+        if not raw:
+            return None
+        return json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _popup_wrap_gone(tab) -> bool:
+    """被标记的目标弹窗容器是否已消失/不可见。"""
+    js = """
+return (function(){
+  var w=document.querySelector('[data-jl-popup-wrap]');
+  if(!w) return true;
+  var r=w.getBoundingClientRect(); var st=getComputedStyle(w);
+  return r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden'||st.opacity==='0';
+})()
+"""
+    try:
+        return bool(tab.run_js(js, timeout=6))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _click_popup_close_target(tab, info: dict) -> bool:
+    """先坐标点击安全关闭控件；未消失时再对标记元素派发鼠标事件+click。"""
+    try:
+        pos = (int(info.get("x")), int(info.get("y")))
+    except Exception:  # noqa: BLE001
+        pos = None
+    if pos:
+        try:
+            tab.actions.move_to(pos)
+            time.sleep(0.1)
+            tab.actions.click()
+            time.sleep(0.8)
+            if _popup_wrap_gone(tab):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        ok = bool(tab.run_js("""
+return (function(){
+  var e=document.querySelector('[data-jl-popup-close-hit]')||document.querySelector('[data-jl-popup-close]');
+  if(!e) return false;
+  var t=e.closest('button,a,[role="button"]')||e;
+  try{
+    ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){
+      t.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,view:window}));
+    });
+  }catch(err){}
+  try{ t.click(); }catch(err){}
+  return true;
+})()
+""", timeout=6))
+        if ok:
+            time.sleep(0.8)
+            return _popup_wrap_gone(tab)
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _dismiss_blocking_popups(tab, max_rounds: int = 4) -> bool:
+    """关闭遮挡弹窗：乘方升级/我知道了，以及通用大叉图标、点击关闭等。"""
     hit_any = False
     for _ in range(max(1, int(max_rounds))):
         try:
-            if not _close_upgrade_modal(tab):
+            if _close_upgrade_modal(tab):
+                hit_any = True
+                continue
+            info = _find_popup_close_target(tab)
+            if not info:
                 break
-            hit_any = True
+            if info.get("unknown"):
+                _LOG.warning(
+                    "检测到未识别遮挡弹窗（未自动点击业务按钮）：title=%s buttons=%s",
+                    str(info.get("title") or "")[:120],
+                    info.get("buttons") or [],
+                )
+                break
+            if _click_popup_close_target(tab, info):
+                _LOG.info("已关闭遮挡弹窗（kind=%s text=%s pos=(%s,%s)）",
+                          info.get("kind"), str(info.get("text") or "")[:30],
+                          info.get("x"), info.get("y"))
+                hit_any = True
+                continue
+            _LOG.warning("检测到遮挡弹窗但关闭控件未生效：kind=%s text=%s",
+                         info.get("kind"), str(info.get("text") or "")[:30])
+            break
         except Exception:  # noqa: BLE001
             break
     return hit_any
