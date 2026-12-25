@@ -534,6 +534,60 @@ return (function(text){
         return None
 
 
+def _close_upgrade_modal(tab) -> bool:
+    """关闭「千川乘方重磅升级」等引导弹窗（只点关闭 X，不点『立即投放』）。"""
+    js = """
+return (function(){
+  var sels=[
+    '.tools-wak-plugin-modal__wrap .talent-guide .close',
+    '.tools-wak-plugin-modal__wrap .talent-guide button.close',
+    '.tools-wak-plugin-modal__wrap button[aria-label="关闭"]',
+    '.tools-wak-plugin-modal__wrap button.close',
+    '.tools-wak-plugin-modal__body .close',
+    '.talent-guide button.close',
+    '.talent-guide button[aria-label="关闭"]'
+  ];
+  function visible(e){
+    var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
+    return r.width>0 && r.height>0 && st.display!=='none' && st.visibility!=='hidden' && st.opacity!=='0';
+  }
+  for(var i=0;i<sels.length;i++){
+    var els=document.querySelectorAll(sels[i]);
+    for(var j=0;j<els.length;j++){
+      if(!visible(els[j])) continue;
+      els[j].click();
+      return true;
+    }
+  }
+  // 兜底：包含升级文案的弹窗容器里找关闭按钮（aria-label=关闭 / class 含 close / 文案 ×）
+  var wraps=document.querySelectorAll('.tools-wak-plugin-modal__wrap,[role=dialog],.ovui-modal__wrap');
+  for(var k=0;k<wraps.length;k++){
+    var w=wraps[k]; var t=(w.innerText||'');
+    if(t.indexOf('千川乘方重磅升级')<0 && t.indexOf('原计划无缝升级')<0 && t.indexOf('乘方重磅升级')<0) continue;
+    var bs=w.querySelectorAll('button,[aria-label="关闭"],.close');
+    for(var b=0;b<bs.length;b++){
+      var x=bs[b]; if(!visible(x)) continue;
+      var label=(x.getAttribute('aria-label')||'')+' '+((x.className||'').toString());
+      var txt=(x.innerText||'').trim();
+      if(label.indexOf('关闭')>=0 || label.indexOf('close')>=0 || txt==='×' || txt==='✕'){
+        x.click();
+        return true;
+      }
+    }
+  }
+  return false;
+})()
+"""
+    try:
+        hit = bool(tab.run_js(js, timeout=8))
+    except Exception:  # noqa: BLE001
+        hit = False
+    if hit:
+        _LOG.info("已关闭千川乘方升级引导弹窗，继续后续操作")
+        time.sleep(0.8)
+    return hit
+
+
 def _upload_panel_ready(tab) -> bool:
     """判断是否真的进入了「上传视频」上传面板（可见的『点击上传』/拖拽区域，而不是隐藏面板）。"""
     try:
@@ -607,6 +661,8 @@ def _open_upload_tab(tab, plan_id: str, timeout: float = 20.0) -> bool:
         return False
 
     while time.time() < end:
+        if _close_upgrade_modal(tab):
+            continue
         if _upload_panel_ready(tab):
             return True
         for label in ("上传视频", "本地上传"):
@@ -1003,6 +1059,7 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
                     "message": "目标 profile 的千川页面跳转到登录页，请先登录千川"}
         # 0) 有的千川账号打开 uni-prom 会先落到「选择账户」，此时按真实 advertiser_id 选择；
         #    不猜测账号，页面没有该 ID 就明确失败。
+        _close_upgrade_modal(tab)
         try:
             _body0 = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
         except Exception:
@@ -1040,6 +1097,7 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
         if not _chk.get("ok"):
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": str(_chk.get("message") or "进页子账号校验失败")}
+        _close_upgrade_modal(tab)
         # 1) 搜索计划ID（等待页面加载，最多 25 秒）
         inp = None
         end = time.time() + 25
@@ -1397,6 +1455,7 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, ta
             return _err_rest("failed", "目标 profile 的千川页面跳转到登录页，请先登录千川")
 
         # 选择账户页兜底（按真实 advertiser_id）
+        _close_upgrade_modal(tab)
         try:
             _body0 = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
         except Exception:
