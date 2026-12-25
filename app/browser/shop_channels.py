@@ -536,7 +536,8 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
                     continue
     if opened_new:
         # 通过新窗口直接打开榜单 URL 的 profile：等新标签真正进入罗盘域名再交给发现阶段。
-        open_deadline = time.time() + max(6.0, min(14.0, settle * 2 + len(opened) * 1.5))
+        open_deadline = time.time() + max(
+            10.0, min(20.0, settle * 3 + len(opened) * 1.5))
         while time.time() < open_deadline:
             time.sleep(0.5)
             try:
@@ -555,6 +556,36 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
             else:
                 continue
             break
+    if opened_new:
+        # 为通过新窗口打开的 profile 补上目标 tab_id（否则调用方只能按标签内容猜）。
+        try:
+            after_t = _target_infos(page) or []
+        except Exception:  # noqa: BLE001
+            after_t = []
+        new_compass = [
+            t for t in after_t
+            if str(t.get("type") or "") == "page"
+            and str(t.get("targetId") or "") not in before_tids
+        ]
+        # 优先匹配罗盘页面；若跳到登录页也返回该新标签，便于调用方识别未登录并关闭释放内存
+        new_compass.sort(
+            key=lambda t: 0 if COMPASS_HOST_MARK in str(t.get("url") or "").lower() else 1)
+        ctx_now = _context_map() if opened else {}
+        for info in out:
+            if info.get("action") != "opened" or info.get("tab_id"):
+                continue
+            prof = str(info.get("profile") or "")
+            ctx = ctx_now.get(prof)
+            pick = None
+            if ctx:
+                pick = next((t for t in new_compass
+                             if str(t.get("browserContextId") or "") == str(ctx)), None)
+            if pick is None and len(opened) == 1 and new_compass:
+                pick = new_compass[0]
+            if pick is not None:
+                info["tab_id"] = str(pick.get("targetId") or "")
+                info["opened_by_us"] = True
+                new_compass = [t for t in new_compass if t is not pick]
     if (created_any or opened_new) and settle > 0:
         time.sleep(min(settle, 1.5))
     return out
@@ -636,6 +667,10 @@ def _probe_remaining_by_cached_ref(session, tab, shop_id):
         ref = storage.latest_video_ref_any(0)
         if ref and all(ref != x[0] for x in candidates):
             candidates.append((ref, "entity_ref_live"))
+        if not candidates:
+            # 没有任何历史 ref 可用于接口实测（首次运行/空库）：交给下载接口首次实测，
+            # 不能当成“额度为 0”，否则新环境永远无法开始第一次下载。
+            return None, "no_ref"
         for ref, source in candidates:
             try:
                 j = session.fetch_json(
@@ -686,9 +721,11 @@ def _is_cdp_timeout_text(msg: str) -> bool:
 
 def _discover_shop_channels_once(session, read_remaining: bool = True,
                                  timeout_ms: int = 8000,
-                                 preferred_tab_ids: Optional[List[str]] = None
+                                 preferred_tab_ids: Optional[List[str]] = None,
+                                 profile_by_tab: Optional[dict] = None,
+                                 only_tab_ids: Optional[List[str]] = None
                                  ) -> DiscoveryResult:
-    """枚举 9223 下所有标签，产出「已登录店铺通道」列表。
+    """枚举罗盘标签，产出「已登录店铺通道」列表。
 
     只保留识别出店铺的标签；未登录/识别失败/非罗盘/同一用户多余标签都记录在
     ignored（含原因），不参与分片。同名或同 shop_id 的不同用户各自独立成通道。
@@ -696,16 +733,26 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
 
     preferred_tab_ids：准备阶段为各 profile 选定的标签，优先识别并跳过同一
     browserContext 里的旧/多余罗盘标签，避免对已失效旧标签逐个执行 JS 导致卡死。
+    profile_by_tab：准备阶段已确定的 tab_id → profile 权威映射，优先于 CDP 反推。
+    only_tab_ids：只检查这些标签（按需准备的单用户探测用，避免扫描其它窗口）。
     """
     res = DiscoveryResult()
+    only_set = {str(x) for x in (only_tab_ids or []) if str(x)}
+    prof_map = {str(k): str(v) for k, v in (profile_by_tab or {}).items()
+                if str(k) and str(v)}
     try:
         targets = list_page_targets(session)
     except Exception as e:  # noqa: BLE001
         res.error = "枚举标签失败：" + str(e)[:160]
         return res
+    if only_set:
+        targets = [t for t in targets if str(t.get("tab_id") or "") in only_set]
     res.total_tabs = len(targets)
     if not targets:
-        res.error = "没有枚举到任何标签页（请先在 9223 浏览器里打开各店铺的罗盘页面）"
+        if only_set:
+            res.error = "本次准备的罗盘标签已不可用（标签被关闭或 CDP 未枚举到）"
+        else:
+            res.error = "没有枚举到任何标签页（请先在 9223 浏览器里打开各店铺的罗盘页面）"
         return res
 
     pref_set = {str(x) for x in (preferred_tab_ids or []) if str(x)}
@@ -720,17 +767,24 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
         )
 
     page = session.page
-    # 标签 -> Chrome 用户(profile) 映射：按用户登录态分组，不按店铺名/shop_id 合并。
+    # 标签 -> Chrome 用户(profile) 映射：优先使用准备阶段已知映射（权威），
+    # 只有没有权威映射的标签才回退到 CDP browserContext 反推。
     ctx_to_prof: dict = {}
     default_prof = ""
+    need_ctx_map = any(
+        str(t.get("tab_id") or "") not in prof_map
+        and str(t.get("browserContextId") or "")
+        for t in targets
+    )
     try:
         from .session_factory import _live_profile_name, _map_contexts
+        if need_ctx_map:
+            try:
+                ctx_to_prof = {str(c): str(p) for c, p in (_map_contexts(page) or {}).items() if p}
+            except Exception:  # noqa: BLE001
+                ctx_to_prof = {}
         try:
-            ctx_to_prof = {str(c): str(p) for c, p in (_map_contexts(page) or {}).items() if p}
-        except Exception:  # noqa: BLE001
-            ctx_to_prof = {}
-        try:
-            default_prof = str(_live_profile_name() or "")
+            default_prof = str(_live_profile_name() or "") if (need_ctx_map or not prof_map) else ""
         except Exception:  # noqa: BLE001
             default_prof = ""
     except Exception:  # noqa: BLE001
@@ -738,6 +792,9 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
         default_prof = ""
 
     def _prof_of_target(t: dict) -> str:
+        tid_map = str(t.get("tab_id") or "")
+        if tid_map and tid_map in prof_map:
+            return prof_map[tid_map]
         ctx = str(t.get("browserContextId") or "")
         if ctx and ctx in ctx_to_prof:
             return str(ctx_to_prof[ctx])
@@ -827,15 +884,26 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
                 chosen = c
                 break
         if chosen.get("remaining") is None and read_remaining:
-            for c in group:
-                ident = c.get("ident") or {}
-                rem, src = _probe_remaining_by_cached_ref(
-                    session, c.get("tab"), ident.get("shop_id"))
-                if rem is not None:
-                    c["remaining"] = rem
-                    c["remaining_source"] = src
-                    chosen = c
+            # 每个已登录用户都做真实接口探测；首次失败稍等重试一次，仍失败则标记不可用。
+            no_ref_seen = False
+            for attempt in range(2):
+                for c in group:
+                    ident = c.get("ident") or {}
+                    rem, src = _probe_remaining_by_cached_ref(
+                        session, c.get("tab"), ident.get("shop_id"))
+                    if rem is not None:
+                        c["remaining"] = rem
+                        c["remaining_source"] = src
+                        chosen = c
+                        break
+                    if src == "no_ref":
+                        no_ref_seen = True
+                if chosen.get("remaining") is not None:
                     break
+                if attempt == 0:
+                    time.sleep(1.0)
+            if chosen.get("remaining") is None and no_ref_seen:
+                chosen["_probe_no_ref"] = True
         picked[key] = chosen
 
     for c in cands:
@@ -857,6 +925,18 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
                 src_txt = {"page": "页面", "entity_ref": "接口", "entity_ref_live": "接口实测"}.get(
                     ch.remaining_source, "实时探测")
                 ch.reason = f"{src_txt}显示今日剩余额度为 0，本通道不参与分片"
+            elif read_remaining and ch.remaining is None:
+                if c.get("_probe_no_ref"):
+                    # 空库/无任何历史 ref：无法接口实测，但也不能判 0，保留通道由下载接口首次实测
+                    ch.usable = True
+                    _LOG.info("通道无历史 ref 可探测，保留通道由下载接口实测 user=%s shop=%s(%s)",
+                              ch.profile or ch.tab_id[:8], ch.shop_name, ch.shop_id)
+                else:
+                    # 未知额度不能当可用通道并发，否则会在实际无额度时空跑并撑爆内存
+                    ch.usable = False
+                    ch.reason = "额度探测失败（页面未显示余量且接口未返回剩余额度），本通道不参与分片"
+                    _LOG.info("通道额度探测失败 user=%s shop=%s(%s)",
+                              ch.profile or ch.tab_id[:8], ch.shop_name, ch.shop_id)
             res.channels.append(ch)
             continue
         keep = picked[c["key"]]
@@ -876,16 +956,22 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
 
 def discover_shop_channels(session, read_remaining: bool = True,
                            timeout_ms: int = 8000, retry_empty: bool = True,
-                           preferred_tab_ids: Optional[List[str]] = None) -> DiscoveryResult:
-    """发现全部罗盘下载通道；首轮一个都没识别到时稍等重试一次（页面仍在加载/跳转）。"""
+                           preferred_tab_ids: Optional[List[str]] = None,
+                           profile_by_tab: Optional[dict] = None,
+                           only_tab_ids: Optional[List[str]] = None) -> DiscoveryResult:
+    """发现罗盘下载通道；首轮一个都没识别到时稍等重试一次（页面仍在加载/跳转）。"""
     res = _discover_shop_channels_once(session, read_remaining=read_remaining,
                                        timeout_ms=timeout_ms,
-                                       preferred_tab_ids=preferred_tab_ids)
-    if retry_empty and not res.channels:
+                                       preferred_tab_ids=preferred_tab_ids,
+                                       profile_by_tab=profile_by_tab,
+                                       only_tab_ids=only_tab_ids)
+    if retry_empty and not res.channels and not only_tab_ids:
         time.sleep(2.0)
         res2 = _discover_shop_channels_once(session, read_remaining=read_remaining,
                                             timeout_ms=timeout_ms,
-                                            preferred_tab_ids=preferred_tab_ids)
+                                            preferred_tab_ids=preferred_tab_ids,
+                                            profile_by_tab=profile_by_tab,
+                                            only_tab_ids=only_tab_ids)
         if res2.channels:
             return res2
     return res

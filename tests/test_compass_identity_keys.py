@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.auto_collect import _identity_key as snapshot_key  # noqa: E402
+from app.browser import shop_channels as sc  # noqa: E402
 from app.browser.compass_accounts import quota_key_for  # noqa: E402
 from app.browser.compass_identity import identity_key  # noqa: E402
 from app.browser.shop_channels import ShopChannel  # noqa: E402
@@ -60,6 +61,51 @@ class CompassIdentityKeyTests(unittest.TestCase):
         self.assertEqual(b.key, "profile:p2")
         self.assertNotEqual(a.key, b.key)
         self.assertEqual(c.key, "tab:tab-c")
+
+
+class DiscoveryProbeGateTests(unittest.TestCase):
+    """按需单用户探测：只用权威 profile→tab 映射，未知额度不能当可用通道。"""
+
+    def _discover(self, probe_ret):
+        sess = mock.Mock()
+        sess.page = object()
+        targets = [
+            {"tab_id": "tab1", "url": "https://compass.jinritemai.com/x",
+             "browserContextId": "ctx-ignored"},
+            {"tab_id": "tab2", "url": "https://compass.jinritemai.com/y",
+             "browserContextId": "ctx-ignored"},
+        ]
+        ident = {"ok": True, "shop_id": "309413730", "shop_name": "同名店铺"}
+        with mock.patch.object(sc, "list_page_targets", return_value=targets), \
+                mock.patch.object(sc, "_get_tab_retry", return_value=object()), \
+                mock.patch.object(sc, "identify_tab_shop", return_value=ident), \
+                mock.patch.object(sc, "_tab_permission_blocked", return_value=""), \
+                mock.patch.object(sc, "_read_tab_remaining", return_value=None), \
+                mock.patch.object(sc, "_probe_remaining_by_cached_ref",
+                                  return_value=probe_ret), \
+                mock.patch("time.sleep", return_value=None):
+            return sc._discover_shop_channels_once(
+                sess, only_tab_ids=["tab1"],
+                profile_by_tab={"tab1": "Profile 3"})
+
+    def test_failed_probe_marked_unusable_not_unknown_usable(self):
+        res = self._discover((None, ""))
+        self.assertEqual(res.total_tabs, 1)
+        self.assertEqual(len(res.channels), 1)
+        ch = res.channels[0]
+        self.assertEqual(ch.profile, "Profile 3")
+        self.assertFalse(ch.usable)
+        self.assertIn("额度探测失败", ch.reason)
+        self.assertEqual(res.usable, [])
+
+    def test_probe_success_keeps_channel_usable_with_known_quota(self):
+        res = self._discover((150, "entity_ref"))
+        ch = res.channels[0]
+        self.assertEqual(ch.profile, "Profile 3")
+        self.assertEqual(ch.remaining, 150)
+        self.assertEqual(ch.remaining_source, "entity_ref")
+        self.assertTrue(ch.usable)
+        self.assertEqual([c.profile for c in res.usable], ["Profile 3"])
 
 
 if __name__ == "__main__":

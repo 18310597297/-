@@ -4298,7 +4298,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         out_dir = str(_task_out_dir(task_id))
         out_json = str((config.DATA_DIR / f"download_{task_id}.json").resolve())
         from .browser.shop_channels import (
-            close_compass_tabs, discover_shop_channels, format_discovery)
+            DiscoveryResult, close_compass_tabs, discover_shop_channels,
+            format_discovery, prepare_compass_tabs)
         from .workers_py.download_shards import resolve_concurrency, run_shop_shards
         from .workers_py.download_videos import remaining_targets, target_key
         acc_name = _account_name(account)
@@ -4306,114 +4307,149 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         # 多 profile 并行必须 attach 到当前这个 Chrome（绝不能因切换 profile 而重开浏览器）
         session = _get_session(None)
         prep: List[dict] = []
-        with _BROWSER_BUSY:
-            # 为每个已分配罗盘的 profile 准备窗口+罗盘标签页，确保多账号能真正并发发现通道
-            try:
-                from .browser.shop_channels import prepare_compass_tabs
-                prof_names = _compass_profile_names()
-                if prof_names:
-                    _set_job(task_id, message=f"{_src_txt}多标签并行下载：正在准备 "
-                             f"{len(prof_names)} 个罗盘账号窗口与标签页…")
+        prof_names = _compass_profile_names()
+        profile_queue: List[str] = list(prof_names)
+        conc_limit = resolve_concurrency(len(prof_names), concurrency)
+        seen_channels: List = []
+        usable: List = []
+        ignored_all: List[dict] = []
+        created_open_ids: set = set()
 
-                    def _prep_progress(ev):
-                        if not isinstance(ev, dict):
-                            return
-                        ph = str(ev.get("phase") or "")
-                        prof = str(ev.get("profile") or "")
-                        idx = int(ev.get("index") or 0)
-                        total = int(ev.get("total") or len(prof_names) or 0)
-                        if ph == "open":
-                            _set_job(task_id, message=(
-                                f"{_src_txt}多标签并行下载：正在批量打开罗盘账号窗口 "
-                                f"{idx}/{total}（{prof}）…"))
-                        elif ph == "tab":
-                            _set_job(task_id, message=(
-                                f"{_src_txt}多标签并行下载：正在准备短视频榜标签页 "
-                                f"{idx}/{total}（{prof}）…"))
-                    prep = prepare_compass_tabs(session, prof_names, progress=_prep_progress)
-                    prepared = [p for p in prep if p.get("ok")]
-                    failed_prep = [p for p in prep if not p.get("ok")]
-                    _LOG.info("罗盘通道准备 task=%s profiles=%s ok=%d failed=%s",
-                              task_id, prof_names, len(prepared),
-                              "; ".join(f"{p['profile']}:{p.get('error') or '-'}"
-                                        for p in failed_prep)[:400])
-                    _set_job(task_id, message=f"{_src_txt}多标签并行下载：已准备 "
-                             f"{len(prepared)}/{len(prof_names)} 个罗盘账号标签页，"
-                             f"正在识别各账号下载通道与今日剩余额度…")
-            except Exception as e:  # noqa: BLE001
-                _LOG.warning("准备罗盘多账号标签页失败 task=%s: %s", task_id, str(e)[:200])
-            preferred_tab_ids = [
-                str(p.get("tab_id")) for p in (prep or [])
-                if p.get("ok") and p.get("tab_id")
-            ]
-            discovery = discover_shop_channels(
-                session, preferred_tab_ids=preferred_tab_ids)
-        # 记录各通道页面观测到的剩余额度（含 0=已用尽），账号分配页才能显示最新余量与耗尽状态。
-        for _c in discovery.channels:
-            if _c.remaining is None:
-                continue
-            try:
-                storage.record_quota(
-                    _c.key, int(_c.remaining), kind="preview",
-                    note=(f"discover task={task_id} shop={_c.shop_name or _c.shop_id} "
-                          f"source={_c.remaining_source or 'page'}"))
-            except Exception:
-                pass
-        # 额度以页面/接口实测为准；台账只写日志提示，不再用旧台账把通道直接判死。
-        # 若实测失败（无任何 ref/接口异常）保留通道，下载时 entity_by_ref 会做真实额度校验。
-        try:
-            today0 = int(datetime.now().replace(hour=0, minute=0, second=0,
-                                                microsecond=0).timestamp())
-            missing = [c.key for c in discovery.channels if c.remaining is None]
-            latest = storage.latest_quota_many(missing, kind="preview") if missing else {}
-            for c in discovery.channels:
-                if c.remaining is not None:
+        def _remember_ids(ids) -> None:
+            for tid in (ids or []):
+                s = str(tid or "")
+                if not s:
                     continue
-                rec = latest.get(c.key) or {}
-                if rec and int(rec.get("observed_at") or 0) >= today0:
-                    _LOG.info(
-                        "通道 %s 本次未取得实时额度（台账今日记录=%s），保留通道由下载接口实测",
-                        c.shop_name or c.shop_id or c.tab_id[:8], rec.get("remaining"))
-        except Exception:
-            pass
-        _LOG.info("罗盘通道发现 task=%s %s", task_id, format_discovery(discovery))
-        _set_job(task_id, channels=discovery.to_dict(), shops=len(discovery.channels),
+                created_open_ids.add(s)
+                if s not in prepared_created_ids:
+                    prepared_created_ids.append(s)
+
+        def _cleanup_ids(ids) -> None:
+            """关闭本次由程序创建/打开的标签，释放内存；复用用户原有标签不关闭。"""
+            targets_ids = [str(t) for t in (ids or []) if str(t) in created_open_ids]
+            if not targets_ids:
+                return
+            try:
+                close_compass_tabs(session, targets_ids)
+            except Exception:  # noqa: BLE001
+                pass
+            for tid in targets_ids:
+                created_open_ids.discard(tid)
+                if tid in prepared_created_ids:
+                    prepared_created_ids.remove(tid)
+
+        def _activate_from_profile(name: str) -> List:
+            """按需为一个 Chrome 用户打开唯一标签并真实探测额度。
+
+            - 有额度 → 保留该标签作为一个下载通道；
+            - 额度为 0 / 探测失败 / 未登录 / 无权限 → 立即关闭本次新建标签并跳过；
+            绝不一次打开全部用户窗口，也不把未知额度当可用通道。
+            """
+            _set_job(task_id, message=(
+                f"{_src_txt}多标签并行下载：正在准备并实测罗盘用户 {name} 的额度"
+                f"（剩余未探测用户 {len(profile_queue)} 个）…"))
+            try:
+                prep_one = prepare_compass_tabs(session, [name])
+            except Exception as e:  # noqa: BLE001
+                prep_one = [{"profile": name, "ok": False, "error": str(e)[:160]}]
+            prep.extend(prep_one or [])
+            info = (prep_one or [{}])[0] if prep_one else {}
+            tid = str(info.get("tab_id") or "")
+            created = bool(
+                tid and info.get("ok")
+                and (info.get("action") == "created" or info.get("opened_by_us")))
+            if created:
+                _remember_ids([tid])
+            if not info.get("ok") or not tid:
+                why = str(info.get("error") or "准备罗盘标签失败（未返回可用标签）")
+                ignored_all.append({"profile": name, "reason": "未登录罗盘/准备标签失败：" + why})
+                if tid and created:
+                    _cleanup_ids([tid])
+                return []
+            disc = discover_shop_channels(
+                session, preferred_tab_ids=[tid], profile_by_tab={tid: name},
+                only_tab_ids=[tid], retry_empty=False)
+            ignored_all.extend(disc.ignored or [])
+            seen_channels.extend(disc.channels or [])
+            for _c in (disc.channels or []):
+                if _c.remaining is None:
+                    continue
+                try:
+                    storage.record_quota(
+                        _c.key, int(_c.remaining), kind="preview",
+                        note=(f"discover task={task_id} shop={_c.shop_name or _c.shop_id} "
+                              f"source={_c.remaining_source or 'page'}"))
+                except Exception:  # noqa: BLE001
+                    pass
+            ch = next((c for c in (disc.channels or []) if c.usable), None)
+            if ch is None:
+                if created and tid:
+                    _cleanup_ids([tid])
+                rec = (disc.channels or [{}])[0] if (disc.channels or []) else {}
+                _LOG.info("罗盘用户未纳入并行 task=%s user=%s reason=%s",
+                          task_id, name, rec.get("reason") or disc.error or "未取得可用额度")
+                return []
+            if created and ch.tab_id:
+                _remember_ids([str(ch.tab_id)])
+            _LOG.info("罗盘通道激活 task=%s user=%s shop=%s(%s) 剩余=%s source=%s",
+                      task_id, ch.profile or name, ch.shop_name, ch.shop_id,
+                      ch.remaining, ch.remaining_source)
+            usable.append(ch)
+            return [ch]
+
+        def _fill_active(active_now: List, limit: int) -> List:
+            """按需探测用户，直到活跃通道达到 limit 或全部用户都已探测。"""
+            added: List = []
+            while len(active_now) + len(added) < max(1, int(limit)) and profile_queue:
+                name = profile_queue.pop(0)
+                added.extend(_activate_from_profile(name))
+            return added
+
+        with _BROWSER_BUSY:
+            if not prof_names:
+                raise RuntimeError(
+                    "没有可用于罗盘下载的 Chrome 用户：请先在「账号分配」把用于下载的 Chrome 账号"
+                    "设为「罗盘」，或确认该账号已登录罗盘")
+            _set_job(task_id, message=(
+                f"{_src_txt}多标签并行下载：按需准备罗盘用户窗口（并发上限 {conc_limit}，"
+                f"不会一次打开全部 {len(prof_names)} 个用户）…"))
+            active_channels = _fill_active([], conc_limit)
+            discovery = DiscoveryResult(
+                ok=bool(seen_channels), channels=list(seen_channels),
+                ignored=list(ignored_all),
+                total_tabs=len(seen_channels) + len(ignored_all) + len(profile_queue))
+        _LOG.info("罗盘通道发现 task=%s mode=on-demand active=%d usable=%d ignored=%d "
+                  "queued=%d %s", task_id, len(active_channels), len(usable),
+                  len(ignored_all), len(profile_queue), format_discovery(discovery))
+        _set_job(task_id, channels=discovery.to_dict(), shops=len(seen_channels),
                  message=f"{_src_txt}多标签并行下载：{format_discovery(discovery)}")
-        usable = discovery.usable
-        prepared_created_ids = [
-            str(p.get("tab_id")) for p in (prep or [])
-            if p.get("ok") and p.get("action") == "created" and p.get("tab_id")
-        ]
-        usable_ids = {str(c.tab_id) for c in usable}
-        unused_created = [tid for tid in prepared_created_ids if tid not in usable_ids]
-        if unused_created:
-            closed_unused = close_compass_tabs(session, unused_created)
-            _LOG.info("关闭未使用罗盘标签/窗口 task=%s closed=%d/%d",
-                      task_id, len(closed_unused), len(unused_created))
-        if not usable:
+        if not active_channels:
             ignored_brief = _ignored_reason_brief(discovery.ignored)
             quota_zero = [
                 c for c in discovery.channels
                 if c.remaining is not None and int(c.remaining) <= 0
             ]
-            if discovery.channels and len(quota_zero) == len(discovery.channels):
-                ch_txt = "、".join(
-                    (f"{c.profile or c.tab_id[:8]}·" +
-                     (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
-                      else (c.shop_name or c.shop_id or "未识别店铺"))) + "(剩余 0)"
-                    for c in quota_zero
-                )
+            probe_failed = [c for c in discovery.channels if c.remaining is None]
+            if discovery.channels and (quota_zero or probe_failed):
+                parts_ch = []
+                for c in discovery.channels:
+                    label = (f"{c.profile or c.tab_id[:8]}·" +
+                             (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
+                              else (c.shop_name or c.shop_id or "未识别店铺")))
+                    if c.remaining is not None and int(c.remaining) <= 0:
+                        parts_ch.append(label + "(剩余 0)")
+                    elif c.remaining is None:
+                        parts_ch.append(label + "(额度探测失败)")
+                    else:
+                        parts_ch.append(label + f"(剩余 {c.remaining}，{c.reason or '不可用'})")
+                ch_txt = "、".join(parts_ch)
+                msg = f"所有已探测罗盘用户均无可用额度：{ch_txt}"
                 if discovery.ignored:
-                    raise RuntimeError(
-                        f"已识别的 {len(quota_zero)} 个罗盘通道今日额度为 0：{ch_txt}；"
-                        f"但另有 {len(discovery.ignored)} 个标签未识别/未验证额度（{ignored_brief}），"
-                        "不能判定所有账号都没有额度。请关闭多余 Chrome 窗口并确认其它账号已登录罗盘后重试，"
-                        "或在「账号分配」逐个点「刷新额度」实时探测"
-                    )
-                raise RuntimeError(
-                    f"所有罗盘通道今日视频地址额度已用尽：{ch_txt}。"
-                    "请次日额度重置后再试，或登录其它有额度的罗盘账号"
-                )
+                    msg += (f"；另有 {len(discovery.ignored)} 个用户/标签未识别"
+                            f"（{ignored_brief}）")
+                msg += ("。请确认对应 Chrome 用户已登录罗盘、有榜单权限且当天有剩余额度后重试，"
+                        "或在「账号分配」逐个点「刷新额度」实时探测")
+                raise RuntimeError(msg)
             reason_texts = [str((it or {}).get("reason") or "") for it in discovery.ignored]
             cdp_bad = sum(
                 1 for r in reason_texts
@@ -4447,13 +4483,13 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             for t in targets
         })
 
-        conc = resolve_concurrency(len(usable), concurrency)
+        conc = resolve_concurrency(len(active_channels), concurrency)
         avail_brief = "、".join(
-            f"{c.profile or c.tab_id[:8]}·"
-            + (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
-               else (c.shop_name or c.shop_id or "未识别店铺"))
-            + (f"（剩余 {c.remaining}）" if c.remaining is not None else "")
-            for c in usable) or "无"
+            (f"{c.profile or c.tab_id[:8]}·"
+             + (f"{c.shop_name}({c.shop_id})" if c.shop_name and c.shop_id
+                else (c.shop_name or c.shop_id or "未识别店铺"))
+             + (f"（剩余 {c.remaining}）" if c.remaining is not None else ""))
+            for c in active_channels) or "无"
         why_list: List[str] = []
         for c in discovery.channels:
             if not c.usable:
@@ -4461,14 +4497,15 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     f"{c.profile or c.shop_name or c.shop_id or '标签'}：{c.reason or '不可用'}")
         for it in discovery.ignored:
             reason = str(it.get("reason") or "")
-            if any(k in reason for k in ("无权限", "剩余额度", "未登录")):
+            if any(k in reason for k in ("无权限", "剩余额度", "未登录", "探测失败")):
                 label = it.get("profile") or it.get("shop_name") or it.get("shop_id") or \
                     f"标签{(it.get('tab_id') or '')[:8]}"
                 why_list.append(f"{label}：{reason}")
         why_txt = ("；未纳入并行：" + " | ".join(dict.fromkeys(why_list[:5]))) if why_list else ""
         _set_job(task_id, concurrency=conc,
-                 message=f"{_src_txt}多标签并行下载中：可用罗盘通道 {len(usable)} 个（{avail_brief}）"
-                         f"{why_txt}；并发 {conc}（min(通道数, DOWNLOAD_CONCURRENCY)）；"
+                 message=f"{_src_txt}多标签并行下载中：可用罗盘通道 {len(active_channels)} 个"
+                         f"（{avail_brief}）{why_txt}；待切换用户 {len(profile_queue)} 个；"
+                         f"并发 {conc}（当前仅打开 {len(active_channels)} 个罗盘窗口 + 1 个回传标签）；"
                          f"共 {len(targets)} 个目标")
 
         # 每个用户各自报进度（按用户名分组，避免互相覆盖）
@@ -4499,7 +4536,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     detail_txt = f"商品 {ev.get('product_id') or '-'} {st or '处理中'}"
                 if ev.get("message"):
                     detail_txt += f"（{str(ev.get('message'))[:80]}）"
-                msg_now = (f"{_src_txt}多标签并行下载中：通道 {len(usable)}，并发 {conc}；"
+                msg_now = (f"{_src_txt}多标签并行下载中：通道 {len(active_channels)}，并发 {conc}；"
                            f"已下载 {dl_stats['downloaded']}，失败/跳过 {dl_stats['failed']}；"
                            + (f"{who} " if who else "") + (detail_txt or "处理中"))
                 pstate = ({"multi": True, "accounts": dict(progress_state)} if who
@@ -4930,12 +4967,14 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         except Exception as _e:  # noqa: BLE001
             _LOG.warning("构建历史待回传队列失败 task=%s: %s", task_id, str(_e)[:160])
 
-        # 多轮执行：部分账号额度耗尽/异常导致待处理目标时，自动切换其它仍有额度的账号继续下载
+        # 多轮执行：当前用户额度耗尽/异常时关闭其窗口，按需打开下一个 Chrome 用户继续下载；
+        # 活跃罗盘窗口数始终不超过并发上限，不会一次打开全部用户。
         round_targets = list(targets)
-        active_channels = list(usable)
+        active_channels = list(active_channels)
         round_details: List[dict] = []
         final_pending: List[dict] = []
         round_no = 0
+        max_rounds = max(3, len(prof_names) + 2)
         while True:
             round_no += 1
             with _BROWSER_BUSY:
@@ -4970,35 +5009,65 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             # 判断哪些通道还能继续承接其它账号未完成的目标
             rec_by_tid = {str(c.get("tab_id") or ""): c for c in (detail.get("channels") or [])}
             next_channels = []
+            drop_channels = []
             for ch in active_channels:
                 rec = rec_by_tid.get(str(getattr(ch, "tab_id", "") or "")) or {}
                 rem_after = rec.get("remaining_after")
                 q_exh = bool((rec.get("quota") or {}).get("exhausted"))
                 _skip_reason = str(rec.get("skipped_reason") or "")
                 # 首轮没有分到目标的空闲通道（“该通道分片为空”）仍可承接其它异常通道
-                # 转来的剩余目标；只有本身执行异常/额度耗尽的通道才排除。
+                # 转来的剩余目标；只有本身执行异常/额度耗尽的通道才排除并关闭窗口。
                 if rec.get("error") or (_skip_reason and "分片为空" not in _skip_reason):
+                    drop_channels.append(ch)
                     continue
                 if q_exh or (rem_after is not None and int(rem_after) <= 0):
                     _LOG.info(
-                        "罗盘通道额度耗尽 task=%s channel=%s remaining=%s，剩余目标切换其它用户",
+                        "罗盘通道额度耗尽 task=%s channel=%s remaining=%s，关闭其窗口并切换其它用户",
                         task_id,
                         rec.get("profile") or rec.get("shop_name") or rec.get("shop_id")
                         or repr(getattr(ch, "tab_id", ""))[:12],
                         rem_after,
                     )
+                    drop_channels.append(ch)
                     continue
                 if rem_after is not None:
                     ch.remaining = int(rem_after)
                 next_channels.append(ch)
-            if not pending_round or not next_channels or round_no >= 3:
+            if drop_channels:
+                # 立即关闭额度耗尽/异常通道的本次新建标签，释放内存后再按需打开下一个用户
+                with _BROWSER_BUSY:
+                    _cleanup_ids([getattr(ch, "tab_id", "") for ch in drop_channels])
+            added_new: List = []
+            if pending_round and profile_queue and len(next_channels) < conc_limit:
+                with _BROWSER_BUSY:
+                    added_new = _fill_active(next_channels, conc_limit)
+                next_channels.extend(added_new)
+                if added_new:
+                    _LOG.info("罗盘切换新增用户 task=%s users=%s queued_left=%d",
+                              task_id, [getattr(c, "profile", "") for c in added_new],
+                              len(profile_queue))
+                    _set_job(task_id, channels=DiscoveryResult(
+                        ok=bool(seen_channels), channels=list(seen_channels),
+                        ignored=list(ignored_all)).to_dict(), shops=len(seen_channels))
+            if not pending_round or not next_channels or round_no >= max_rounds:
                 break
-            _LOG.info("罗盘下载切换账号重试 task=%s round=%d pending=%d next_channels=%d",
-                      task_id, round_no + 1, len(pending_round), len(next_channels))
+            if not added_new and not drop_channels and len(pending_round) >= len(round_targets):
+                _LOG.info("罗盘下载无进展且无可切换用户，停止重试 task=%s pending=%d",
+                          task_id, len(pending_round))
+                break
+            switch_names = "、".join(
+                str(getattr(c, "profile", "") or getattr(c, "shop_name", "") or "")
+                for c in added_new if getattr(c, "profile", "") or getattr(c, "shop_name", "")
+            )
+            _LOG.info("罗盘下载切换账号重试 task=%s round=%d pending=%d next_channels=%d new=%s",
+                      task_id, round_no + 1, len(pending_round), len(next_channels),
+                      switch_names or "无（已有通道继续）")
             _set_job(task_id, message=(
-                f"{_src_txt}多标签并行下载中：当前用户额度不足/异常，"
-                f"剩余 {len(pending_round)} 个目标切换到其它可用罗盘用户额度重试"
-                f"（第 {round_no + 1} 轮）…"))
+                f"{_src_txt}多标签并行下载中：当前用户额度不足/异常，关闭其窗口；"
+                f"剩余 {len(pending_round)} 个目标切换到其它可用罗盘用户继续下载"
+                + (f"（新启用：{switch_names}）" if switch_names else "")
+                + f"，并发 {resolve_concurrency(len(next_channels), concurrency)}；"
+                f"第 {round_no + 1} 轮…"))
             round_targets = [dict(t) for t in pending_round]
             active_channels = next_channels
             conc = resolve_concurrency(len(active_channels), concurrency)
