@@ -302,11 +302,12 @@ def _active_profile_via_cdp(port: int | None = None, force: bool = False) -> str
     return None
 
 
-def _open_profile_window(profile_name: str) -> bool:
+def _open_profile_window(profile_name: str, url: str | None = None) -> bool:
     """在同一个 Chrome 进程里打开/聚焦目标 profile 的窗口（不关闭现有窗口）。
 
     已运行的 Chrome 会接管这次启动：打开目标 profile 窗口并让新标签落在该
-    browserContext 中；CDP 端口保持不变。返回是否成功发出启动命令。
+    browserContext 中；CDP 端口保持不变。传入 url 时窗口直接打开该地址（避免只
+    留下空白新标签页）。返回是否成功发出启动命令。
     """
     import subprocess
     try:
@@ -319,6 +320,8 @@ def _open_profile_window(profile_name: str) -> bool:
             "--no-first-run",
             "--no-default-browser-check",
         ]
+        if url:
+            args.append(str(url))
         flags = 0
         if os.name == "nt":
             flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP

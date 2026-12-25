@@ -263,7 +263,8 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
     """
     if not profile_names:
         return []
-    from .session_factory import _map_contexts, _open_profile_window, _target_infos
+    from .session_factory import (
+        _live_profile_name, _map_contexts, _open_profile_window, _running_profile, _target_infos)
 
     names = [str(n) for n in profile_names if str(n)]
     if not names:
@@ -294,58 +295,119 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
     target_url = target_url or (
         "https://compass.jinritemai.com/shop/chance/merchandise-product-rank?rank_type=3")
 
+    # 当前前台/默认 profile 通常没有 browserContextId，不能用 Target.createTarget(ctx)
+    # 打开；识别出来后可走默认上下文建标签，避免为它重复弹新窗口。
+    active_prof = ""
+    try:
+        active_prof = str(_live_profile_name() or _running_profile() or "")
+    except Exception:  # noqa: BLE001
+        try:
+            active_prof = str(_running_profile() or "")
+        except Exception:  # noqa: BLE001
+            active_prof = ""
+
     _emit(phase="map", profiles=names, total=len(names))
     ctx_by_prof = _context_map()
     missing = [n for n in names if n not in ctx_by_prof]
     open_errors: dict = {}
-    if missing:
-        # 批量打开：同一时刻发起所有缺失 profile 窗口，随后统一等待 CDP 注册
-        for i, name in enumerate(missing, 1):
-            _emit(phase="open", profile=name, index=i, total=len(missing))
-            try:
-                if not _open_profile_window(name):
-                    open_errors[name] = "无法启动该 profile 窗口"
-            except Exception as e:  # noqa: BLE001
-                open_errors[name] = "打开 profile 窗口失败：" + str(e)[:120]
-        deadline = time.time() + max(8.0, min(25.0, 5.0 + len(missing) * 1.2))
-        while time.time() < deadline:
-            time.sleep(1.0)
-            ctx_by_prof = _context_map()
-            if all(n in ctx_by_prof for n in names):
-                break
-        # 仍未出现窗口的 profile 再补一次（部分机器首次启动会遇到 Chrome 尚未就绪）
-        still = [n for n in names if n not in ctx_by_prof and n not in open_errors]
-        if still:
-            for name in still:
-                try:
-                    _open_profile_window(name)
-                except Exception:  # noqa: BLE001
-                    pass
-            retry_deadline = time.time() + 6.0
-            while time.time() < retry_deadline:
-                time.sleep(1.0)
-                ctx_by_prof = _context_map()
-                if all(n in ctx_by_prof for n in names):
-                    break
+    opened: set = set()
+    opened_new = False
+    before_tids = {
+        str(t.get("targetId") or "") for t in (_target_infos(page) or [])
+        if str(t.get("type") or "") == "page"
+    }
+
+    def _open_once(name: str) -> bool:
+        """每个 profile 每次准备最多发一次新窗口命令，避免重试时弹出一串空白窗口。"""
+        if name in opened:
+            return True
+        try:
+            ok = bool(_open_profile_window(name, url=target_url))
+        except TypeError:
+            ok = bool(_open_profile_window(name))
+        except Exception as e:  # noqa: BLE001
+            open_errors[name] = "打开 profile 窗口失败：" + str(e)[:120]
+            return False
+        if ok:
+            opened.add(name)
+        else:
+            open_errors[name] = "无法启动该 profile 窗口"
+        return ok
+
+    # 关键顺序：**先**为已存在的 profile 窗口准备标签，**再**批量打开缺失 profile 的窗口。
+    # Chrome 一旦再打开第二个 profile 窗口，先前 profile 的 browserContextId 会失效
+    # （Target.createTarget 报 Failed to find browser context with id），所以不能先开窗口再建标签。
+    cli_missing = [n for n in names if n not in ctx_by_prof and n != active_prof]
+    ordered = [n for n in names if n not in cli_missing] + cli_missing
+    missing_opened = False
 
     out: List[dict] = []
     created_any = False
     created_ids: List[str] = []
     targets_cache = None
-    for i, name in enumerate(names, 1):
+    for i, name in enumerate(ordered, 1):
         info = {"profile": name, "ok": False, "tab_id": "",
                 "action": "", "error": ""}
+        if name in cli_missing:
+            if not missing_opened:
+                missing_opened = True
+                for j, mname in enumerate(cli_missing, 1):
+                    _emit(phase="open", profile=mname, index=j, total=len(cli_missing))
+                    _open_once(mname)
+                opened_new = bool(opened)
+            if name in opened:
+                info.update(ok=True, action="opened")
+            else:
+                info["error"] = open_errors.get(name) or "无法打开该 profile 窗口"
+            out.append(info)
+            continue
         _emit(phase="tab", profile=name, index=i, total=len(names))
         ctx = ctx_by_prof.get(name)
-        if not ctx:
+        if name == active_prof and not ctx:
+            # 当前启动的首个 profile 若没有 browserContextId：在默认上下文（此时尚未打开
+            # 其它 profile 窗口，默认上下文仍指向它）复用或新建标签，绝不再弹同 profile 新窗口。
             try:
-                _open_profile_window(name)
-            except Exception:  # noqa: BLE001
-                pass
-            time.sleep(1.5)
-            ctx_by_prof.update(_context_map())
-            ctx = ctx_by_prof.get(name)
+                t_list = _target_infos(page) or []
+                d_compass = next((
+                    t for t in t_list
+                    if str(t.get("type") or "") == "page"
+                    and not t.get("browserContextId")
+                    and COMPASS_HOST_MARK in str(t.get("url") or "").lower()
+                ), None)
+                if d_compass:
+                    tid_existing = str(d_compass.get("targetId") or "")
+                    info.update(ok=True, tab_id=tid_existing, action="reuse")
+                    cur_url = str(d_compass.get("url") or "").lower()
+                    if "merchandise-product-rank" not in cur_url:
+                        try:
+                            tab_old = page.get_tab(tid_existing)
+                            if tab_old is not None:
+                                tab_old.get(target_url, timeout=30000)
+                                info["action"] = "reuse_navigated"
+                        except Exception as e:  # noqa: BLE001
+                            info["error"] = "复用默认 profile 罗盘标签失败：" + str(e)[:120]
+                    out.append(info)
+                    continue
+                r = page.run_cdp("Target.createTarget", url=target_url) or {}
+                tid_default = str((r or {}).get("targetId") or "")
+                if tid_default:
+                    info.update(ok=True, tab_id=tid_default, action="created")
+                    created_any = True
+                    created_ids.append(tid_default)
+                    out.append(info)
+                    continue
+                info["error"] = "默认 profile 创建罗盘标签失败：CDP 未返回 targetId"
+            except Exception as e:  # noqa: BLE001
+                info["error"] = "默认 profile 创建罗盘标签失败：" + str(e)[:140]
+            out.append(info)
+            continue
         if not ctx:
+            if name in opened:
+                # 窗口已按目标榜单 URL 打开过（只是 CDP 上下文暂未映射到该 profile），
+                # 后续 discover_shop_channels 会按标签实际内容识别；不再重复弹窗。
+                info.update(ok=True, action="opened")
+                out.append(info)
+                continue
             info["error"] = open_errors.get(name) or "无法定位该 profile 的窗口（窗口未打开或 CDP 不可用）"
             out.append(info)
             continue
@@ -377,17 +439,14 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
                         info["error"] = "复用旧罗盘标签并导航到短视频榜失败：" + str(e)[:120]
                 out.append(info)
                 continue
-            # 创建标签带重试：browserContextId 可能因窗口被关闭/重建而失效，重新定位后再建
+            # 创建标签带重试：browserContextId 可能因窗口被关闭/重建而失效，重新定位后再建。
+            # 注意：这里绝不重复调用 _open_profile_window，否则前端一对多 profile 时会弹出一串窗口。
             tid = ""
             last_err = ""
             for _attempt in range(3):
                 ctx_try = ctx_by_prof.get(name)
                 if not ctx_try:
-                    try:
-                        _open_profile_window(name)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    time.sleep(1.5)
+                    time.sleep(1.2)
                     ctx_by_prof.update(_context_map())
                     ctx_try = ctx_by_prof.get(name)
                 if not ctx_try:
@@ -403,15 +462,17 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
                         break
                     last_err = "创建罗盘标签失败：CDP 未返回 targetId"
                 except Exception as e:  # noqa: BLE001
-                    last_err = "创建罗盘标签失败：" + str(e).splitlines()[0][:140]
+                    last_err = (f"创建罗盘标签失败：{type(e).__name__}: {e}")[:160]
                     ctx_by_prof.pop(name, None)
-                    try:
-                        _open_profile_window(name)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    time.sleep(1.5)
+                    time.sleep(1.2)
                     ctx_by_prof.update(_context_map())
             if not tid:
+                if name in opened:
+                    # 已为它按目标 URL 打开过窗口；即使上下文短暂失效也不再弹窗，
+                    # 由发现阶段按窗口里的实际罗盘标签识别。
+                    info.update(ok=True, action="opened")
+                    out.append(info)
+                    continue
                 info["error"] = last_err or "创建罗盘标签失败"
                 out.append(info)
                 continue
@@ -446,8 +507,29 @@ def prepare_compass_tabs(session, profile_names, url: Optional[str] = None,
                         pending.discard(tid)
                 except Exception:  # noqa: BLE001
                     continue
-        if settle > 0:
-            time.sleep(min(settle, 1.5))
+    if opened_new:
+        # 通过新窗口直接打开榜单 URL 的 profile：等新标签真正进入罗盘域名再交给发现阶段。
+        open_deadline = time.time() + max(6.0, min(14.0, settle * 2 + len(opened) * 1.5))
+        while time.time() < open_deadline:
+            time.sleep(0.5)
+            try:
+                infos = _target_infos(page) or []
+            except Exception:  # noqa: BLE001
+                infos = []
+            for t in infos:
+                if str(t.get("type") or "") != "page":
+                    continue
+                tid0 = str(t.get("targetId") or "")
+                if not tid0 or tid0 in before_tids:
+                    continue
+                if COMPASS_HOST_MARK in str(t.get("url") or "").lower():
+                    time.sleep(1.0)
+                    break
+            else:
+                continue
+            break
+    if (created_any or opened_new) and settle > 0:
+        time.sleep(min(settle, 1.5))
     return out
 
 

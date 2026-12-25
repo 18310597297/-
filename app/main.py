@@ -4255,9 +4255,24 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         })
 
         conc = resolve_concurrency(len(usable), concurrency)
+        avail_brief = "、".join(
+            f"{c.shop_name or c.shop_id or c.tab_id[:8]}"
+            + (f"（剩余 {c.remaining}）" if c.remaining is not None else "")
+            for c in usable) or "无"
+        why_list: List[str] = []
+        for c in discovery.channels:
+            if not c.usable:
+                why_list.append(f"{c.shop_name or c.shop_id or '标签'}：{c.reason or '不可用'}")
+        for it in discovery.ignored:
+            reason = str(it.get("reason") or "")
+            if any(k in reason for k in ("无权限", "剩余额度", "未登录")):
+                label = it.get("shop_name") or it.get("shop_id") or \
+                    f"标签{(it.get('tab_id') or '')[:8]}"
+                why_list.append(f"{label}：{reason}")
+        why_txt = ("；未纳入并行：" + " | ".join(dict.fromkeys(why_list[:5]))) if why_list else ""
         _set_job(task_id, concurrency=conc,
-                 message=f"{_src_txt}多标签并行下载中：可用罗盘通道 {len(usable)} 个，"
-                         f"并发 {conc}（min(通道数, DOWNLOAD_CONCURRENCY)）；"
+                 message=f"{_src_txt}多标签并行下载中：可用罗盘通道 {len(usable)} 个（{avail_brief}）"
+                         f"{why_txt}；并发 {conc}（min(通道数, DOWNLOAD_CONCURRENCY)）；"
                          f"共 {len(targets)} 个目标")
 
         # 每个店铺各自报进度（按店铺名分组，避免互相覆盖）
