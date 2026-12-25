@@ -777,11 +777,15 @@ def download_videos(
         if state["reservations"] > 0:
             state["reservations"] -= 1
 
-    def entity_by_ref(ref: str) -> dict:
-        """换取视频地址（扣额度）。对应 .mjs entityByRef。"""
-        if ref in state["ref_cache"]:
+    def entity_by_ref(ref: str, force: bool = False) -> dict:
+        """换取视频地址（扣额度）。对应 .mjs entityByRef。
+
+        force=True 用于已缓存 ref 的播放地址过期(404)：同一天同 ref 重查命中缓存不扣额度，
+        用来刷新 play_url；不会额外占用 max_videos/额度配额。
+        """
+        if not force and ref in state["ref_cache"]:
             return {"cached": True, **state["ref_cache"][ref]}
-        if not reserve():
+        if not force and not reserve():
             return {"skipped": True}
 
         try:
@@ -819,7 +823,8 @@ def download_videos(
             # 成功：保留占用（额度真实消耗）
             return res
         except Exception:
-            release()
+            if not force:
+                release()
             raise
 
     def download_play_url(play_url: str, dest: str) -> int:
@@ -1089,6 +1094,38 @@ def download_videos(
             except Exception as e:  # noqa: BLE001
                 release_dest(file)
                 emsg = str(e)
+                # play_url 过期返回 404：同 ref 重查刷新地址（当天同 ref 不重复扣额度）后重试一次
+                if "404" in emsg and v.get("ref"):
+                    try:
+                        fresh = entity_by_ref(v["ref"], force=True)
+                        fresh_url = str(fresh.get("play_url") or "").strip()
+                        if fresh_url.lower().startswith(("http://", "https://")):
+                            file = dest_for(pid, vid)
+                            emit(phase="video", index=idx, total=total, product_id=pid,
+                                 advertiser_id=adv, video_id=vid, file=file, status="downloading",
+                                 message="视频地址 404，已刷新 play_url 重试下载")
+                            size = download_play_url(fresh_url, file)
+                            state["downloaded"] += 1
+                            state["bytes"] += size
+                            rec["videos"].append({
+                                "video_id": vid,
+                                "author": v.get("author") or "",
+                                "file": file,
+                                "size": size,
+                                "remaining_after": fresh.get("remaining", conv.get("remaining")),
+                                "watch_cnt": v.get("watch_cnt"),
+                                "duration": v.get("duration") or 0,
+                                "ref": v.get("ref") or "",
+                                "video_fp": str(v.get("fp") or ""),
+                            })
+                            dec_rem(t)
+                            emit(phase="video", index=idx, total=total, product_id=pid,
+                                 advertiser_id=adv, video_id=vid, file=file, status="done",
+                                 size=size, remaining=fresh.get("remaining", conv.get("remaining")))
+                            time.sleep(0.5)
+                            continue
+                    except Exception as e2:  # noqa: BLE001
+                        emsg = f"{emsg}；刷新 play_url 重试仍失败：{str(e2)[:140]}"
                 if "非 MP4" in emsg or "非法的 MP4" in emsg:
                     rec["content_failed"] = True
                     _ist = "content_invalid"

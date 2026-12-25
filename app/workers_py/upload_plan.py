@@ -433,6 +433,83 @@ def _plan_material_open(tab) -> bool:
     return "添加视频" in body or bool(re.search(r"共\d+个视频", body))
 
 
+def _visible_text_center(tab, text: str):
+    """返回页面上可见且文本完全匹配的元素的屏幕中心坐标 (x, y)；找不到返回 None。"""
+    import json
+    js = """
+return (function(text){
+  var els=document.querySelectorAll('button,a,span,div,li,p,label');
+  for(var i=0;i<els.length;i++){
+    var e=els[i];
+    var t=(e.innerText||'').replace(/\\s+/g,' ').trim();
+    if(t!==text) continue;
+    var r=e.getBoundingClientRect();
+    var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0||st.display==='none'||st.visibility==='hidden'||st.opacity==='0') continue;
+    return JSON.stringify({x:Math.round(r.x+r.width/2), y:Math.round(r.y+r.height/2)});
+  }
+  return '';
+})(%s)
+""" % json.dumps(text, ensure_ascii=False)
+    try:
+        raw = tab.run_js(js, timeout=8)
+        if not raw:
+            return None
+        p = json.loads(raw)
+        return (int(p["x"]), int(p["y"]))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _open_upload_tab(tab, plan_id: str, timeout: float = 20.0) -> bool:
+    """打开「添加视频」抽屉并切到上传页签；失败自动重开素材抽屉 + 交替真实鼠标/元素点击重试。"""
+    end = time.time() + max(6.0, timeout)
+    last_click_at = 0.0
+    tries = 0
+    while time.time() < end:
+        for label in ("上传视频", "本地上传"):
+            pos = _visible_text_center(tab, label)
+            if pos:
+                try:
+                    tab.actions.move_to(pos)
+                    tab.actions.click()
+                    time.sleep(1.2)
+                    return True
+                except Exception:  # noqa: BLE001
+                    el = tab.ele(f'text:{label}', timeout=2)
+                    if el:
+                        try:
+                            el.click()
+                            time.sleep(1.2)
+                            return True
+                        except Exception:  # noqa: BLE001
+                            pass
+        if time.time() - last_click_at >= 4:
+            last_click_at = time.time()
+            tries += 1
+            if tries in (2, 4) and not _plan_material_open(tab):
+                # 抽屉可能被关掉了：重新点计划行的「素材」入口
+                _click_plan_material(tab, plan_id, timeout=8)
+                continue
+            clicked = False
+            if tries % 2 == 1:
+                clicked = _click_text_real(tab, "添加视频")
+            if not clicked:
+                try:
+                    for b in tab.eles('tag:button'):
+                        if (b.text or '').strip() == '添加视频':
+                            b.click()
+                            clicked = True
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+            if not clicked:
+                clicked = _click_text_real(tab, "添加视频")
+            _ = clicked
+        time.sleep(0.8)
+    return False
+
+
 def _click_plan_material(tab, plan_id: str, timeout: float = 20.0) -> bool:
     """点击计划行里的「素材」入口并确认抽屉已打开。
 
@@ -863,64 +940,10 @@ return (function(pid){
                         "message": f"计划素材列表已存在 {name}，跳过"}
         except Exception:
             before_count = 0
-        # 3) 添加视频 → 上传视频（使用真实元素点击，避免 JS click 不触发抽屉）
-        add_btn = None
-        for b in tab.eles('tag:button'):
-            try:
-                if (b.text or '').strip() == '添加视频':
-                    add_btn = b
-                    break
-            except Exception:
-                pass
-        if not add_btn:
-            # 页面结构变化时按可见文字兜底，仍然找不到就明确失败
-            if not _click_text_real(tab, "添加视频"):
-                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                        "message": "未找到『添加视频』按钮"}
-        else:
-            try:
-                add_btn.click()
-            except Exception:  # noqa: BLE001
-                if not _click_text_real(tab, "添加视频"):
-                    return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                            "message": "点击添加视频失败"}
-        # 等待上传抽屉页签出现（真实页面可能不只 .ovui-tabs__tab 一种结构）
-        upload_tab = None
-        end = time.time() + 18
-        last_click_at = time.time()
-        while time.time() < end:
-            try:
-                for el in tab.eles('text:上传视频'):
-                    try:
-                        if el.states.is_displayed:
-                            upload_tab = el
-                            break
-                    except Exception:
-                        continue
-            except Exception:
-                pass
-            if upload_tab:
-                break
-            # 抽屉可能没被第一次点击打开：每 4 秒重试真实鼠标点击/按元素点击一次
-            if time.time() - last_click_at >= 4:
-                last_click_at = time.time()
-                try:
-                    if add_btn is not None:
-                        add_btn.click()
-                    else:
-                        _click_text_real(tab, "添加视频")
-                except Exception:  # noqa: BLE001
-                    _click_text_real(tab, "添加视频")
-            time.sleep(1)
-        if not upload_tab:
+        # 3) 添加视频 → 上传视频（真实鼠标点击 + 自动重试/重开抽屉）
+        if not _open_upload_tab(tab, str(plan_id), timeout=22):
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                    "message": "未找到『上传视频』页签（添加视频抽屉未打开）"}
-        try:
-            upload_tab.click()
-        except Exception:  # noqa: BLE001
-            if not _click_text_real(tab, "上传视频"):
-                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                        "message": "点击上传视频页签失败"}
+                    "message": "未找到『上传视频』页签（添加视频抽屉未打开；已自动重试并确认素材抽屉）"}
         time.sleep(2)
         # 4) 先启用文件选择拦截并设置文件，再用真实鼠标点击“点击上传”
         #    顺序反了会导致文件选择框没有被接管。
@@ -1274,39 +1297,8 @@ return (function(pid){
             except Exception:  # noqa: BLE001
                 if not _click_text_real(tab, "添加视频"):
                     return _err_rest("failed", "点击添加视频失败")
-        upload_tab = None
-        end = time.time() + 18
-        last_click_at = time.time()
-        while time.time() < end:
-            try:
-                for el in tab.eles('text:上传视频'):
-                    try:
-                        if el.states.is_displayed:
-                            upload_tab = el
-                            break
-                    except Exception:
-                        continue
-            except Exception:
-                pass
-            if upload_tab:
-                break
-            if time.time() - last_click_at >= 4:
-                last_click_at = time.time()
-                try:
-                    if add_btn is not None:
-                        add_btn.click()
-                    else:
-                        _click_text_real(tab, "添加视频")
-                except Exception:  # noqa: BLE001
-                    _click_text_real(tab, "添加视频")
-            time.sleep(1)
-        if not upload_tab:
-            return _err_rest("failed", "未找到『上传视频』页签（添加视频抽屉未打开）")
-        try:
-            upload_tab.click()
-        except Exception:  # noqa: BLE001
-            if not _click_text_real(tab, "上传视频"):
-                return _err_rest("failed", "点击上传视频页签失败")
+        if not _open_upload_tab(tab, str(plan_id), timeout=22):
+            return _err_rest("failed", "未找到『上传视频』页签（添加视频抽屉未打开；已自动重试并确认素材抽屉）")
         time.sleep(2)
 
         # 一次性把多个文件交给文件选择器，再点一次「点击上传」
