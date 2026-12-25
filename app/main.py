@@ -1294,8 +1294,8 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
                 live_probe = False
                 if not ref:
                     # 该账号当天还没有用自己的 ref：用户主动点“刷新额度”时，
-                    # 借当天任意已下载 ref 做一次真实接口探测（若此店今日未查过它可能消耗 1 次）。
-                    ref = storage.latest_video_ref_any(since)
+                    # 借当天/历史任意已下载 ref 做一次真实接口探测（若此店今日未查过它可能消耗 1 次）。
+                    ref = storage.latest_video_ref_any(since) or storage.latest_video_ref_any(0)
                     live_probe = bool(ref)
                 if ref:
                     jj = session.fetch_json(
@@ -4346,7 +4346,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             try:
                 storage.record_quota(
                     _c.key, int(_c.remaining), kind="preview",
-                    note=f"discover task={task_id} shop={_c.shop_name or _c.shop_id}")
+                    note=(f"discover task={task_id} shop={_c.shop_name or _c.shop_id} "
+                          f"source={_c.remaining_source or 'page'}"))
             except Exception:
                 pass
         # 页面未展示额度时，用**今天**已登记的额度台账兜底（不导航、不扣额度；跨天旧值不用）

@@ -18,17 +18,20 @@
    `/ecomauth/loginv1/get_login_info?...`），从返回的 data.account_id / account_name
    读出该标签当前登录的店铺；
 4. 同一店铺的多个标签只保留一个（其余记冗余）；未登录/识别失败的标签记录原因；
-5. 每店剩余额度读该标签**当前页面文案**的「今日剩余可预览视频数量」——只读、不导航、
-   不调 entity_by_ref，因此不消耗额度；读不到记 None（未知，不虚构）。
+5. 每店剩余额度优先读页面文案；页面不展示时用 entity_by_ref 实测（当天同店 ref 免费；
+   若无则借用当天/历史 ref，可能消耗 1 次），确保每个已识别账号都有真实额度值。
 """
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 from .compass_identity import ACCOUNT_INFO_PATH, LOGIN_INFO_PATH
+
+_LOG = logging.getLogger("juliang")
 
 # 罗盘域名标记（用于筛选「可能是罗盘标签」的页面；不同环境子域可能不同，用主域匹配）
 COMPASS_HOST_MARK = "compass.jinritemai.com"
@@ -43,7 +46,8 @@ class ShopChannel:
     tab: Any = None                 # 该通道专用的标签页（同通道内串行使用）
     tab_id: str = ""
     url: str = ""
-    remaining: Optional[int] = None  # 页面显示的今日剩余额度；None = 未知
+    remaining: Optional[int] = None  # 今日剩余额度（页面/实时接口）；None = 未知
+    remaining_source: str = ""        # 额度来源：page / entity_ref / entity_ref_live
     usable: bool = True
     reason: str = ""                 # 不可用/不参与分片的原因
 
@@ -65,6 +69,7 @@ class ShopChannel:
             "tab_id": self.tab_id,
             "url": self.url,
             "remaining": self.remaining,
+            "remaining_source": self.remaining_source,
             "usable": bool(self.usable),
             "reason": self.reason,
         }
@@ -600,14 +605,14 @@ def _tab_permission_blocked(tab) -> str:
     return ""
 
 
-def _probe_remaining_by_cached_ref(session, tab, shop_id) -> Optional[int]:
-    """零消耗探测店铺今日剩余额度：仅用当天已下载视频的 ref 调 entity_by_ref。
+def _probe_remaining_by_cached_ref(session, tab, shop_id):
+    """真实接口探测店铺今日剩余额度，返回 (remaining, source)。
 
-    服务端同一天同 ref 会命中缓存，不再扣次数并返回最新 remaining_cnt；
-    如果该店铺当天还没有消费过 ref，则不探测（避免无谓扣 1 次），返回 None。
+    优先用该店铺当天已下载视频的 ref（当天同 ref 命中缓存，不扣次数）；
+    若该店铺当天没用过 ref，则依次用当天任意 ref、历史任意 ref 调
+    entity_by_ref 实时取 remaining_cnt（可能消耗 1 次额度，但可保证每个
+    已识别账号都经过接口实测，不靠旧台账猜 0）。
     """
-    if not shop_id:
-        return None
     try:
         from datetime import datetime
 
@@ -615,28 +620,45 @@ def _probe_remaining_by_cached_ref(session, tab, shop_id) -> Optional[int]:
         from app.workers_py.download_videos import ENTITY_API
 
         today0 = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        ref = storage.latest_video_ref_by_shop(str(shop_id), today0)
-        if not ref:
-            return None
-        j = session.fetch_json(
-            ENTITY_API,
-            method="POST",
-            body={"ref": ref, "access_type": 1},
-            headers={
-                "content-type": "application/json",
-                "Accept": "application/json, text/plain, */*",
-                "x-e2e-platform": "compass",
-                "Agw-Js-Conv": "str",
-            },
-            timeout=20000,
-            tab=tab,
-        )
-        rem = j.get("remaining_cnt") if isinstance(j, dict) else None
-        if isinstance(rem, (int, float)):
-            return int(rem)
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+        candidates = []
+        if shop_id:
+            ref = storage.latest_video_ref_by_shop(str(shop_id), today0)
+            if ref:
+                candidates.append((ref, "entity_ref"))
+        ref = storage.latest_video_ref_any(today0)
+        if ref and all(ref != x[0] for x in candidates):
+            candidates.append((ref, "entity_ref_live"))
+        ref = storage.latest_video_ref_any(0)
+        if ref and all(ref != x[0] for x in candidates):
+            candidates.append((ref, "entity_ref_live"))
+        for ref, source in candidates:
+            try:
+                j = session.fetch_json(
+                    ENTITY_API,
+                    method="POST",
+                    body={"ref": ref, "access_type": 1},
+                    headers={
+                        "content-type": "application/json",
+                        "Accept": "application/json, text/plain, */*",
+                        "x-e2e-platform": "compass",
+                        "Agw-Js-Conv": "str",
+                    },
+                    timeout=20000,
+                    tab=tab,
+                )
+            except Exception as e:  # noqa: BLE001
+                _LOG.info("额度接口探测异常 shop=%s source=%s err=%s",
+                          shop_id, source, str(e).splitlines()[0][:120])
+                continue
+            rem = j.get("remaining_cnt") if isinstance(j, dict) else None
+            if isinstance(rem, (int, float)):
+                return int(rem), source
+            status = j.get("status") if isinstance(j, dict) else None
+            _LOG.info("额度接口探测无 remaining shop=%s source=%s status=%s",
+                      shop_id, source, status)
+    except Exception as e:  # noqa: BLE001
+        _LOG.info("额度接口探测失败 shop=%s err=%s", shop_id, str(e).splitlines()[0][:120])
+    return None, ""
 
 
 def _get_tab_retry(page, tab_id: str):
@@ -721,6 +743,14 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             continue
 
         ident = identify_tab_shop(tab, timeout_ms=timeout_ms)
+        if not ident.get("ok") and "js运行环境" in str(ident.get("error") or ""):
+            # 个别标签 JS 环境异常，刷新一次页面再确认，避免漏测某个已登录账号
+            try:
+                tab.refresh()
+                time.sleep(2.0)
+                ident = identify_tab_shop(tab, timeout_ms=timeout_ms)
+            except Exception:  # noqa: BLE001
+                pass
         if not ident.get("ok"):
             item["shop_id"] = ident.get("shop_id")
             item["shop_name"] = ident.get("shop_name")
@@ -746,28 +776,33 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             "tab_id": str(t.get("tab_id") or ""),
             "url": url,
             "remaining": _read_tab_remaining(tab) if read_remaining else None,
+            "remaining_source": "page" if read_remaining else "",
         })
 
-    # 页面现在通常不渲染额度文案；用「当天已换过的视频 ref」重查 entity_by_ref，
-    # 同 ref 当天命中缓存不扣额度，可读取真实 remaining_cnt（跨天 ref 会扣，故只查当天）。
-    if read_remaining:
-        for c in cands:
-            if c.get("remaining") is not None:
-                continue
-            ident = c.get("ident") or {}
-            rem = _probe_remaining_by_cached_ref(
-                session, c.get("tab"), ident.get("shop_id"))
-            if rem is not None:
-                c["remaining"] = rem
-
-    # 第二阶段：同店铺只保留一个标签（优先能读到额度的，其次先出现的），其余记冗余
-    picked: dict[str, dict] = {}
+    # 第二阶段：同店铺去重；页面无额度文案时对每个店铺做真实接口探测
+    # （优先当天同店铺 ref；没有则用当天/历史任意 ref，确保每个已识别账号都实测额度）。
+    grouped: dict[str, List[dict]] = {}
     for c in cands:
-        cur = picked.get(c["key"])
-        if cur is None:
-            picked[c["key"]] = c
-        elif cur.get("remaining") is None and c.get("remaining") is not None:
-            picked[c["key"]] = c   # 换成能读到额度的同店铺标签
+        grouped.setdefault(c["key"], []).append(c)
+
+    picked: dict[str, dict] = {}
+    for key, group in grouped.items():
+        chosen = group[0]
+        for c in group:
+            if c.get("remaining") is not None:
+                chosen = c
+                break
+        if chosen.get("remaining") is None and read_remaining:
+            for c in group:
+                ident = c.get("ident") or {}
+                rem, src = _probe_remaining_by_cached_ref(
+                    session, c.get("tab"), ident.get("shop_id"))
+                if rem is not None:
+                    c["remaining"] = rem
+                    c["remaining_source"] = src
+                    chosen = c
+                    break
+        picked[key] = chosen
 
     for c in cands:
         if picked.get(c["key"]) is c:
@@ -779,11 +814,14 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
                 tab_id=c["tab_id"],
                 url=c["url"],
                 remaining=c.get("remaining"),
+                remaining_source=str(c.get("remaining_source") or ""),
             )
             if ch.remaining is not None and int(ch.remaining) <= 0:
                 # 已登录但本店额度用尽：保留通道信息，但不参与分片
                 ch.usable = False
-                ch.reason = "页面显示今日剩余额度为 0，本通道不参与分片"
+                src_txt = {"page": "页面", "entity_ref": "接口", "entity_ref_live": "接口实测"}.get(
+                    ch.remaining_source, "实时探测")
+                ch.reason = f"{src_txt}显示今日剩余额度为 0，本通道不参与分片"
             res.channels.append(ch)
             continue
         keep = picked[c["key"]]
