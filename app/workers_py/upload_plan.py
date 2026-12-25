@@ -535,9 +535,9 @@ return (function(text){
 
 
 def _upload_panel_ready(tab) -> bool:
-    """判断是否真的进入了「上传视频」上传面板（必须出现『点击上传』区域，而不是停在素材列表）。"""
+    """判断是否真的进入了「上传视频」上传面板（可见的『点击上传』/拖拽区域，而不是隐藏面板）。"""
     try:
-        if tab.ele('text:点击上传', timeout=1.5):
+        if _visible_text_center(tab, "点击上传") is not None:
             return True
     except Exception:  # noqa: BLE001
         pass
@@ -545,8 +545,10 @@ def _upload_panel_ready(tab) -> bool:
         ready = tab.run_js("""
 return (function(){
   var body=document.body?document.body.innerText:'';
-  if(body.indexOf('点击上传')>=0 || body.indexOf('拖拽上传')>=0) return true;
-  var ins=document.querySelectorAll('input[type=file]');
+  if(body.indexOf('将文件拖拽到此处')>=0) return true;
+  var active=document.querySelector('.ovui-tabs__tab--active');
+  if(active && (active.innerText||'').trim()==='上传视频' && body.indexOf('点击上传')>=0) return true;
+  var ins=document.querySelectorAll('.ovui-drawer input[type=file]');
   for(var i=0;i<ins.length;i++){
     var r=ins[i].getBoundingClientRect();
     if(r.width>0 && r.height>0) return true;
@@ -1104,15 +1106,36 @@ return (function(pid){
         except Exception as e:  # noqa: BLE001
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": f"设置上传文件失败：{str(e).splitlines()[0][:160]}"}
+        clicked_upload = False
+        click_err = ""
         try:
             upload_el = tab.ele('text:点击上传', timeout=5)
             if not upload_el:
                 return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                         "message": "未找到『点击上传』"}
-            upload_el.click()
+            # 优先真实鼠标坐标点击（元素点击在部分 ovui 文本节点上会空异常）
+            pos_up = _visible_text_center(tab, "点击上传")
+            if pos_up:
+                try:
+                    tab.actions.move_to(pos_up)
+                    tab.actions.click()
+                    clicked_upload = True
+                except Exception as e:  # noqa: BLE001
+                    click_err = f"{type(e).__name__}: {str(e).splitlines()[0][:120]}" if str(e).strip() else type(e).__name__
+            if not clicked_upload:
+                try:
+                    upload_el.click()
+                    clicked_upload = True
+                except Exception as e:  # noqa: BLE001
+                    click_err = f"{type(e).__name__}: {str(e).splitlines()[0][:120]}" if str(e).strip() else type(e).__name__
+            if not clicked_upload:
+                clicked_upload = _click_exact_text_js(tab, "点击上传")
         except Exception as e:  # noqa: BLE001
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": f"点击上传失败：{str(e).splitlines()[0][:160]}"}
+        if not clicked_upload:
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                    "message": f"点击上传失败：{click_err or '点击未生效'}"}
         # 5) 等待文件出现在列表并完成自动勾选（已选择 1/487）
         #    平台会对不合规素材直接拒绝（例如「素材尺寸（宽度）不符合规范」）：
         #    罗盘下载的是 540×960 转码版，千川要求竖版 ≥720×1280，必须显式区分，
@@ -1190,9 +1213,11 @@ return (function(pid){
         after_count = before_count
         success_toast = False
         last_body = ""
-        while time.time() < end:
-            time.sleep(3)
-            new_ids = _material_ids(tab) - before_ids
+        # 成功 toast（“添加成功”）只显示约 2 秒，必须立刻高频轮询，不能先睡 3 秒；
+        # 平台按“投放状态：投放中”过滤时，新增审核中素材不会改变列表数量/不显示在列表里，
+        # 所以 toast 是可靠成功信号，不能只看列表数量而未捕获 toast 就判失败。
+        _toast_end = time.time() + 12.0
+        while time.time() < _toast_end:
             try:
                 _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
                 last_body = _ab
@@ -1201,10 +1226,26 @@ return (function(pid){
                     after_count = int(_m2.group(1))
                 if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
                     success_toast = True
+                    break
             except Exception:  # noqa: BLE001
                 pass
-            if new_ids or after_count > before_count or success_toast:
-                break
+            time.sleep(0.5)
+        if not success_toast:
+            while time.time() < end:
+                time.sleep(0.8)
+                new_ids = _material_ids(tab) - before_ids
+                try:
+                    _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                    last_body = _ab
+                    _m2 = re.search(r"共(\d+)个视频", _ab)
+                    if _m2:
+                        after_count = int(_m2.group(1))
+                    if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
+                        success_toast = True
+                except Exception:  # noqa: BLE001
+                    pass
+                if new_ids or after_count > before_count or success_toast:
+                    break
         material_id = sorted(new_ids)[-1] if new_ids else ""
         name_seen = False
         if not new_ids and after_count <= before_count and not success_toast:
@@ -1472,13 +1513,32 @@ return (function(pid){
             tab.set.upload_files([str(p) for _, p, _, _ in to_upload])
         except Exception as e:  # noqa: BLE001
             return _err_rest("failed", f"设置批量上传文件失败：{str(e).splitlines()[0][:160]}")
+        clicked_upload = False
+        click_err = ""
         try:
             upload_el = tab.ele('text:点击上传', timeout=5)
             if not upload_el:
                 return _err_rest("failed", "未找到『点击上传』")
-            upload_el.click()
+            pos_up = _visible_text_center(tab, "点击上传")
+            if pos_up:
+                try:
+                    tab.actions.move_to(pos_up)
+                    tab.actions.click()
+                    clicked_upload = True
+                except Exception as e:  # noqa: BLE001
+                    click_err = type(e).__name__
+            if not clicked_upload:
+                try:
+                    upload_el.click()
+                    clicked_upload = True
+                except Exception as e:  # noqa: BLE001
+                    click_err = type(e).__name__
+            if not clicked_upload:
+                clicked_upload = _click_exact_text_js(tab, "点击上传")
         except Exception as e:  # noqa: BLE001
             return _err_rest("failed", f"点击上传失败：{str(e).splitlines()[0][:160]}")
+        if not clicked_upload:
+            return _err_rest("failed", f"点击上传失败：{click_err or '点击未生效'}")
 
         names = [p.name for _, p, _, _ in to_upload]
         vids = [vid for _, _, vid, _ in to_upload]
@@ -1550,9 +1610,9 @@ return (function(pid){
         after_count = before_count
         success_toast = False
         last_body = ""
-        while time.time() < end:
-            time.sleep(3)
-            new_ids = _material_ids(tab) - before_ids
+        # 成功 toast（“添加成功”）仅约 2 秒，立即高频轮询；列表可能因“投放状态：投放中”过滤不刷新
+        _toast_end = time.time() + 12.0
+        while time.time() < _toast_end:
             try:
                 _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
                 last_body = _ab
@@ -1561,10 +1621,26 @@ return (function(pid){
                     after_count = int(m2.group(1))
                 if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
                     success_toast = True
+                    break
             except Exception:
                 pass
-            if new_ids or after_count > before_count or success_toast:
-                break
+            time.sleep(0.5)
+        if not success_toast:
+            while time.time() < end:
+                time.sleep(0.8)
+                new_ids = _material_ids(tab) - before_ids
+                try:
+                    _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                    last_body = _ab
+                    m2 = re.search(r"共(\d+)个视频", _ab)
+                    if m2:
+                        after_count = int(m2.group(1))
+                    if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
+                        success_toast = True
+                except Exception:
+                    pass
+                if new_ids or after_count > before_count or success_toast:
+                    break
         name_seen = False
         if not new_ids and after_count <= before_count and not success_toast:
             try:
