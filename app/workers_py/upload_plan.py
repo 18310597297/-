@@ -2094,6 +2094,57 @@ def _ensure_target_advertiser(tab, advertiser_id: str, url: str) -> dict:
                         f"{'未能点选目标子账号' if not picked else '二次校验仍不一致'}）")}
 
 
+def _body_material_info_failed(body: str) -> bool:
+    """平台上传失败提示：上传失败（获取素材信息失败），请重新上传。"""
+    return "获取素材信息失败" in str(body or "")
+
+
+_BATCH_MATERIAL_FAIL_ROWS_JS = """
+return (function(){
+  var out=[];
+  var all=Array.from(document.querySelectorAll('*'));
+  for(var i=0;i<all.length;i++){
+    var e=all[i];
+    if(e.children.length!==0) continue;
+    var t=(e.textContent||'').trim();
+    if(!t || t.indexOf('获取素材信息失败')<0) continue;
+    var row=e;
+    var best=e;
+    for(var j=0;j<9 && row;j++){
+      var rt=(row.innerText||'');
+      var cnt=(rt.match(/\\.mp4/g)||[]).length;
+      if(cnt>=1){
+        best=row;
+        if(cnt===1) break;
+      }
+      row=row.parentElement;
+    }
+    var txt=((best&&best.innerText)||t).replace(/\\s+/g,' ');
+    if(txt && out.indexOf(txt)<0) out.push(txt.slice(0,400));
+  }
+  return out;
+})()
+"""
+
+
+def _batch_material_fail_rows(tab) -> list:
+    """返回当前上传列表里提示「获取素材信息失败」的行文本。"""
+    try:
+        rows = tab.run_js(_BATCH_MATERIAL_FAIL_ROWS_JS, timeout=8) or []
+    except Exception:  # noqa: BLE001
+        rows = []
+    return [str(x) for x in rows if str(x).strip()]
+
+
+def _batch_material_fail_names(tab, names: list) -> set:
+    """从「获取素材信息失败」行文本中解析出失败文件名；无法定位时按整批处理。"""
+    rows = _batch_material_fail_rows(tab)
+    hit = {nm for nm in names if any(nm in row for row in rows)}
+    if rows and not hit:
+        hit = set(names)
+    return hit
+
+
 def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str,
                       tab=None, task_id: str = "") -> dict:
     """上传一个视频到指定计划素材。返回 {status, ad_id, video_id, message}。
@@ -2283,33 +2334,57 @@ return (function(pid){
         #    平台会对不合规素材直接拒绝（例如「素材尺寸（宽度）不符合规范」）：
         #    罗盘下载的是 540×960 转码版，千川要求竖版 ≥720×1280，必须显式区分，
         #    否则会被误报成“未出现/未勾选”。
-        end = time.time() + UPLOAD_WAIT
+        #    平台提示「上传失败（获取素材信息失败），请重新上传」：先重新上传一次；
+        #    仍是同样错误则直接点抽屉「确定」继续（随后弹出的确认弹窗再点一次「确定」）。
         seen = False
         reject_msg = ""
-        while time.time() < end:
-            try:
-                body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
-            except Exception:
-                body = ""
-            if _body_auth_expired(body):
-                _auth_expired_popup(tab)
-                return _auth_expired_result(plan_id, vid_id)
-            if name in body and ("已选择 1/" in body or "上传成功" in body):
-                seen = True
-                break
-            # 只匹配错误文案本身；抽屉里的静态说明含“分辨率/素材尺寸”，不能作为判据
-            for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
-                if kw in body:
-                    reject_msg = kw
+        material_info_fail = False
+        material_retried = False
+        while True:
+            end = time.time() + UPLOAD_WAIT
+            while time.time() < end:
+                try:
+                    body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                except Exception:
+                    body = ""
+                if _body_auth_expired(body):
+                    _auth_expired_popup(tab)
+                    return _auth_expired_result(plan_id, vid_id)
+                if _body_material_info_failed(body):
+                    material_info_fail = True
                     break
-            if reject_msg:
-                break
-            time.sleep(2)
+                if name in body and ("已选择 1/" in body or "上传成功" in body):
+                    seen = True
+                    break
+                # 只匹配错误文案本身；抽屉里的静态说明含“分辨率/素材尺寸”，不能作为判据
+                for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
+                    if kw in body:
+                        reject_msg = kw
+                        break
+                if reject_msg:
+                    break
+                time.sleep(2)
+            if material_info_fail and not material_retried:
+                material_retried = True
+                _LOG.warning(
+                    "[单条上传] 平台提示获取素材信息失败，重新上传 task=%s adv=%s ad=%s file=%s",
+                    task_id, advertiser_id, plan_id, name)
+                re_ok, re_err = _click_upload_entry(tab, [str(path)])
+                if re_ok:
+                    material_info_fail = False
+                    reject_msg = ""
+                    continue
+                _LOG.warning("[单条上传] 重新上传触发失败：%s", re_err or "未知错误")
+            break
         if reject_msg:
             return {"status": "rejected_spec", "ad_id": str(plan_id),
                     "video_id": vid_id, "material_id": None,
                     "message": f"平台拒绝该素材（{reject_msg}）：{name}，需改用符合千川规格的原片"}
-        if not seen:
+        if material_info_fail:
+            _LOG.warning(
+                "[单条上传] 重试仍获取素材信息失败，按【确定】继续 task=%s adv=%s ad=%s file=%s",
+                task_id, advertiser_id, plan_id, name)
+        if not seen and not material_info_fail:
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": "上传后文件未出现在文件列表或未完成勾选"}
         # 平台通常会自动勾选，但新版页面可能停在「已选择 0/N」；
@@ -2338,8 +2413,12 @@ return (function(pid){
             if confirm_btn is None:
                 time.sleep(1.0)
         if not confirm_btn:
-            return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                    "message": "『确定』按钮不可用（可能文件未勾选）"}
+            return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
+                    "material_id": None,
+                    "message": ("上传失败（获取素材信息失败）：已重新上传仍失败，"
+                                "且『确定』按钮不可用（可能文件未勾选），等待重试")
+                    if material_info_fail else
+                    "『确定』按钮不可用（可能文件未勾选）"}
         try:
             confirm_btn.click()
         except Exception as e:  # noqa: BLE001
@@ -2408,7 +2487,8 @@ return (function(pid){
                     name_seen = bool(name in _rb or vid_id in _rb)
             except Exception:  # noqa: BLE001
                 pass
-        if not new_ids and after_count <= before_count and not success_toast and not name_seen:
+        if (not new_ids and after_count <= before_count and not name_seen
+                and (not success_toast or material_info_fail)):
             # 保存页面快照，便于定位是“没提交”还是“提交了但列表未刷新”
             try:
                 from app import config
@@ -2422,9 +2502,13 @@ return (function(pid){
                 )
             except Exception:  # noqa: BLE001
                 pass
+            fail_msg = "点击确认后素材未出现在计划素材列表（已保存 upload_debug 快照）"
+            if material_info_fail:
+                fail_msg = ("上传失败（获取素材信息失败）：已重新上传仍失败，已点【确定】并确认，"
+                            "素材未出现在计划素材列表，等待重试")
             return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
                     "material_id": None,
-                    "message": "点击确认后素材未出现在计划素材列表（已保存 upload_debug 快照）"}
+                    "message": fail_msg}
         if new_ids or after_count > before_count:
             msg = f"已添加到计划素材：{name}（素材ID {material_id or '未读取到'}，总数 {before_count}→{after_count}）"
         elif name_seen:
@@ -2754,69 +2838,105 @@ return (function(pid){
         need = len(to_upload)
         # 按文件数放宽等待时间，避免大文件批量上传还在进行时被误判失败
         wait_secs = max(UPLOAD_WAIT, UPLOAD_WAIT_PER_FILE * need)
-        end = time.time() + wait_secs
         seen = False
         reject_msg = ""
         reject_rows: list = []
         last_body = ""
+        material_fail_names: set = set()
+        material_fail_final = False
+        material_retried = False
         _LOG.info("[批量上传等待] task=%s adv=%s ad=%s need=%d wait=%.0fs names=%s",
                   task_id, advertiser_id, plan_id, need, wait_secs,
                   ",".join(names)[:400])
-        while time.time() < end:
-            try:
-                body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
-                last_body = body
-            except Exception:
-                body = ""
-            if _body_auth_expired(body):
-                _auth_expired_popup(tab)
-                return _err_rest("skipped_already_present", _AUTH_EXPIRED_SKIP_MSG)
-            if "最多同时可选" in body:
-                # 平台一次最多同时选 10 个文件：点取消关闭提示并明确报错，避免空等超时
+        while True:
+            end = time.time() + wait_secs
+            material_hit = False
+            seen = False
+            reject_msg = ""
+            while time.time() < end:
                 try:
-                    for b in tab.eles('tag:button'):
-                        if (b.text or "").strip() in ("取消", "我知道了"):
-                            b.click()
-                            break
-                except Exception:  # noqa: BLE001
-                    pass
-                return _err_rest(
-                    "failed",
-                    "平台提示一次最多同时选 10 个文件，当前批次超出限制，请关闭提示后点「补跑回传」重试")
-            all_listed = all((nm in body or vid in body) for nm, vid in zip(names, vids))
-            if all_listed:
-                sel = 0
-                msel = re.search(r"已选择\s*(\d+)\s*/", body)
-                if msel:
-                    sel = int(msel.group(1))
-                if sel < need:
-                    try:
-                        tab.run_js(_BATCH_SELECT_JS % json.dumps(names, ensure_ascii=False), timeout=8)
-                    except Exception:
-                        pass
-                    time.sleep(1.5)
-                    try:
-                        body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
-                    except Exception:
-                        pass
-                    msel = re.search(r"已选择\s*(\d+)\s*/", body)
-                    sel = int(msel.group(1)) if msel else sel
-                if sel >= need or "上传成功" in body or (need == 1 and "已选择 1/" in body):
-                    seen = True
+                    body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                    last_body = body
+                except Exception:
+                    body = ""
+                if _body_auth_expired(body):
+                    _auth_expired_popup(tab)
+                    return _err_rest("skipped_already_present", _AUTH_EXPIRED_SKIP_MSG)
+                if _body_material_info_failed(body):
+                    material_hit = True
+                    hit_names = _batch_material_fail_names(tab, names)
+                    material_fail_names = hit_names or set(names)
                     break
+                if "最多同时可选" in body:
+                    # 平台一次最多同时选 10 个文件：点取消关闭提示并明确报错，避免空等超时
+                    try:
+                        for b in tab.eles('tag:button'):
+                            if (b.text or "").strip() in ("取消", "我知道了"):
+                                b.click()
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return _err_rest(
+                        "failed",
+                        "平台提示一次最多同时选 10 个文件，当前批次超出限制，请关闭提示后点「补跑回传」重试")
+                all_listed = all((nm in body or vid in body) for nm, vid in zip(names, vids))
+                if all_listed:
+                    sel = 0
+                    msel = re.search(r"已选择\s*(\d+)\s*/", body)
+                    if msel:
+                        sel = int(msel.group(1))
+                    if sel < need:
+                        try:
+                            tab.run_js(_BATCH_SELECT_JS % json.dumps(names, ensure_ascii=False), timeout=8)
+                        except Exception:
+                            pass
+                        time.sleep(1.5)
+                        try:
+                            body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                        except Exception:
+                            pass
+                        msel = re.search(r"已选择\s*(\d+)\s*/", body)
+                        sel = int(msel.group(1)) if msel else sel
+                    if sel >= need or "上传成功" in body or (need == 1 and "已选择 1/" in body):
+                        seen = True
+                        break
+                    for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
+                        if kw in body:
+                            reject_msg = kw
+                            break
+                    if reject_msg:
+                        break
                 for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
                     if kw in body:
                         reject_msg = kw
                         break
                 if reject_msg:
                     break
-            for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
-                if kw in body:
-                    reject_msg = kw
-                    break
-            if reject_msg:
-                break
-            time.sleep(2)
+                time.sleep(2)
+            if material_hit and not material_retried:
+                material_retried = True
+                retry_paths = [str(p) for _, p, vid, _ in to_upload
+                               if p.name in material_fail_names or vid in material_fail_names]
+                if not retry_paths:
+                    retry_paths = [str(p) for _, p, _, _ in to_upload]
+                _LOG.warning(
+                    "[批量上传] 平台提示获取素材信息失败，重新上传 task=%s adv=%s ad=%s "
+                    "failed=%s all=%s",
+                    task_id, advertiser_id, plan_id,
+                    ",".join(sorted(material_fail_names))[:300], ",".join(names)[:400])
+                re_ok, re_err = _click_upload_entry(tab, retry_paths)
+                if re_ok:
+                    material_fail_names = set()
+                    reject_rows = []
+                    continue
+                _LOG.warning("[批量上传] 重新上传触发失败：%s", re_err or "未知错误")
+            if material_hit:
+                material_fail_final = True
+                _LOG.warning(
+                    "[批量上传] 重试仍获取素材信息失败，按【确定】继续 task=%s adv=%s ad=%s failed=%s",
+                    task_id, advertiser_id, plan_id,
+                    ",".join(sorted(material_fail_names))[:300])
+            break
         if reject_msg:
             # 只标记真正被平台拒绝的文件；同批其它文件重新走上传，不能整批判死
             reject_rows = _batch_reject_rows(tab)
@@ -2871,7 +2991,7 @@ return (function(pid){
                     "status": "failed", "ad_id": str(plan_id), "video_id": vid,
                     "material_id": None, "message": f"平台拒绝素材（{reject_msg}）：{p.name}"})
             return out
-        if not seen:
+        if not seen and not material_fail_final:
             _LOG.warning(
                 "[批量上传等待超时/未完成勾选] task=%s adv=%s ad=%s need=%d wait=%.0fs "
                 "last_body=%s",
@@ -2889,6 +3009,10 @@ return (function(pid){
             except Exception:
                 pass
         if not confirm_btn:
+            if material_fail_final:
+                return _err_rest(
+                    "failed",
+                    "上传失败（获取素材信息失败）：已重新上传仍失败，且『确定』按钮不可用，等待重试")
             return _err_rest("failed", "『确定』按钮不可用（可能文件未勾选）")
         try:
             confirm_btn.click()
@@ -2961,7 +3085,20 @@ return (function(pid){
                         after_count = int(m4.group(1))
             except Exception:  # noqa: BLE001
                 material_body = ""
-        if not new_ids and after_count <= before_count and not success_toast and not name_seen:
+        if material_fail_final and not material_body:
+            # 获取素材信息失败的点确定继续后，回素材列表核对哪些文件真正入库
+            try:
+                if _click_plan_material(tab, plan_id):
+                    time.sleep(4)
+                    material_body = tab.run_js(
+                        "return document.body?document.body.innerText:''", timeout=8) or ""
+                    m4 = re.search(r"共(\d+)个视频", material_body)
+                    if m4:
+                        after_count = int(m4.group(1))
+            except Exception:  # noqa: BLE001
+                material_body = ""
+        if (not new_ids and after_count <= before_count and not success_toast
+                and not name_seen and not material_fail_final):
             try:
                 from app import config
                 dbg = config.DATA_DIR / f"upload_debug_{plan_id}_{int(time.time())}.txt"
@@ -2978,18 +3115,37 @@ return (function(pid){
         material_id = sorted(new_ids)[-1] if new_ids else ""
         added = max(0, after_count - before_count)
         missing_set = set()
+        material_failed_idx: set = set()
+        if material_fail_final:
+            for idx, p, vid, note in to_upload:
+                if p.name not in material_fail_names and vid not in material_fail_names:
+                    continue
+                if material_body and (p.name in material_body or vid in material_body):
+                    continue
+                material_failed_idx.add(idx)
         if material_body and added < need:
             for idx, p, vid, note in to_upload:
+                if idx in material_failed_idx:
+                    continue
                 if not (p.name in material_body or vid in material_body):
                     missing_set.add(idx)
         _LOG.info(
             "[批量上传结果汇总] task=%s adv=%s ad=%s need=%d before=%s after=%s added=%d "
-            "new_ids=%d success_toast=%s name_seen=%s material_id=%s missing=%s",
+            "new_ids=%d success_toast=%s name_seen=%s material_id=%s missing=%s material_failed=%s",
             task_id, advertiser_id, plan_id, need, before_count, after_count, added,
             len(new_ids), success_toast, name_seen, material_id,
             ",".join(p.name for idx, p, vid, note in to_upload if idx in missing_set)[:400],
+            ",".join(p.name for idx, p, vid, note in to_upload if idx in material_failed_idx)[:400],
         )
         for idx, p, vid, note in to_upload:
+            if idx in material_failed_idx:
+                out[idx] = {
+                    "status": "failed", "ad_id": str(plan_id), "video_id": vid,
+                    "material_id": None,
+                    "message": ("上传失败（获取素材信息失败）：已重新上传仍失败，"
+                                "已点【确定】并确认，该视频未进入计划素材列表，等待重试"),
+                }
+                continue
             if idx in missing_set:
                 out[idx] = {
                     "status": "failed", "ad_id": str(plan_id), "video_id": vid,

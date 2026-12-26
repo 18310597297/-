@@ -377,6 +377,48 @@ def _persist_corrupt_source(task_id: str, pid: str, adv: str, adv_name: str,
         pass
 
 
+def _open_temp_douyin_tab(session, ref_tab=None):
+    """新建一个专用于打开抖音视频页的临时标签（用完即关闭）。
+
+    必须建在当前下载通道标签所属的 browserContext 内，绝不复用/占用回传账号
+    正在使用的 Chrome 标签，避免打开抖音页面影响回传并发；无法确定上下文时返回 None。
+    """
+    page_obj = getattr(session, "page", None)
+    ref = ref_tab if ref_tab is not None else getattr(session, "tab", None)
+    ref_tid = str(getattr(ref, "tab_id", "") or "")
+    if page_obj is not None:
+        try:
+            if ref_tid:
+                infos = (page_obj.run_cdp("Target.getTargets") or {}).get("targetInfos") or []
+                ctx_id = ""
+                for tinfo in infos:
+                    if str(tinfo.get("targetId") or "") == ref_tid:
+                        ctx_id = str(tinfo.get("browserContextId") or "")
+                        break
+                if not ctx_id:
+                    return None
+                created = page_obj.run_cdp(
+                    "Target.createTarget", url="about:blank",
+                    browserContextId=ctx_id) or {}
+                new_tid = str((created or {}).get("targetId") or "")
+                if new_tid:
+                    tab_obj = page_obj.get_tab(new_tid)
+                    if tab_obj is not None:
+                        return tab_obj
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+    opener = getattr(session, "new_tab", None)
+    if not callable(opener):
+        opener = getattr(page_obj, "new_tab", None)
+    if not callable(opener):
+        return None
+    try:
+        return opener()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
     """AIGC/无直链视频兜底：用 video_id 打开抖音视频页，抓 performance 里的音视频分轨合并 MP4。
 
@@ -384,22 +426,16 @@ def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
     页面通过 MSE 拉取 douyinvod 的 media-video / media-audio 分轨，这里读取两条签名地址，
     分别下载后用 ffmpeg 合成标准 MP4（兼容预览与千川上传）。
 
-    tab 传入时复用调用方的抖音标签页（下载任务级复用，结束由调用方关闭）；
-    未传入时自行新建并在结束关闭。非 HEVC 且可无损合并时优先 `-c copy`，失败回退 H.264/AAC 转码。
+    tab 传入时仅作为下载通道标签（用来定位所属 browserContext）；内部每次新建独立临时标签，
+    用完立即关闭，不常驻也不占用回传账号的标签。
+    非 HEVC 且可无损合并时优先 `-c copy`，失败回退 H.264/AAC 转码。
     """
     vid = str(video_id or "").strip()
     if not vid:
         raise RuntimeError("缺少 video_id，无法从抖音兜底")
-    own_tab = None
-    tmp_tab = tab
+    tmp_tab = _open_temp_douyin_tab(session, ref_tab=tab)
     if tmp_tab is None:
-        opener = getattr(session, "new_tab", None)
-        if not callable(opener):
-            opener = getattr(getattr(session, "page", None), "new_tab", None)
-        if not callable(opener):
-            raise RuntimeError("当前会话不支持打开抖音页面")
-        tmp_tab = opener()
-        own_tab = tmp_tab
+        raise RuntimeError("无法在下载通道上下文创建临时抖音标签（已取消打开抖音页面）")
     vtmp, atmp, mtmp = dest + ".v.mp4", dest + ".a.mp4", dest + ".merge.mp4"
     try:
         try:
@@ -560,9 +596,9 @@ def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
         return os.path.getsize(dest)
     finally:
         try:
-            if own_tab is not None:
-                own_tab.close()
-        except Exception:
+            if tmp_tab is not None:
+                tmp_tab.close()
+        except Exception:  # noqa: BLE001
             pass
         for p in (vtmp, atmp, mtmp):
             try:
@@ -750,67 +786,6 @@ def download_videos(
 
     _stop_on_exhausted = bool(stop_on_preview_exhausted)
     _used_names: dict[str, set[str]] = {}
-
-    # 抖音兜底标签任务级复用：首个 AIGC 视频才新建，后续视频复用同一标签，
-    # 任务结束/异常时统一关闭，避免每个视频都开关标签造成耗时。
-    _aigc_tab_box: dict = {"tab": None}
-
-    def get_aigc_tab():
-        """取得（必要时新建）任务级复用的抖音兜底标签；不支持时返回 None。
-
-        多账号并行下载时，抖音兜底标签必须建在**当前通道标签所属 profile 的
-        browserContext** 里，否则会落到前台默认 profile（可能是未登录抖音的
-        账号），页面出现登录墙导致 AIGC 兜底失败。
-        """
-        cur = _aigc_tab_box.get("tab")
-        if cur is not None:
-            try:
-                if not getattr(cur, "closed", False):
-                    return cur
-            except Exception:  # noqa: BLE001
-                pass
-        tab_new = None
-        if tab is not None:
-            try:
-                page_obj = session.page
-                ref_tid = str(getattr(tab, "tab_id", "") or "")
-                ctx_id = ""
-                if ref_tid:
-                    infos = (page_obj.run_cdp("Target.getTargets") or {}).get("targetInfos") or []
-                    for tinfo in infos:
-                        if str(tinfo.get("targetId") or "") == ref_tid:
-                            ctx_id = str(tinfo.get("browserContextId") or "")
-                            break
-                if ctx_id:
-                    created = page_obj.run_cdp(
-                        "Target.createTarget", url="about:blank",
-                        browserContextId=ctx_id) or {}
-                    new_tid = str((created or {}).get("targetId") or "")
-                    if new_tid:
-                        tab_new = page_obj.get_tab(new_tid)
-            except Exception:  # noqa: BLE001
-                tab_new = None
-        if tab_new is None:
-            opener = getattr(session, "new_tab", None)
-            if not callable(opener):
-                opener = getattr(getattr(session, "page", None), "new_tab", None)
-            if not callable(opener):
-                return None
-            try:
-                tab_new = opener()
-            except Exception:  # noqa: BLE001
-                return None
-        _aigc_tab_box["tab"] = tab_new
-        return tab_new
-
-    def close_aigc_tab() -> None:
-        tab_old = _aigc_tab_box.get("tab")
-        _aigc_tab_box["tab"] = None
-        if tab_old is not None:
-            try:
-                tab_old.close()
-            except Exception:  # noqa: BLE001
-                pass
 
     def dest_for(pid: str, vid: str) -> str:
         """给候选视频分配唯一文件名，避免同名 video_id/重复行互相覆盖。
@@ -1222,7 +1197,7 @@ def download_videos(
                          advertiser_id=adv, video_id=_vid_u, file=file, status="downloading",
                          message=f"play_url={conv_url[:24]!r}，改从抖音页面获取音视频分轨")
                     try:
-                        size = _aigc_from_douyin(session, _vid_u, file, tab=get_aigc_tab())
+                        size = _aigc_from_douyin(session, _vid_u, file, tab=tab)
                         state["downloaded"] += 1
                         state["bytes"] += size
                         rec["videos"].append({
@@ -1465,16 +1440,8 @@ def download_videos(
             # 诊断：记录实际请求参数，便于核对类目是否为 服饰内衣/服装/全部、搜索词是否为商品ID。
             rec["request_query"] = (data or {}).get("request_query") or {}
 
-            if st not in (0, None):
-                rec["status"] = "failed"
-                rec["message"] = f"短视频榜返回 st={st} msg={msg}；"
-                merge_closure(rec, pid, expected)
-                emit(phase="product", index=idx, total=total, product_id=pid,
-                     advertiser_id=adv, file="", status="failed")
-                return rec
-
             if not videos:
-                # 已按顺序检查主类目与兜底类目仍无结果：直接标记跳过，不再换账号重试
+                # 按商品ID搜索没有搜出数据：直接跳过（不再按失败处理/换账号重试）
                 rec["status"] = "no_data"
                 _checked_text = "、".join(_searched) if _searched else _main_label
                 rec["message"] = (
@@ -1483,6 +1450,14 @@ def download_videos(
                 merge_closure(rec, pid, expected)
                 emit(phase="product", index=idx, total=total, product_id=pid,
                      advertiser_id=adv, file="", status="no_data", found=0)
+                return rec
+
+            if st not in (0, None):
+                rec["status"] = "failed"
+                rec["message"] = f"短视频榜返回 st={st} msg={msg}；"
+                merge_closure(rec, pid, expected)
+                emit(phase="product", index=idx, total=total, product_id=pid,
+                     advertiser_id=adv, file="", status="failed")
                 return rec
             if truncated:
                 rec["message"] += "榜单返回 %d 条（标注总数 %s）；" % (len(videos), expected)
@@ -1571,41 +1546,38 @@ def download_videos(
         raise
     _main_label = "/".join(_main_parts)
 
-    try:
-        for idx, t in enumerate(targets, 1):
-            pid = str(t.get("product_id") or "")
-            adv = str(t.get("advertiser_id") or "")
-            if state["exhausted"] and _stop_on_exhausted:
-                state["unprocessed"].append(pid)
-                results.append(
-                    {"product_id": pid, "advertiser_id": adv,
-                     "advertiser_name": str(t.get("advertiser_name") or ""),
-                     "status": "skipped",
-                     "message": "视频地址额度已用尽，未处理", "videos": []}
-                )
-                emit(phase="product", index=idx, total=total, product_id=pid,
-                     advertiser_id=adv, file="", status="skipped")
-                continue
-            try:
-                res_item = process_rank_product(t, idx, total)
-                results.append(res_item)
-                # 每个商品处理完立即回调，外层可增量入库，前端无需等整轮结束才能看到视频
-                if result_cb is not None:
-                    try:
-                        result_cb(res_item)
-                    except Exception:  # noqa: BLE001
-                        pass
-            except NotLoggedIn:
-                raise  # 致命：登录失效，中止并让调用方处理
+    for idx, t in enumerate(targets, 1):
+        pid = str(t.get("product_id") or "")
+        adv = str(t.get("advertiser_id") or "")
+        if state["exhausted"] and _stop_on_exhausted:
+            state["unprocessed"].append(pid)
+            results.append(
+                {"product_id": pid, "advertiser_id": adv,
+                 "advertiser_name": str(t.get("advertiser_name") or ""),
+                 "status": "skipped",
+                 "message": "视频地址额度已用尽，未处理", "videos": []}
+            )
+            emit(phase="product", index=idx, total=total, product_id=pid,
+                 advertiser_id=adv, file="", status="skipped")
+            continue
+        try:
+            res_item = process_rank_product(t, idx, total)
+            results.append(res_item)
+            # 每个商品处理完立即回调，外层可增量入库，前端无需等整轮结束才能看到视频
+            if result_cb is not None:
+                try:
+                    result_cb(res_item)
+                except Exception:  # noqa: BLE001
+                    pass
+        except NotLoggedIn:
+            raise  # 致命：登录失效，中止并让调用方处理
 
-        # 保持输入顺序（结果按遍历顺序追加，天然有序；此处显式排序以防未来变更）。
-        # 同一商品可能在多个子账号下各有一条，排序键必须带上子账号，否则会互相错位。
-        order = {(str(t.get("advertiser_id") or ""), str(t.get("product_id") or "")): i
-                 for i, t in enumerate(targets)}
-        results.sort(key=lambda r: order.get(
-            (str(r.get("advertiser_id") or ""), str(r.get("product_id") or "")), 0))
-    finally:
-        close_aigc_tab()
+    # 保持输入顺序（结果按遍历顺序追加，天然有序；此处显式排序以防未来变更）。
+    # 同一商品可能在多个子账号下各有一条，排序键必须带上子账号，否则会互相错位。
+    order = {(str(t.get("advertiser_id") or ""), str(t.get("product_id") or "")): i
+             for i, t in enumerate(targets)}
+    results.sort(key=lambda r: order.get(
+        (str(r.get("advertiser_id") or ""), str(r.get("product_id") or "")), 0))
 
     # 每目标的「本轮」下载闭环状态（main 会按 videos 表跨账号累计后再覆盖）
     for r in results:
