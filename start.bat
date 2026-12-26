@@ -134,8 +134,7 @@ set "RC=%ERRORLEVEL%"
 
 echo.
 if "%RC%"=="0" (
-  echo [done] Backend/frontend are running in background.
-  echo        Closing this window will NOT stop them.
+  echo [done] Services stopped.
 ) else (
   echo [done] Startup script exited with code %RC%. See log above.
 )
@@ -1196,72 +1195,55 @@ def _stop_port(port: int, label: str, pid_file: Path = None) -> bool:
     return True
 
 
-def _powershell_exe() -> str:
-    ps = shutil.which("powershell") or shutil.which("powershell.exe")
-    if ps:
-        return ps
-    cand = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
-                        "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-    return cand if os.path.exists(cand) else ""
+def _launch_child(cmd, cwd, log_path: Path, pid_path: Path) -> subprocess.Popen:
+    """作为当前启动终端的子进程启动服务（关闭启动终端时前后端一并终止）。
 
-
-def _launch_detached(cmd, cwd, log_path: Path, pid_path: Path) -> None:
-    """彻底脱离当前终端启动后台进程（WMI 创建，关闭终端/Launcher 后仍继续运行）。
-
-    直接 Popen(DETACHED_PROCESS) 在 Windows Terminal 等带 Kill-on-Close Job 的
-    终端里仍可能被一起结束；改由 WMI Win32_Process.Create 启动，父进程不属于
-    当前终端 Job，关闭终端不会停止后端/前端。失败时退回普通 DETACHED_PROCESS。
+    不脱离控制台、不新建进程组，服务进程与启动终端处于同一控制台/Job 中，
+    关闭窗口或按 Ctrl+C 时系统会连同服务进程一起终止。
     """
-    if os.name != "nt":
-        out = open(log_path, "ab")
-        subprocess.Popen(cmd, cwd=str(cwd), stdout=out, stderr=subprocess.STDOUT,
-                         stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
-        out.close()
-        return
-    import base64
-    ps = _powershell_exe()
-
-    def _q(s) -> str:
-        return "'" + str(s).replace("'", "''") + "'"
-
-    err_path = str(log_path) + ".err"
-    arg_line = " ".join('"' + str(c).replace('"', '\\"') + '"' for c in cmd[1:])
-    inner = (
-        "$ErrorActionPreference='Stop'; "
-        f"$p = Start-Process -FilePath {_q(cmd[0])} -ArgumentList {_q(arg_line)} "
-        f"-WorkingDirectory {_q(cwd)} -RedirectStandardOutput {_q(log_path)} "
-        f"-RedirectStandardError {_q(err_path)} -WindowStyle Hidden -PassThru; "
-        f"Set-Content -LiteralPath {_q(pid_path)} -Value $p.Id -Encoding Ascii"
+    out = open(log_path, "wb")
+    proc = subprocess.Popen(
+        cmd, cwd=str(cwd), stdout=out, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, close_fds=True,
     )
-    if ps:
-        inner_b64 = base64.b64encode(inner.encode("utf-16le")).decode("ascii")
-        wmi_cmd = (f'"{ps}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden '
-                   f'-EncodedCommand {inner_b64}')
-        outer = (
-            "$ErrorActionPreference='Stop'; "
-            "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
-            f"-Arguments @{{CommandLine={_q(wmi_cmd)}; CurrentDirectory={_q(cwd)}}}; "
-            "if ($r.ReturnValue -ne 0) { exit 1 }"
-        )
-        outer_b64 = base64.b64encode(outer.encode("utf-16le")).decode("ascii")
-        try:
-            cp = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass",
-                                 "-EncodedCommand", outer_b64],
-                                capture_output=True, text=True, timeout=25)
-            if cp.returncode == 0:
-                return
-        except Exception:
-            pass
-    # 回退：普通脱离进程组（至少不依赖 stdio，但可能受终端 Job 影响）
-    out = open(log_path, "ab")
-    subprocess.Popen(cmd, cwd=str(cwd), stdout=out, stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL,
-                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS,
-                     close_fds=True)
     out.close()
+    try:
+        pid_path.write_text(str(proc.pid), encoding="ascii")
+    except Exception:
+        pass
+    return proc
 
 
-def start_backend() -> None:
+def _hold_services(procs) -> None:
+    """前台驻留等待服务进程，直到启动终端被关闭或服务异常退出时统一终止。"""
+    try:
+        while True:
+            exited = [(name, p) for name, p in procs if p.poll() is not None]
+            if exited:
+                name, p = exited[0]
+                log(f"\n[中止] {name}进程已退出（退出码 {p.returncode}），正在终止其余服务…")
+                raise SystemExit(1)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        log("\n[停止] 收到 Ctrl+C，正在终止前后端服务…")
+    finally:
+        for _, p in procs:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+        for _, p in procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+
+def start_backend() -> subprocess.Popen:
     if port_in_use(PROBE_HOST, WEB_PORT):
         if service_alive(PROBE_HOST, WEB_PORT):
             _stop_port(WEB_PORT, "后端", ROOT / "logs" / "backend.pid")
@@ -1274,12 +1256,13 @@ def start_backend() -> None:
     logs.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-u", "-m", "uvicorn", "app.main:app",
            "--host", WEB_HOST, "--port", str(WEB_PORT), "--log-level", "warning"]
-    _launch_detached(cmd, ROOT, logs / "backend_auto.log", logs / "backend.pid")
+    proc = _launch_child(cmd, ROOT, logs / "backend_auto.log", logs / "backend.pid")
     if not wait_backend(timeout=40):
-        raise RuntimeError(f"后端启动超时，请查看 {logs / 'backend_auto.log'} 与 backend_auto.log.err")
+        raise RuntimeError(f"后端启动超时，请查看 {logs / 'backend_auto.log'}")
+    return proc
 
 
-def start_frontend() -> None:
+def start_frontend() -> subprocess.Popen:
     if port_in_use(FRONTEND_HOST, FRONTEND_PORT):
         _stop_port(FRONTEND_PORT, "前端", ROOT / "logs" / "frontend.pid")
     if port_in_use(FRONTEND_HOST, FRONTEND_PORT):
@@ -1300,9 +1283,10 @@ def start_frontend() -> None:
     logs = ROOT / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     cmd = [node, str(vite_js), "--host", FRONTEND_HOST, "--port", str(FRONTEND_PORT)]
-    _launch_detached(cmd, ROOT / "frontend", logs / "frontend_auto.log", logs / "frontend.pid")
+    proc = _launch_child(cmd, ROOT / "frontend", logs / "frontend_auto.log", logs / "frontend.pid")
     if not wait_port(FRONTEND_HOST, FRONTEND_PORT, timeout=40):
-        raise RuntimeError(f"前端启动超时，请查看 {logs / 'frontend_auto.log'} 与 frontend_auto.log.err")
+        raise RuntimeError(f"前端启动超时，请查看 {logs / 'frontend_auto.log'}")
+    return proc
 
 
 # ---------------------------------------------------------------------------
@@ -1373,11 +1357,20 @@ def main() -> int:
             return 1
         run_validation()
         push_if_needed(can_push, note)
-        start_backend()
-        start_frontend()
-        log("\n[完成] 服务已在后台就绪（关闭本启动窗口不会停止服务）：")
+        backend = start_backend()
+        try:
+            frontend = start_frontend()
+        except Exception:
+            try:
+                backend.terminate()
+                backend.wait(timeout=5)
+            except Exception:
+                pass
+            raise
+        log("\n[完成] 服务已就绪（与当前启动窗口绑定，关闭本窗口将同时终止前后端服务）：")
         log(f"       前端：{FRONTEND_URL}")
         log(f"       后端：{BACKEND_URL}")
+        _hold_services([("后端", backend), ("前端", frontend)])
         return 0
     except Exception as e:  # noqa: BLE001
         log("\n[中止] " + str(e))
