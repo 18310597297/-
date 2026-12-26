@@ -20,14 +20,12 @@ function mainAccountLabel(name) {
   if (!key) return ''
   const hit = (accounts.value || []).find((a) => accName(a) === key)
   if (!hit) return key
-  // 显示巨量千川内部的主账号：优先主体名称（组织），其次千川登录用户；
-  // 不能用「巨量」分类名或浏览器配置名代替。
-  const orgs = (hit.qianchuan_orgs || []).filter((o) => o && (o.org_name || o.ebpid))
-  const names = orgs.map((o) => String(o.org_name || o.ebpid))
-  if (names.length) return names.length <= 2 ? names.join('、') : `${names.slice(0, 2).join('、')} 等 ${names.length} 个主体`
-  if (hit.qianchuan_org_name) return String(hit.qianchuan_org_name)
-  if (String(hit.qianchuan_user || '').trim()) return String(hit.qianchuan_user).trim()
-  return hit.display_name || hit.account || key
+  // 具体执行取数/回传的那个巨量主账号：与顶部「巨量主账号」下拉选项保持一致
+  // （Chrome 配置展示名/账号 key），已登录千川时附上千川用户；不能用多个主体汇总代替账号本身。
+  const base = String(hit.display_name || hit.account || key)
+  const user = String(hit.qianchuan_user || '').trim()
+  if (user && user !== base) return `${base} · ${user}`
+  return base || key
 }
 function mainAccountTitle(name) {
   const key = String(name || '')
@@ -36,11 +34,11 @@ function mainAccountTitle(name) {
   if (!hit) return ''
   const parts = []
   if (hit.qianchuan_user) parts.push(`千川用户：${hit.qianchuan_user}`)
+  if (hit.display_name || hit.account) parts.push(`配置：${hit.display_name || hit.account}`)
   const orgs = (hit.qianchuan_orgs || []).filter((o) => o && (o.org_name || o.ebpid))
   if (orgs.length) {
-    parts.push(orgs.map((o) => `${o.org_name || ''}${o.ebpid ? `（${o.ebpid}）` : ''}${o.role ? ` ${o.role}` : ''}`).join('、'))
+    parts.push(`主体：${orgs.map((o) => `${o.org_name || ''}${o.ebpid ? `（${o.ebpid}）` : ''}${o.role ? ` ${o.role}` : ''}`).join('、')}`)
   }
-  if (hit.display_name || hit.account) parts.push(`配置项：${hit.display_name || hit.account}`)
   return parts.join(' · ')
 }
 
