@@ -383,8 +383,12 @@ function finalUploadState(u) {
   const bad = (Number(u?.failed) || 0) + (Number(u?.rejected_spec) || 0)
   const pend = (Number(u?.pending) || 0) + (Number(u?.planned) || 0)
   const missing = Number(u?.missing_videos) || 0
+  const ign = Number(u?.ignored) || 0
   const total = Number(u?.target_total || 0) || Number(u?.video_total) || 0
-  if (!total && !missing) return { code: 'empty', label: '未开始', cls: 'muted' }
+  if (!total && !missing) {
+    if (ign > 0) return { code: 'ignored', label: '已归档（无需回传）', cls: 'muted' }
+    return { code: 'empty', label: '未开始', cls: 'muted' }
+  }
   if (bad > 0) {
     return { code: 'failed', label: up + sk > 0 ? '部分完成，有失败' : '上传未完成', cls: 'danger' }
   }
@@ -393,6 +397,9 @@ function finalUploadState(u) {
   }
   if (missing > 0) {
     return { code: 'incomplete', label: `目标不完整（缺 ${missing} 个视频）`, cls: 'danger' }
+  }
+  if (ign > 0 && ign >= total && up + sk + bad === 0) {
+    return { code: 'ignored', label: '已归档（无需回传）', cls: 'muted' }
   }
   if (sk > 0 && up === 0) return { code: 'skipped', label: '全部跳过（未上传）', cls: 'info' }
   if (sk > 0) return { code: 'partial_skipped', label: '上传完成（部分跳过）', cls: 'info' }
@@ -403,9 +410,21 @@ function accountRowUpload(f, a, videos) {
   if (!a) {
     const u = f.upload || {}
     const issues = Array.isArray(u.issues) ? u.issues : []
+    let ignored = 0
+    const skipReasons = {}
+    for (const v of videos) {
+      const st = String(v.upload_status || '')
+      if (st === 'ignored') ignored += 1
+      else if (st === 'skipped_already_present' || st === 'skipped') {
+        const rk = skipReasonTitle(v.upload_message)
+        skipReasons[rk] = (skipReasons[rk] || 0) + 1
+      }
+    }
     const summary = {
       ...u,
-      target_total: Number(u.video_total) || 0,
+      target_total: Math.max(0, (Number(u.video_total) || 0) - ignored),
+      ignored,
+      skip_reasons: skipReasons,
       self_heal: issues.filter((it) => !it.issue_frozen).length,
       frozen: issues.filter((it) => it.issue_frozen).length,
     }
@@ -424,17 +443,26 @@ function accountRowUpload(f, a, videos) {
   let planned = 0
   let pending = 0
   let ignored = 0
+  const skipReasonCounts = {}
+  let skipReasonsFromTargets = null
   if (ts) {
     uploaded = Number(ts.uploaded) || 0
     skipped = Number(ts.skipped) || 0
     rejected = Number(ts.rejected_spec) || 0
     failed = Number(ts.failed) || 0
     pending = Number(ts.pending) || 0
+    if (ts.skip_reasons && typeof ts.skip_reasons === 'object') {
+      skipReasonsFromTargets = { ...ts.skip_reasons }
+    }
   } else {
     for (const v of videos) {
       const st = String(v.upload_status || '')
       if (st === 'uploaded' || st === 'verified') uploaded += 1
-      else if (st === 'skipped_already_present' || st === 'skipped') skipped += 1
+      else if (st === 'skipped_already_present' || st === 'skipped') {
+        skipped += 1
+        const rk = skipReasonTitle(v.upload_message)
+        skipReasonCounts[rk] = (skipReasonCounts[rk] || 0) + 1
+      }
       else if (st === 'rejected_spec') rejected += 1
       else if (st === 'failed') failed += 1
       else if (st === 'planned') planned += 1
@@ -443,7 +471,8 @@ function accountRowUpload(f, a, videos) {
     }
   }
   const n = videos.length
-  const targetTotal = ts ? Number(ts.total) || 0 : n
+  // 已归档（计划不可用被忽略）的视频不作为应传目标；无目标数据时按有效视频数计
+  const targetTotal = ts ? Number(ts.total) || 0 : Math.max(0, n - ignored)
   const bad = rejected + failed
   const settled = uploaded + skipped
   let status = 'waiting'
@@ -452,8 +481,9 @@ function accountRowUpload(f, a, videos) {
     else if (settled > 0) status = 'partial'
     else if (bad > 0) status = 'failed'
     else if (planned > 0) status = 'planned'
-    else if (ignored > 0 && ignored >= targetTotal) status = 'ignored'
     else status = 'pending'
+  } else if (ignored > 0) {
+    status = 'ignored'
   }
   const issueSelfHeal = issues.filter((it) => !it.issue_frozen).length
   const issueFrozen = issues.filter((it) => it.issue_frozen).length
@@ -461,7 +491,8 @@ function accountRowUpload(f, a, videos) {
   const frozen = ts && ts.frozen !== undefined ? Number(ts.frozen) || 0 : issueFrozen
   const summary = {
     status, video_total: n, target_total: targetTotal, uploaded, skipped,
-    rejected_spec: rejected, failed, planned, pending,
+    rejected_spec: rejected, failed, planned, pending, ignored,
+    skip_reasons: skipReasonsFromTargets || skipReasonCounts,
     self_heal: selfHeal, frozen,
     missing_videos: ts ? Number(ts.missing_videos) || 0 : 0,
     materials_count: f.upload?.materials_count || 0,
@@ -678,11 +709,15 @@ const stat = computed(() => {
   // 已下载视频（去重）：按 (商品ID, 视频ID) 统计，同商品多子账号复用只算一次；
   // 已回传/需要处理：按「主账号×子账号×商品」行的实际回传目标汇总，不做视频去重
   // （同一视频回传到不同子账号/不同计划分别计数，因此已回传条数可以大于去重下载视频数）。
-  const uniqueVideos = new Set()
+  let downloaded = 0
   for (const f of flows.value) {
+    const ids = new Set()
     for (const v of (Array.isArray(f.videos) ? f.videos : [])) {
-      uniqueVideos.add(`${f.product_id || ''}||${v.video_id || v.id || ''}`)
+      const k = v.video_id || v.id || ''
+      if (k) ids.add(String(k))
     }
+    // 有视频明细时按去重明细计；无明细但沿用同日已完成任务记录时按记录数计，保证与行内下载数一致
+    downloaded += ids.size || (Number(f.download?.video_count) || 0)
   }
   let uploadedOnly = 0
   let skipped = 0
@@ -701,8 +736,6 @@ const stat = computed(() => {
     frozen += Number(u.frozen) || 0
     pendingTargets += (Number(u.pending) || 0) + (Number(u.planned) || 0)
   }
-  const downloaded = uniqueVideos.size
-    || flows.value.reduce((s, f) => s + (Number(f.download?.video_count) || 0), 0)
   // 待回传统一按行内目标级统计汇总，避免与后端视频级 pending 视频数口径不一致，
   // 出现顶部/按钮显示待回传但列表各行待传为 0 的前后矛盾。
   const pendingCount = pendingTargets
@@ -736,10 +769,13 @@ function incompleteParts() {
   const f = Number(stat.value.failed) || 0
   const r = Number(stat.value.rejected) || 0
   const issues = f + r
+  const missing = Number(missingTargets.value) || 0
+  const needDeal = issues + missing
   const parts = []
   if (f > 0) parts.push(`失败 ${f}`)
   if (r > 0) parts.push(`规格不符 ${r}`)
   if (issues > 0) parts.push(`可自愈 ${stat.value.selfHeal}`, `待人工冻结 ${stat.value.frozen}`)
+  if (missing > 0) parts.push(`缺少回传目标视频 ${missing} 个`)
   const detail = parts.length ? `（${parts.join('，')}）` : ''
   const missingFiles = flows.value.reduce((n, f0) => n + (Array.isArray(f0.videos)
     ? f0.videos.filter((v) => !v.file_exists
@@ -748,15 +784,15 @@ function incompleteParts() {
   const missingTip = missingFiles > 0
     ? `；其中 ${missingFiles} 条本地视频文件缺失，请点「补跑下载」重新下载后再回传`
     : ''
-  return { p, issues, detail, missingTip }
+  return { p, issues, missing, needDeal, detail, missingTip }
 }
 function buildIncompleteMessage(prefix = '回传未全部完成', fallbackCount = 0) {
-  const { p, issues, detail, missingTip } = incompleteParts()
+  const { p, needDeal, detail, missingTip } = incompleteParts()
   let head = ''
-  if (p > 0 && issues > 0) head = `仍有 ${p} 条待回传，${issues} 条需要处理${detail}`
+  if (p > 0 && needDeal > 0) head = `仍有 ${p} 条待回传，${needDeal} 项需要处理${detail}`
   else if (p > 0) head = `仍有 ${p} 条待回传`
-  else if (issues > 0) head = `待回传已清空，仍有 ${issues} 条需要处理${detail}`
-  else head = `仍有 ${fallbackCount || (p + issues)} 条未完成`
+  else if (needDeal > 0) head = `待回传已清空，仍有 ${needDeal} 项需要处理${detail}`
+  else head = `仍有 ${fallbackCount || (p + needDeal)} 项未完成`
   return `${prefix}：${head}${missingTip}；可点「一键补跑」继续处理`
 }
 function completionMessage() {
@@ -764,8 +800,11 @@ function completionMessage() {
   const u = Number(stat.value.uploaded) || 0
   return d > 0 ? `全部流程完成：已下载 ${d} 个视频（去重），已回传 ${u} 条目标` : '全部流程完成'
 }
+const missingTargets = computed(() => resultRows.value.reduce(
+  (n, r) => n + (Number(r.upload?.missing_videos) || 0), 0))
 const liveIssueCount = computed(() => (Number(stat.value.pending) || 0)
-  + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0))
+  + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0)
+  + Number(missingTargets.value || 0))
 const pipelineBannerMessage = computed(() => {
   const m = String(pipeline.message || '')
   if (pipeline.running || !isIncompleteMessage(m)) return m
@@ -804,6 +843,7 @@ const FLOW_LABELS = {
   rejected_spec: '规格不符', downloaded: '已下载', downloaded_done: '已下载',
   unsupported: '不支持下载', content_invalid: '内容异常', download_failed: '下载失败',
   entity_failed: '换取地址失败', no_play_url: '未返回地址',
+  ignored: '已归档（无需回传）',
 }
 function flowLabel(s) {
   return FLOW_LABELS[String(s || '')] || String(s || '-')
@@ -855,6 +895,17 @@ function skipReasonText(list) {
     counts.set(k, (counts.get(k) || 0) + 1)
   }
   return [...counts.entries()].map(([k, n]) => `${k} ${n} 条`).join('、')
+}
+// 跳过原因按目标条数展示：与行内「跳过 N」同一口径（历史无目标数据时回退视频级）
+function uploadSkipInfo(u) {
+  const count = Number(u?.skipped) || 0
+  const reasons = u?.skip_reasons && typeof u.skip_reasons === 'object' ? u.skip_reasons : {}
+  const entries = Object.entries(reasons)
+    .map(([k, n]) => [k, Number(n) || 0])
+    .filter(([, n]) => n > 0)
+  const text = entries.map(([k, n]) => `${k} ${n} 条`).join('、')
+  const title = entries.map(([k, n]) => `${k}：${n} 条`).join('\n')
+  return { count, text: text || '计划不可用', title }
 }
 
 // 回传失败/异常的具体说明：优先展示后端返回的原因；原因缺失时给出可读提示
@@ -1361,7 +1412,8 @@ async function drainUploadQueue() {
     uploaded,
     skipped,
     pending: livePending,
-    unresolved: livePending + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0),
+    unresolved: livePending + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0)
+      + Number(missingTargets.value || 0),
   }
 }
 
@@ -1448,7 +1500,7 @@ async function rerunIssues() {
     const summary = String(r.summary || '')
     // 仅归档不可用计划时无需再跑回传；其余（自愈/解冻/恢复/缺视频/待回传）继续自动补跑
     const hasRetryWork = removed > 0 || reset > 0 || unfrozen > 0
-      || recovered > 0 || stat.value.pending > 0
+      || recovered > 0 || stat.value.pending > 0 || missingTargets.value > 0
     if (!hasRetryWork) {
       msg.value = summary || (dismissed > 0 ? `已自动归档不可用计划 ${dismissed} 项，无需补跑` : '没有需要补跑的异常项')
       if (liveIssueCount.value <= 0) {
@@ -1709,9 +1761,9 @@ onBeforeUnmount(() => {
           <button class="btn" @click="confirmUpload"><Icon name="upload" :size="15" />回传已下载的视频</button>
           <span class="small muted">仅回传当前任务已下载、尚未上传的视频</span>
         </div>
-        <div v-if="(stat.failed + stat.rejected + stat.pending) > 0 && !pipeline.running" class="row tight" style="margin-top: 8px">
+        <div v-if="(stat.failed + stat.rejected + stat.pending + missingTargets) > 0 && !pipeline.running" class="row tight" style="margin-top: 8px">
           <button class="btn primary" :disabled="rerunningIssues || pipeline.running" @click="rerunIssues">
-            <Icon name="refresh" :size="14" />{{ rerunningIssues ? '自动处理中…' : `一键补跑（待处理 ${stat.failed + stat.rejected + stat.pending}）` }}
+            <Icon name="refresh" :size="14" />{{ rerunningIssues ? '自动处理中…' : `一键补跑（待处理 ${stat.failed + stat.rejected + stat.pending + missingTargets}）` }}
           </button>
         </div>
       </div>
@@ -1756,10 +1808,12 @@ onBeforeUnmount(() => {
               <div class="simple-stat-value">{{ stat.uploaded }}</div>
               <div class="simple-stat-hint">按子账号×计划×视频实际计（真实上传 {{ stat.uploaded_only }} · 计划不可用跳过 {{ stat.skipped }}）</div>
             </div>
-            <div class="simple-stat" :class="{ warn: stat.pending > 0 }">
+            <div class="simple-stat" :class="{ warn: stat.pending + missingTargets > 0 }">
               <div class="simple-stat-label">待回传</div>
               <div class="simple-stat-value">{{ stat.pending }}</div>
-              <div class="simple-stat-hint">按商品见下方列表</div>
+              <div class="simple-stat-hint">
+                按商品见下方列表<template v-if="missingTargets > 0">（另有 {{ missingTargets }} 个视频缺少回传目标，需补跑）</template>
+              </div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.rejected + stat.failed > 0 }">
               <div class="simple-stat-label">需要处理</div>
@@ -1869,8 +1923,11 @@ onBeforeUnmount(() => {
                   · 失败 {{ (row.upload?.failed || 0) + (row.upload?.rejected_spec || 0) }}
                   · 待传 {{ (row.upload?.pending || 0) + (row.upload?.planned || 0) }}
                 </div>
-                <div class="cell-sub faint">
+                <div v-if="row.videos.length" class="cell-sub faint">
                   {{ row.account ? '该子账号' : '本商品' }}共 {{ row.videos.length }} 个视频（同商品多子账号复用同一组视频）
+                </div>
+                <div v-else-if="Number(row.download?.video_count || 0) > 0" class="cell-sub faint">
+                  视频明细未落库（下载记录 {{ row.download.video_count }} 个，沿用同日已完成任务）
                 </div>
                 <div
                   v-if="(row.upload?.target_total || 0) > row.videos.length && (row.fetch?.with_orders_plan_count || 0) > 1"
@@ -1881,19 +1938,22 @@ onBeforeUnmount(() => {
                 <div v-if="row.upload?.missing_videos > 0" class="cell-sub" style="color: var(--red)">
                   有 {{ row.upload.missing_videos }} 个视频未生成回传目标，请点「一键补跑」或「补跑回传」补齐
                 </div>
+                <div v-if="Number(row.upload?.ignored || 0) > 0" class="cell-sub faint">
+                  已归档 {{ row.upload.ignored }} 条（对应计划不可用/已删除，无需回传）
+                </div>
                 <div
-                  v-if="rowSkipped(row).length"
+                  v-if="uploadSkipInfo(row.upload).count > 0"
                   class="cell-sub"
                   style="color: var(--accent)"
-                  :title="rowSkipped(row).map((v) => v.upload_message).filter(Boolean).join('\\n')"
+                  :title="uploadSkipInfo(row.upload).title"
                 >
-                  已跳过 {{ rowSkipped(row).length }} 条：{{ skipReasonText(rowSkipped(row)) }}（按正常结束，不计失败）
+                  已跳过 {{ uploadSkipInfo(row.upload).count }} 条：{{ uploadSkipInfo(row.upload).text }}（按正常结束，不计失败）
                 </div>
                 <div v-if="(row.upload?.failed || 0) + (row.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
                   失败 {{ row.upload?.failed || 0 }} · 规格不符 {{ row.upload?.rejected_spec || 0 }}
                 </div>
                 <div v-if="(row.upload?.issues || []).length" class="fail-explain">
-                  <div class="fail-explain-title">失败说明（{{ row.upload.issues.length }} 条）</div>
+                  <div class="fail-explain-title">失败说明（{{ row.upload.issues.length }} 条记录）</div>
                   <div
                     v-for="(it, ii) in row.upload.issues.slice(0, 3)"
                     :key="'fi-' + row.product_id + '-' + row.adv + '-' + ii"

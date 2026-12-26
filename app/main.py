@@ -2687,6 +2687,26 @@ def _build_product_flows(task_id: str) -> dict:
         _vv = str(_v.get("video_id") or "")
         if _vp and _vv:
             pid_video_ids.setdefault(_vp, set()).add(_vv)
+
+    def _skip_reason_label(msg: str) -> str:
+        """把跳过目标的原因归一成可读分类（与前台跳过原因文案一致）。"""
+        m = str(msg or "")
+        if "全域投放授权" in m and "失效" in m:
+            return "全域投放授权已失效"
+        if "已暂停/已删除" in m:
+            return "计划已暂停/已删除"
+        if "已停止全域投放" in m:
+            return "计划已停止全域投放"
+        if "已暂停" in m:
+            return "计划已暂停"
+        if "已删除" in m:
+            return "计划已删除"
+        clean = m
+        import re as _re
+        clean = _re.sub(r"^计划\s*\d+\s*", "", clean)
+        clean = _re.sub(r"[，,]?\s*已跳过.*$", "", clean).strip()
+        return clean or "计划不可用"
+
     for _t in upload_targets:
         _tp0 = str(_t.get("product_id") or "")
         _tv0 = str(_t.get("video_id") or "")
@@ -2706,12 +2726,16 @@ def _build_product_flows(task_id: str) -> dict:
             _ts = tgt_stat.setdefault((_tp, _ta), {
                 "total": 0, "uploaded": 0, "skipped": 0, "failed": 0,
                 "rejected_spec": 0, "pending": 0, "self_heal": 0, "frozen": 0,
+                "skip_reasons": {},
             })
             _ts["total"] += 1
             if _st_t in ("uploaded", "verified"):
                 _ts["uploaded"] += 1
             elif _st_t in ("skipped_already_present", "skipped"):
                 _ts["skipped"] += 1
+                _rs = _skip_reason_label(str(_t.get("error") or ""))
+                _sr = _ts.setdefault("skip_reasons", {})
+                _sr[_rs] = int(_sr.get(_rs) or 0) + 1
             elif _st_t == "rejected_spec":
                 _ts["rejected_spec"] += 1
             elif _st_t in ("failed", "no_plan"):
@@ -3101,10 +3125,16 @@ def _build_product_flows(task_id: str) -> dict:
             _ts_acc = dict(tgt_stat.get((pid, _adv_key), {
                 "total": 0, "uploaded": 0, "skipped": 0, "failed": 0,
                 "rejected_spec": 0, "pending": 0, "self_heal": 0, "frozen": 0,
+                "skip_reasons": {},
             }))
+            _ts_acc["skip_reasons"] = dict(_ts_acc.get("skip_reasons") or {})
             _all_vids = pid_video_ids.get(pid, set())
             _covered_vids = tgt_vids_by_adv.get((pid, _adv_key), set())
-            _ts_acc["missing_videos"] = max(0, len(_all_vids - _covered_vids)) if _all_vids else 0
+            # 仅对实际应有回传目标的子账号（有单或有目标）计算缺失；无单账号不产生目标，不能误报不完整
+            _has_expected = (int(acc.get("orders") or 0) > 0
+                             or int(_ts_acc.get("total") or 0) > 0)
+            _ts_acc["missing_videos"] = (
+                max(0, len(_all_vids - _covered_vids)) if (_all_vids and _has_expected) else 0)
             acc["upload_targets"] = _ts_acc
             # 该子账号的直接上级千川组织（回传 SSO 选主体用的就是它）
             _pinfo = adv_org_map.get(_adv_key) or {}

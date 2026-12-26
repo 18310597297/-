@@ -293,6 +293,8 @@ class UpsertAndStorageTest(UploadTargetsTestBase):
         self.assertEqual((t1["total"], t1["uploaded"], t1["skipped"], t1["failed"],
                           t1["rejected_spec"], t1["pending"], t1["missing_videos"]),
                          (3, 2, 1, 0, 0, 0, 0))
+        # 跳过原因按目标条数汇总，合计必须等于 skipped，保证前台「跳过 N」与原因明细一致
+        self.assertEqual(sum(t1["skip_reasons"].values()), t1["skipped"])
         t2 = accounts["A2"]["upload_targets"]
         self.assertEqual((t2["total"], t2["uploaded"], t2["pending"], t2["rejected_spec"],
                           t2["failed"], t2["missing_videos"]),
