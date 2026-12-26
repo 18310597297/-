@@ -385,6 +385,7 @@ const stat = computed(() => {
   let rejected = 0
   let failed = 0
   let pending = 0
+  let pendingVideos = 0
   let missing = 0
   for (const f of flows.value) {
     const up = uploadOf(f)
@@ -393,9 +394,10 @@ const stat = computed(() => {
     rejected += Number(up.rejected_spec) || 0
     failed += Number(up.failed) || 0
     pending += (Number(up.pending) || 0) + (Number(up.planned) || 0)
+    pendingVideos += Number(f.upload?.pending_video_count) || 0
     missing += Number(up.missing_videos) || 0
   }
-  return { products: flows.value.length, downloaded, uploaded, skipped, rejected, failed, pending, missing }
+  return { products: flows.value.length, downloaded, uploaded, skipped, rejected, failed, pending, pendingVideos, missing }
 })
 
 const filteredFlows = computed(() => {
@@ -578,7 +580,7 @@ onMounted(async () => {
       <StatCard
         label="待回传 / 异常"
         :value="`${stat.pending} / ${stat.rejected + stat.failed}`"
-        :hint="stat.missing > 0 ? `待回传视频数 / 规格不符与失败；另有 ${stat.missing} 个视频缺少回传目标（需补跑）` : '待回传视频数 / 规格不符与失败（原因见下方商品行）'"
+        :hint="stat.missing > 0 ? `待回传 ${stat.pending} 条（涉及 ${stat.pendingVideos} 个视频）/ 规格不符与失败；另有 ${stat.missing} 个视频缺少回传目标（需补跑）` : `待回传 ${stat.pending} 条（涉及 ${stat.pendingVideos} 个视频）/ 规格不符与失败（原因见下方商品行）`"
         icon="alert"
         tone="amber"
       />

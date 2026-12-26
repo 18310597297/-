@@ -543,6 +543,38 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         pend = {"pending", "planned"}
         self.assertEqual(sum(1 for v in v_map.values() if v["upload_status"] in pend), 0)
 
+    def test_orphan_pending_target_marked_failed_not_stuck(self) -> None:
+        """视频文件缺失导致规划器覆盖不到的历史 pending 目标，不能永远滞留待回传。"""
+        tid = "t_orphan_pending"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "orders": 5},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 5},
+        ])
+        missing_fp = os.path.join(self._vid_dir, "不存在.mp4")
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "lost", "file": missing_fp},
+        ])
+        storage.upsert_download(tid, "P1", status="done", download_status="complete")
+        storage.upsert_upload_targets([{
+            "task_id": tid, "product_id": "P1", "advertiser_id": "A1",
+            "advertiser_name": "子1", "ad_id": "AD1", "video_id": "lost",
+            "file_path": missing_fp, "status": "pending",
+        }])
+        body = self.main.UploadBody(confirmed=True, dry_run=False, limit=5, account="acc")
+        res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
+        self.assertEqual(res.get("failed"), 1)
+        targets = storage.list_upload_targets(tid)
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["status"], "failed")
+        self.assertIn("补跑下载", targets[0]["error"])
+        self.assertEqual(targets[0]["attempts"], 1)
+        summary = storage.upload_targets_summary(tid)
+        self.assertEqual(summary["pending"], 0)
+        self.assertEqual(summary["failed"], 1)
+
     def test_repair_video_paths_after_storage_root_moved(self) -> None:
         # 视频存储目录从旧根迁移到新根：旧路径失效行应自动修复/去重，避免虚增并永久待回传
         tid = "t_move"

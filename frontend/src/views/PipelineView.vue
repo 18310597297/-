@@ -739,6 +739,8 @@ const stat = computed(() => {
   // 待回传统一按行内目标级统计汇总，避免与后端视频级 pending 视频数口径不一致，
   // 出现顶部/按钮显示待回传但列表各行待传为 0 的前后矛盾。
   const pendingCount = pendingTargets
+  const pendingVideos = flows.value.reduce(
+    (n, f) => n + (Number(f.upload?.pending_video_count) || 0), 0)
   const productCount = flows.value.length || new Set((detail.value?.products || []).map((p) => p.product_id).filter(Boolean)).size
   return {
     products: productCount,
@@ -752,6 +754,7 @@ const stat = computed(() => {
     selfHeal,
     frozen,
     pending: pendingCount,
+    pendingVideos,
   }
 })
 
@@ -1812,7 +1815,7 @@ onBeforeUnmount(() => {
               <div class="simple-stat-label">待回传视频</div>
               <div class="simple-stat-value">{{ stat.pending }}</div>
               <div class="simple-stat-hint">
-                待上传视频数<template v-if="missingTargets > 0">（另有 {{ missingTargets }} 个视频缺少回传目标，需补跑）</template>
+                共 {{ stat.pending }} 条待上传，涉及 {{ stat.pendingVideos }} 个视频（同视频多计划/多子账号分别计）<template v-if="missingTargets > 0">（另有 {{ missingTargets }} 个视频缺少回传目标，需补跑）</template>
               </div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.rejected + stat.failed > 0 }">

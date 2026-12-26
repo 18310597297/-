@@ -2677,6 +2677,19 @@ def _build_product_flows(task_id: str) -> dict:
     tgt_by_pid_adv_vid: Dict[Tuple[str, str, str], list] = {}
     # 已忽略/归档的计划目标：不计入异常分类，并从该视频的目标计划集合里剔除（不再显示待回传）
     ignored_ad_map: Dict[Tuple[str, str, str], Set[str]] = {}
+    # 每个商品仍待上传的目标涉及多少个不同视频ID（同一视频多计划/多子账号只算一个视频）
+    pending_vids_by_pid: Dict[str, Set[str]] = {}
+    for _pt in upload_targets:
+        if int(_pt.get("ignored_at") or 0) > 0:
+            continue
+        _pst = str(_pt.get("status") or "")
+        if _pst in ("uploaded", "verified", "skipped_already_present", "skipped",
+                    "rejected_spec", "failed", "no_plan"):
+            continue
+        _ppid = str(_pt.get("product_id") or "")
+        _pvid = str(_pt.get("video_id") or "")
+        if _ppid and _pvid:
+            pending_vids_by_pid.setdefault(_ppid, set()).add(_pvid)
     # 按 (商品, 子账号) 汇总回传目标（计划×视频）最终状态，供前台展示「已传 X / 应传 N」与最终结论
     tgt_stat: Dict[Tuple[str, str], dict] = {}
     # 记录每个 (商品, 子账号) 已有目标覆盖到的视频ID，用来发现“视频已下载但没有生成任何回传目标”的缺失
@@ -3383,6 +3396,7 @@ def _build_product_flows(task_id: str) -> dict:
                 "failed": failed_cnt,
                 "planned": planned_cnt,
                 "pending": pending_cnt,
+                "pending_video_count": len(pending_vids_by_pid.get(pid, set())),
                 "materials_count": len(item["_mats"]),
                 "issues": issues,
                 "issues_count": len(issues),
@@ -7330,12 +7344,122 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
     def _key_orders(key: Tuple[str, str]) -> int:
         return sum(int(p.get("orders") or 0) for p in _plans_for_key(key))
 
+    def _mark_uncovered_pending_targets(selected_keys: Set[Tuple[str, str]],
+                                        planned_items: List[dict]) -> int:
+        """把规划器覆盖不到的 pending 目标落成明确的失败/无计划原因。
+
+        典型场景：视频本地文件缺失、视频记录缺失、计划已不存在/已无订单，导致手工回传规划
+        永远不会为这些 pending 目标生成任务；若不落账，反复「一键补跑」会一直显示待回传。
+        本批因 limit 延后、后续批次仍可规划的目标保持 pending。
+        """
+        if body.dry_run:
+            return 0
+        try:
+            storage.reconcile_upload_targets_from_materials(task_id)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            pending_rows = storage.list_upload_targets(task_id, statuses=["pending"])
+        except Exception:  # noqa: BLE001
+            return 0
+        if not pending_rows:
+            return 0
+        planned_ids: Dict[Tuple[str, str, str], Set[str]] = {}
+        planned_bases: Dict[Tuple[str, str, str], Set[str]] = {}
+        for it in planned_items or []:
+            k3 = (str(it.get("product_id") or ""), str(it.get("advertiser_id") or ""),
+                  str(it.get("ad_id") or ""))
+            planned_ids.setdefault(k3, set()).add(str(it.get("video_id") or ""))
+            fp_i = str(it.get("video_file") or "").replace("\\", "/")
+            if fp_i:
+                planned_bases.setdefault(k3, set()).add(
+                    os.path.normcase(os.path.basename(fp_i)))
+        db_videos = storage.list_videos(task_id)
+        missing_file_keys: Set[Tuple[str, str]] = set()
+        for v0 in db_videos:
+            fp0 = str(v0.get("file_path") or "")
+            if fp0 and not os.path.exists(fp0):
+                pid0 = str(v0.get("product_id") or "")
+                vid0 = str(v0.get("video_id") or Path(fp0).stem)
+                missing_file_keys.add((pid0, vid0))
+        marked = 0
+        for t in pending_rows or []:
+            if int(t.get("ignored_at") or 0) > 0 or int(t.get("frozen_at") or 0) > 0:
+                continue
+            tid_t = int(t.get("id") or 0)
+            if not tid_t:
+                continue
+            pid_t = str(t.get("product_id") or "")
+            adv_t = str(t.get("advertiser_id") or "")
+            ad_t = str(t.get("ad_id") or "")
+            vid_t = str(t.get("video_id") or "")
+            fp_t = str(t.get("file_path") or "").replace("\\", "/")
+            base_t = os.path.normcase(os.path.basename(fp_t)) if fp_t else ""
+            stem_t = Path(fp_t).stem if fp_t else ""
+            key = (adv_t, pid_t)
+            k3 = (pid_t, adv_t, ad_t)
+            if vid_t in planned_ids.get(k3, set()) or (
+                    stem_t and stem_t in planned_ids.get(k3, set())) or (
+                    base_t and base_t in planned_bases.get(k3, set())):
+                continue
+            vids = videos_by_key.get(key, [])
+            matched_video = None
+            for v in vids:
+                vkeys = _video_keys(v)
+                if vid_t in vkeys or (stem_t and stem_t in vkeys):
+                    matched_video = v
+                    break
+            owners = product_adv.get(pid_t) or set()
+            if adv_t and owners and adv_t not in owners:
+                msg = "未找到该商品的取数归属子账号，无法确定回传账号"
+                if storage.mark_upload_target(tid_t, "no_plan", error=msg,
+                                              update_attempts=True):
+                    marked += 1
+                continue
+            if matched_video is None:
+                if (pid_t, vid_t) in missing_file_keys:
+                    msg = "本地视频文件缺失，无法上传；请先补跑下载"
+                else:
+                    msg = "未找到该视频的本地文件，无法上传；请先补跑下载"
+                if storage.mark_upload_target(tid_t, "failed", error=msg,
+                                              update_attempts=True):
+                    marked += 1
+                continue
+            plans = _plans_for_key(key)
+            plan_ids = {str(p.get("ad_id") or "") for p in plans}
+            if ad_t not in plan_ids:
+                msg = "未找到该商品在该子账号下的有单计划（0 单计划默认不回传），无法上传"
+                if storage.mark_upload_target(tid_t, "no_plan", error=msg,
+                                              update_attempts=True):
+                    marked += 1
+                continue
+            # 视频与计划都存在但未进入本批计划：本批已选中该 key 仍未覆盖，说明规划漏项；
+            # 直接落成失败，避免该目标再次静默滞留 pending。
+            if key in selected_keys:
+                msg = "回传规划未匹配到该目标，无法上传；请重新补跑"
+                if storage.mark_upload_target(tid_t, "failed", error=msg,
+                                              update_attempts=True):
+                    marked += 1
+        return marked
+
     # 按订单量优先排序（同订单按广告户/商品稳定排序），保证有限批次先传高价值商品
     # 不再要求商品必须在本次取数 products 里：任务内已下载视频的商品都应回传，
     # 否则前端按视频统计会一直显示待回传而后端已无待处理项（remaining_keys=0）。
     keys_all = sorted(videos_by_key.keys(),
                       key=lambda k: (-_key_orders(k), k[0], k[1]))
     if not keys_all:
+        marked_missing = _mark_uncovered_pending_targets(set(), [])
+        if marked_missing > 0:
+            return {
+                "ok": True, "dry_run": bool(body.dry_run), "page_recognized": True,
+                "planned": [], "planned_count": 0, "would_upload": 0,
+                "would_upload_videos": 0, "uploaded": 0, "failed": marked_missing,
+                "skipped": 0, "rejected_spec": 0,
+                "skipped_ambiguous": len(ambiguous), "results": list(ambiguous),
+                "account": account, "limit": body.limit, "advertisers": {},
+                "page_note": "", "target": "plan",
+                "remaining_keys": 0, "pending_keys_total": 0, "batch_keys": 0,
+            }
         raise HTTPException(400, "该任务没有可上传的视频文件，请先完成视频下载")
     _LOG.info(
         "[手动回传范围] task=%s fetch_pids=%d video_keys=%d video_rows=%d "
@@ -7354,11 +7478,12 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         no_plan_keys = [k for k in pending_keys if not _plans_for_key(k)]
         pending_keys = [k for k in pending_keys if _plans_for_key(k)]
     if not pending_keys and not no_plan_keys:
+        marked_missing = _mark_uncovered_pending_targets(set(), [])
         existing = sum(_key_existing_pairs(k) for k in keys_all)
         return {
             "ok": True, "dry_run": False, "page_recognized": True,
             "planned": [], "planned_count": 0, "would_upload": 0,
-            "would_upload_videos": 0, "uploaded": 0, "failed": 0,
+            "would_upload_videos": 0, "uploaded": 0, "failed": marked_missing,
             "skipped": existing, "rejected_spec": 0,
             "skipped_ambiguous": len(ambiguous), "results": list(ambiguous),
             "account": account, "limit": body.limit, "advertisers": {},
@@ -7498,6 +7623,11 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                 continue
             # 需求：计划素材列表里已存在该视频也必须继续真实上传，不做同计划存在性预跳过
             jobs.append(item)
+
+    try:
+        _mark_uncovered_pending_targets(set(keys), planned)
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("补跑回传未覆盖目标校准失败 task=%s: %s", task_id, str(e)[:200])
 
     used_account = account
     session = None
