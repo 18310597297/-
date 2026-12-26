@@ -332,6 +332,50 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         pend = {"pending", "planned"}
         self.assertEqual(sum(1 for v in v_map.values() if v["upload_status"] in pend), 0)
 
+    def test_repair_video_paths_after_storage_root_moved(self) -> None:
+        # 视频存储目录从旧根迁移到新根：旧路径失效行应自动修复/去重，避免虚增并永久待回传
+        tid = "t_move"
+        storage.create_task(tid, "2026-12-24")
+        new_root = Path(_TMP_DIR) / "新视频存储"
+        storage.update_task(tid, download_dir=str(new_root))
+        p1 = new_root / tid / "P1"
+        p1.mkdir(parents=True, exist_ok=True)
+        f_v1 = p1 / "v1.mp4"
+        f_v1.write_bytes(b"\x00" * 2048)
+        f_v2 = p1 / "v2.mp4"
+        f_v2.write_bytes(b"\x00" * 2048)
+        old_root = Path(_TMP_DIR) / "旧视频存储"
+        storage.replace_videos(tid, [
+            # 失效重复行：同视频已有有效行（v1）→ 应删除旧行
+            {"product_id": "P1", "video_id": "v1", "file": str(old_root / tid / "P1" / "v1.mp4")},
+            {"product_id": "P1", "video_id": "v1", "file": str(f_v1)},
+            # 仅失效行但新目录能找到同名文件（v2）→ 应回写新路径
+            {"product_id": "P1", "video_id": "v2", "file": str(old_root / tid / "P1" / "v2.mp4")},
+        ])
+        n = self.main._repair_video_paths(tid)
+        self.assertEqual(n, 2)
+        rows = storage.list_videos(tid)
+        self.assertEqual(len(rows), 2)
+        by_vid = {str(r["video_id"]): str(r["file_path"]) for r in rows}
+        self.assertEqual(os.path.normcase(by_vid["v1"]), os.path.normcase(str(f_v1)))
+        self.assertEqual(os.path.normcase(by_vid["v2"]), os.path.normcase(str(f_v2)))
+        flows = self.main._build_product_flows(tid)
+        vids = [v for f in flows["products"] for v in f["videos"]]
+        self.assertEqual(len(vids), 2)
+        self.assertTrue(all(v["file_exists"] for v in vids))
+
+    def test_write_upload_diagnostics_handles_blank_error(self) -> None:
+        # 目标错误信息为空白时，诊断分组不能再抛 list index out of range
+        tid = "t_diag"
+        storage.create_task(tid, "2026-12-24")
+        storage.upsert_upload_targets([{
+            "task_id": tid, "product_id": "P1", "advertiser_id": "A1",
+            "advertiser_name": "户1", "ad_id": "AD1", "video_id": "v1",
+            "file_path": "/tmp/v1.mp4", "status": "failed", "error": "   \n  ",
+        }])
+        path = self.main.write_upload_diagnostics(tid, "test")
+        self.assertTrue(path and os.path.exists(path))
+
 
 if __name__ == "__main__":
     unittest.main()

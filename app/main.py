@@ -118,7 +118,8 @@ def write_upload_diagnostics(task_id: str, stage: str = "") -> str:
         status_counts = dict(Counter(str(r.get("status") or "") for r in rows))
         err_groups = Counter(
             (str(r.get("status") or ""),
-             (str(r.get("error") or "").strip().splitlines()[0][:160] or "(无错误信息)"))
+             ((str(r.get("error") or "").strip().splitlines() or ["(无错误信息)"])[0][:160]
+              or "(无错误信息)"))
             for r in non_ok
         )
         non_ok_mats = [m for m in mrows
@@ -2792,6 +2793,10 @@ def api_product_flows(task_id: str):
     """每个商品ID的全流程（取数→商品卡→下载→回传）及全部视频（带预览 URL）。"""
     if not storage.get_task(task_id):
         raise HTTPException(404, "task not found")
+    try:
+        _repair_video_paths(task_id)
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("商品流程前视频路径修复失败 task=%s: %s", task_id, str(e)[:160])
     return _build_product_flows(task_id)
 
 
@@ -3266,6 +3271,11 @@ def api_create_task(body: CreateTaskBody):
         _other_reset = 0
         _up_reset = 0
         if rerun_mode in ("all", "download"):
+            # 下载根目录迁移后的失效路径先自动重定位/去重，避免把有效视频误判为缺失而重下
+            try:
+                _repair_video_paths(tid)
+            except Exception:  # noqa: BLE001
+                pass
             _dl_reset = storage.prepare_downloads_for_rerun(tid)
             _other_reset = storage.clear_same_date_blocking_downloads(biz_date, tid)
             try:
@@ -6234,6 +6244,11 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
     `videos.advertiser_id` 必须与 `plans.advertiser_id` 相同（再加 product_id 定位），
     避免同一商品在多个子账号下时视频串户。
     """
+    # 回传前先修复下载根目录迁移导致的失效路径/重复失效行，避免有效视频被当成缺文件跳过
+    try:
+        _repair_video_paths(task_id)
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("回传前视频路径修复失败 task=%s: %s", task_id, str(e)[:160])
     # 商品 → 子账号集合（来自取数结果，动态读取；用于历史视频 advertiser_id 为空时回退）
     product_adv: Dict[str, set] = {}
     product_adv_ordered: Dict[str, set] = {}
@@ -7024,6 +7039,80 @@ def api_video_file(task_id: str, video_id: str):
 
 # ---------------- 全局视频库（不按任务组织，便于统一预览/删除） ----------------
 
+def _repair_video_paths(task_id: str) -> int:
+    """修复下载根目录迁移后失效的 videos.file_path，并清理重复的失效行。
+
+    历史记录里的绝对路径可能指向已不存在的旧目录（例如视频存储从 C 盘移到 D 盘），
+    但同名文件实际在任务当前目录 / 默认目录 / 同任务其它有效记录下：
+      1) 找得到同名文件 → 回写新的 file_path；
+      2) 同一（商品, 文件名）已有一条有效记录 → 当前失效行是补录产生的重复行，直接删除；
+      3) 找不到文件且无有效重复行 → 保留（确实是缺文件，由后续补跑下载处理）。
+    """
+    try:
+        rows = storage.list_videos(task_id)
+    except Exception:  # noqa: BLE001
+        return 0
+    if not rows:
+        return 0
+    try:
+        out_dir = _task_out_dir(task_id)
+    except Exception:  # noqa: BLE001
+        out_dir = None
+    fallback_dir = config.FILES_DIR / str(task_id)
+    valid_by_key: Dict[Tuple[str, str], str] = {}
+    valid_ids: Dict[Tuple[str, str], int] = {}
+    for v in rows:
+        fp = str(v.get("file_path") or "")
+        if not fp or not os.path.exists(fp):
+            continue
+        key = (str(v.get("product_id") or ""), os.path.normcase(os.path.basename(fp)))
+        valid_by_key.setdefault(key, fp)
+        valid_ids.setdefault(key, int(v.get("id") or 0))
+    changed = 0
+    drop_ids: List[int] = []
+    for v in rows:
+        fp = str(v.get("file_path") or "")
+        if fp and os.path.exists(fp):
+            continue
+        vid = int(v.get("id") or 0)
+        pid = str(v.get("product_id") or "")
+        base = os.path.basename(fp.replace("\\", "/"))
+        if not base:
+            continue
+        key = (pid, os.path.normcase(base))
+        found = ""
+        for cand_dir in (out_dir, fallback_dir):
+            if cand_dir is None:
+                continue
+            cand = cand_dir / pid / base
+            try:
+                if cand.is_file():
+                    found = str(cand)
+                    break
+            except OSError:
+                continue
+        if not found:
+            found = valid_by_key.get(key, "")
+        if found and key not in valid_ids:
+            if vid and storage.update_video_file_path(vid, found):
+                changed += 1
+                valid_by_key[key] = found
+                valid_ids[key] = vid
+            continue
+        # 同视频已有有效记录（或文件本来就在有效行上）：当前行是重复失效行，清掉避免虚增/滞留待回传
+        if key in valid_ids and vid:
+            drop_ids.append(vid)
+    dropped = 0
+    if drop_ids:
+        try:
+            dropped = storage.delete_video_rows_by_ids(task_id, drop_ids)
+        except Exception as e:  # noqa: BLE001
+            _LOG.warning("清理重复失效视频行失败 task=%s: %s", task_id, str(e)[:160])
+    if changed or dropped:
+        _LOG.info("视频路径修复 task=%s 路径修正=%d 重复失效行清理=%d", task_id, changed, dropped)
+    return changed + dropped
+
+
 def _recover_local_videos(task_id: Optional[str] = None) -> int:
     """扫描任务保存目录，把已落盘但未入库的 MP4 补录到 videos 表。
 
@@ -7048,6 +7137,10 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
         job = _get_job(tid)
         if job and job.get("running"):
             continue  # 运行中由下载线程增量入库，避免并发覆盖
+        try:
+            _repair_video_paths(tid)
+        except Exception as e:  # noqa: BLE001
+            _LOG.warning("视频路径修复失败 task=%s: %s", tid, str(e)[:160])
         dirs: List[Path] = []
         try:
             dirs.append(_task_out_dir(tid))

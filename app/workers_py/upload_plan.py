@@ -308,8 +308,12 @@ def _normalized_copy(src: Path, *, width: int | None = None, height: int | None 
         fs = _mp4_frame_size(str(out)) or (0, 0)
         od = _mp4_duration(str(out))
         okbps = _effective_bitrate_kbps(out, od)
-        return None, (f"转码产物仍不合规（{fs[0]}x{fs[1]}，{od:.1f}s，"
-                      f"{okbps:.0f}kbps，{out.stat().st_size / 1048576:.1f}MB）")
+        msg = (f"转码产物仍不合规（{fs[0]}x{fs[1]}，{od:.1f}s，"
+               f"{okbps:.0f}kbps，{out.stat().st_size / 1048576:.1f}MB）")
+        if dur > 0 and od > 0 and od < max(4.0, dur * 0.5):
+            msg += (f"；源视频文件不完整：标称 {dur:.1f}s，实际仅能解码 {od:.1f}s，"
+                    f"请删除该视频后点「补跑下载」重新下载")
+        return None, msg
     return out, ""
 
 
@@ -1488,12 +1492,40 @@ return (function(pid){
   return false;
 })(%s)
 """ % json.dumps(str(plan_id))
+    # 兜底：页面改版导致固定 class 不存在时，按行内可见的「素材」文字入口点击
+    js_click_fallback = """
+return (function(pid){
+  var rows=document.querySelectorAll('.ovui-table__row,tr');
+  for(var i=0;i<rows.length;i++){
+    var row=rows[i];
+    var txt=((row&&row.innerText)||'').replace(/\\s+/g,' ').trim();
+    if(txt.indexOf(pid)<0) continue;
+    var nodes=row.querySelectorAll('a,button,span,div');
+    for(var j=0;j<nodes.length;j++){
+      var e=nodes[j];
+      var t=(e.innerText||'').replace(/\\s+/g,'').trim();
+      if(t!=='素材' && t!=='素材库') continue;
+      var r=e.getBoundingClientRect();
+      if(r.width<=0||r.height<=0) continue;
+      e.scrollIntoView({block:'center'});
+      e.click();
+      return true;
+    }
+  }
+  return false;
+})(%s)
+""" % json.dumps(str(plan_id))
     end = time.time() + max(3.0, timeout)
     while time.time() < end:
         try:
             hit = bool(tab.run_js(js_click, timeout=10))
         except Exception:  # noqa: BLE001
             hit = False
+        if not hit:
+            try:
+                hit = bool(tab.run_js(js_click_fallback, timeout=10))
+            except Exception:  # noqa: BLE001
+                hit = False
         if hit:
             for _ in range(8):
                 time.sleep(1)
@@ -1501,6 +1533,24 @@ return (function(pid){
                     return True
         time.sleep(1)
     return False
+
+
+def _plan_row_exists(tab, plan_id: str) -> bool:
+    """搜索结果表格里是否存在包含该计划ID的计划行（用于区分“搜不到计划”和“找不到素材入口”）。"""
+    js = """
+return (function(pid){
+  var rows=document.querySelectorAll('.ovui-table__row,tr');
+  for(var i=0;i<rows.length;i++){
+    var t=(rows[i].innerText||'');
+    if(t.indexOf(pid)>=0) return true;
+  }
+  return false;
+})(%s)
+""" % json.dumps(str(plan_id))
+    try:
+        return bool(tab.run_js(js, timeout=8))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _material_ids(tab) -> set[str]:
@@ -1888,8 +1938,11 @@ return (function(pid){
                     "message": f"计划 {plan_id} 当前为已暂停/已删除，请先启用计划再上传素材"}
         # 2) 打开计划行的「素材」
         if not _click_plan_material(tab, plan_id):
+            if not _plan_row_exists(tab, str(plan_id)):
+                return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "message": f"搜索不到计划 {plan_id} 的结果行（计划可能已删除或无权限），无法进入素材列表"}
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
-                    "message": "搜索结果中未找到该计划的『素材』入口"}
+                    "message": f"找到计划 {plan_id} 但未找到/点不开『素材』入口（页面结构变化），无法进入素材列表"}
         time.sleep(4)
         before_ids = _material_ids(tab)
         try:
@@ -2307,7 +2360,9 @@ return (function(pid){
             return _err_rest("failed", f"计划 {plan_id} 当前为已暂停/已删除，请先启用计划再上传素材")
 
         if not _click_plan_material(tab, plan_id):
-            return _err_rest("failed", "搜索结果中未找到该计划的『素材』入口")
+            if not _plan_row_exists(tab, str(plan_id)):
+                return _err_rest("failed", f"搜索不到计划 {plan_id} 的结果行（计划可能已删除或无权限），无法进入素材列表")
+            return _err_rest("failed", f"找到计划 {plan_id} 但未找到/点不开『素材』入口（页面结构变化），无法进入素材列表")
         time.sleep(4)
         before_ids = _material_ids(tab)
         try:

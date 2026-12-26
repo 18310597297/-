@@ -861,6 +861,41 @@ def list_videos(task_id: str) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+def update_video_file_path(record_id: int, file_path: str) -> bool:
+    """修正单条视频记录的本地文件路径（下载根目录迁移后自动重定位）。"""
+    try:
+        rid = int(record_id)
+    except (TypeError, ValueError):
+        return False
+    if not rid or not str(file_path or "").strip():
+        return False
+    with conn() as c:
+        cur = c.execute(
+            "UPDATE videos SET file_path=? WHERE id=?",
+            (str(file_path), rid),
+        )
+        return bool(cur.rowcount)
+
+
+def delete_video_rows_by_ids(task_id: str, record_ids: Iterable[int]) -> int:
+    """只删 videos 表记录，不动磁盘文件（用于清理路径迁移遗留的重复失效行）。"""
+    ids = []
+    for x in record_ids or []:
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            continue
+    if not ids:
+        return 0
+    q = ",".join("?" for _ in ids)
+    with conn() as c:
+        cur = c.execute(
+            f"DELETE FROM videos WHERE task_id=? AND id IN ({q})",
+            (str(task_id), *ids),
+        )
+        return int(cur.rowcount or 0)
+
+
 def list_videos_by_date(date: str) -> list[dict]:
     """同一业务日期下所有任务已成功下载的视频（跨任务当天去重用）。"""
     if not date:
