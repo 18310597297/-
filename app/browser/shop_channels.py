@@ -647,8 +647,8 @@ QUOTA_API_PATH = "/compass_api/shop/common/competition/get_view_quota"
 def _probe_remaining_by_quota_api(session, tab):
     """用该标签所属用户(profile)自己的登录态直接查罗盘额度接口。
 
-    返回 (remaining, "quota_api")；接口失败/未返回剩余额度返回 (None, "")。
-    接口实际返回多少就记录多少，不修改数值（包括 0 / 9999 等实际值）。
+    返回 (remaining, "quota_api")；接口失败/未返回真实剩余额度返回 (None, "")。
+    按接口实际返回的真实剩余值记录，不擅自改写；9999 等占位值按未知处理。
     """
     from .compass_accounts import sanitize_preview_remaining
     try:
@@ -665,10 +665,13 @@ def _probe_remaining_by_quota_api(session, tab):
             if k not in data:
                 continue
             raw = data.get(k)
-            # 按接口实际返回值原样使用，不做数值改写/占位过滤
+            # 按接口返回的真实剩余值原样使用；9999 等占位值不能当额度展示
             v = sanitize_preview_remaining(raw)
             if v is not None:
                 return v, "quota_api"
+            if raw is not None:
+                _LOG.info("额度 API 返回占位/异常值 key=%s raw=%s，继续实际接口探测",
+                          k, str(raw)[:80])
         # 兜底：接口只给总量/已用量时自行相减
         total = None
         used = None
@@ -750,7 +753,7 @@ def _probe_remaining_by_cached_ref(session, tab, shop_id):
         if rem is not None:
             return rem, source
         status = j.get("status") if isinstance(j, dict) else None
-        _LOG.info("额度接口探测无 remaining shop=%s source=%s status=%s raw=%s",
+        _LOG.info("额度接口探测无真实 remaining shop=%s source=%s status=%s raw=%s",
                   shop_id, source, status, str(rem_raw)[:80])
     except Exception as e:  # noqa: BLE001
         _LOG.info("额度接口探测失败 shop=%s err=%s", shop_id, str(e).splitlines()[0][:120])
@@ -938,21 +941,15 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             if c.get("remaining") is not None:
                 chosen = c
                 break
-        if chosen.get("remaining") is None and read_remaining:
-            # 每个已登录用户只做一次真实接口探测，拿到实际多少就记录多少（不重复消耗额度）。
-            no_ref_seen = False
-            for c in group:
-                ident = c.get("ident") or {}
-                rem, src = _probe_remaining_by_cached_ref(
-                    session, c.get("tab"), ident.get("shop_id"))
-                if rem is not None:
-                    c["remaining"] = rem
-                    c["remaining_source"] = src
-                    chosen = c
-                    break
-                if src == "no_ref":
-                    no_ref_seen = True
-            if chosen.get("remaining") is None and no_ref_seen:
+        if read_remaining:
+            # 每个已登录用户只调用一次真实接口探测，以接口实际返回值为准（页面数值仅作接口失败兜底）。
+            ident = chosen.get("ident") or {}
+            rem, src = _probe_remaining_by_cached_ref(
+                session, chosen.get("tab"), ident.get("shop_id"))
+            if rem is not None:
+                chosen["remaining"] = rem
+                chosen["remaining_source"] = src
+            elif src == "no_ref" and chosen.get("remaining") is None:
                 chosen["_probe_no_ref"] = True
         picked[key] = chosen
 
@@ -978,7 +975,7 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
                 ch.reason = f"{src_txt}显示今日剩余额度为 0，本通道不参与分片"
             elif read_remaining and ch.remaining is None:
                 # 额度探测失败/接口返回占位值或暂无历史 ref 时，不能把已登录账号直接判死：
-                # 保留通道由下载接口首次实测（拿到真实 remaining_cnt / 耗尽信号后再决定是否继续）。
+                # 不虚构数值，保留通道由下载接口实际调用拿真实 remaining_cnt / 耗尽信号。
                 ch.usable = True
                 if c.get("_probe_no_ref"):
                     ch.reason = "暂无历史额度记录，保留通道由下载接口首次实测"

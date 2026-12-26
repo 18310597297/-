@@ -345,11 +345,14 @@ _PREVIEW_PATTERNS = [
 ]
 
 
-def sanitize_preview_remaining(value) -> Optional[int]:
-    """规范化视频地址余量：按实际返回值原样转为非负整数，不擅自改写/过滤数值。
+# 9999 是罗盘前端/接口的占位哨兵值，不是真实剩余额度；遇到时按未知处理并继续真实接口探测。
+QUOTA_SENTINEL_MIN = 9999
 
-    平台实际返回多少就展示多少（包括 0 和 9999 等数值）；仅当无法解析为数字或为负数时
-    返回 None。
+
+def sanitize_preview_remaining(value) -> Optional[int]:
+    """规范化视频地址余量：真实返回值原样使用（0 也有效），9999 等占位值按未知返回 None。
+
+    不对通过的数值做加减/改写；仅拒绝无法解析、负数以及平台占位值。
     """
     if value is None or isinstance(value, bool):
         return None
@@ -366,13 +369,13 @@ def sanitize_preview_remaining(value) -> Optional[int]:
             return None
     except (TypeError, ValueError):
         return None
-    if v < 0:
+    if v < 0 or v >= QUOTA_SENTINEL_MIN:
         return None
     return v
 
 
 def parse_preview_remaining(text: str) -> Optional[int]:
-    """从页面文本解析「今日剩余可预览视频数量」：页面实际显示多少就返回多少，解析不到返回 None。"""
+    """从页面文本解析「今日剩余可预览视频数量」；解析不到或只看到占位值（9999）返回 None。"""
     if not text:
         return None
     # 全角数字 → 半角
@@ -381,9 +384,12 @@ def parse_preview_remaining(text: str) -> Optional[int]:
         m = pat.search(norm)
         if m:
             try:
-                return int(m.group(1))
+                v = sanitize_preview_remaining(m.group(1))
             except (TypeError, ValueError):
-                return None
+                v = None
+            if v is not None:
+                return v
+            continue
     return None
 
 

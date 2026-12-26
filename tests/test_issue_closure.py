@@ -413,15 +413,15 @@ class AuthExpiredSkipTest(ClosureTestBase):
         self.assertEqual(payload["non_success_count"], 0)
         self.assertEqual(payload["issue_type_counts"], {})
 
-    def test_quota_ledger_keeps_actual_value_as_is(self) -> None:
+    def test_quota_ledger_filters_placeholder_and_keeps_real_value(self) -> None:
         storage.record_quota("profile:P1", 199, kind="preview", note="source=api")
+        # 9999 占位值不能入库覆盖真实观测值
         storage.record_quota("profile:P1", 9999, kind="preview", note="live refresh account=P1")
-        # 实际观测值原样入库并返回（不擅自过滤/改写为旧值或未知）
-        self.assertEqual(storage.latest_quota("profile:P1", kind="preview"), 9999)
+        self.assertEqual(storage.latest_quota("profile:P1", kind="preview"), 199)
         got = storage.latest_quota_many(["profile:P1"], kind="preview")
-        self.assertEqual(got["profile:P1"]["remaining"], 9999)
+        self.assertEqual(got["profile:P1"]["remaining"], 199)
         self.assertEqual(
-            storage.quota_history("profile:P1", kind="preview")[0]["remaining"], 9999)
+            storage.quota_history("profile:P1", kind="preview")[0]["remaining"], 199)
 
     def test_auto_upload_concurrency_reads_runtime_setting(self) -> None:
         orig = self.main.config.UPLOAD_CONCURRENCY

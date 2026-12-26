@@ -2157,17 +2157,22 @@ def upload_targets_summary(task_id: str, product_id: str | None = None) -> dict:
 
 
 # ---------- quota ----------
+# 9999 是平台占位哨兵值，不是真实额度；真实返回的数值原样保存/展示，占位值不入库不展示。
+_QUOTA_SENTINEL_MIN = 9999
+
+
 def _quota_value_valid(remaining, allow_high: bool = False) -> bool:
-    """额度实际返回多少就记录多少；仅过滤无法转为非负整数的异常值。"""
     try:
         v = int(remaining)
     except (TypeError, ValueError):
         return False
-    return v >= 0
+    if v < 0:
+        return False
+    return allow_high or v < _QUOTA_SENTINEL_MIN
 
 
 def record_quota(login_name: str, remaining: int, kind: str = "preview", note: str = "") -> None:
-    # 按实际观测值原样入库，不擅自过滤/改写数值
+    # 实际真实数值原样入库；9999 等占位值不入库，避免前端展示杜撰数据
     if not _quota_value_valid(remaining):
         return
     with conn() as c:
@@ -2177,7 +2182,7 @@ def record_quota(login_name: str, remaining: int, kind: str = "preview", note: s
         )
 
 
-_QUOTA_VALID_SQL = "remaining>=0"
+_QUOTA_VALID_SQL = f"remaining>=0 AND remaining<{_QUOTA_SENTINEL_MIN}"
 
 
 def latest_quota(login_name: str, kind: str = "preview") -> int | None:
