@@ -29,7 +29,7 @@ def _qc_url(ebpid: str) -> str:
     )
 
 
-def check_login(session, ebpid: str, out_json: str) -> dict:
+def check_login(session, ebpid: str, out_json: str, check_compass: bool = True) -> dict:
     """检测千川与罗盘登录状态。
 
     参数
@@ -37,6 +37,8 @@ def check_login(session, ebpid: str, out_json: str) -> dict:
     session  : BrowserSession（由调用方提供；会被导航到两个站点）
     ebpid    : EBP 组织 ID（千川工作台地址用）
     out_json : 结果 JSON 输出路径
+    check_compass : 是否同时打开罗盘页面检测登录；补跑回传等只涉及千川的流程传 False，
+                    避免无意义地跳转罗盘/触发罗盘登录页
 
     返回
     ----
@@ -46,6 +48,16 @@ def check_login(session, ebpid: str, out_json: str) -> dict:
     out_json = str(out_json or "")
     if not out_json:
         raise ValueError("out_json 必填")
+    cached_compass: dict = {"ok": False}
+    if not check_compass:
+        # 不访问罗盘时保留上次缓存结论，不能被本次未检测覆盖成未登录
+        try:
+            if os.path.isfile(out_json):
+                old = json.loads(open(out_json, encoding="utf-8").read())
+                if isinstance(old.get("compass"), dict):
+                    cached_compass = old["compass"]
+        except Exception:  # noqa: BLE001
+            cached_compass = {"ok": False}
 
     # ---- 千川 ----
     qianchuan = {"ok": False, "user": "", "orgs": [], "ebpid": "", "org_name": ""}
@@ -124,13 +136,16 @@ def check_login(session, ebpid: str, out_json: str) -> dict:
 
     # ---- 罗盘 ----
     compass = {"ok": False}
-    try:
-        session.goto(COMPASS_URL, timeout=45000)
-        time.sleep(4)  # 对应 waitForTimeout(4000)
-        t = session.text() or ""
-        compass["ok"] = _LOGIN_TEXT in t and not any(w in t[:400] for w in _LOGIN_NEG)
-    except Exception as e:  # noqa: BLE001
-        compass["error"] = str(e)[:160]
+    if check_compass:
+        try:
+            session.goto(COMPASS_URL, timeout=45000)
+            time.sleep(4)  # 对应 waitForTimeout(4000)
+            t = session.text() or ""
+            compass["ok"] = _LOGIN_TEXT in t and not any(w in t[:400] for w in _LOGIN_NEG)
+        except Exception as e:  # noqa: BLE001
+            compass["error"] = str(e)[:160]
+    else:
+        compass = dict(cached_compass)
 
     out = {
         "qianchuan": qianchuan,

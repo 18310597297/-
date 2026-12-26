@@ -1854,7 +1854,8 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
         out_json = str((config.DATA_DIR / f"login_check_{chosen}.json").resolve())
         try:
             # 即使没解析到 ebpid 也要执行登录检测（check_login 内部会自行解析/页面兜底）
-            detail = check_login(session, ebpid, out_json) or {}
+            # need_compass=False（补跑回传等只涉及千川的流程）时不再打开罗盘页面检测登录
+            detail = check_login(session, ebpid, out_json, check_compass=need_compass) or {}
         except Exception as e:  # noqa: BLE001
             detail = {"error": str(e)[:200]}
         qc = (detail.get("qianchuan") or {})

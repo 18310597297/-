@@ -77,6 +77,20 @@ class CheckLoginOrgsTest(unittest.TestCase):
         self.assertEqual(out2["qianchuan"]["ebpid"], "222")
         self.assertEqual(out2["qianchuan"]["org_name"], "主体乙")
 
+    def test_skip_compass_probe_keeps_cached_state(self) -> None:
+        # 先写一份已登录罗盘的缓存
+        Path(self.out).write_text(json.dumps({
+            "qianchuan": {}, "compass": {"ok": True, "shop_id": "S1"},
+        }, ensure_ascii=False), encoding="utf-8")
+        s = _FakeSession(self.orgs)
+        with mock.patch.object(config, "EBP_ROOT_NAME", None):
+            out = check_login(s, "", self.out, check_compass=False)
+        self.assertTrue(out["qianchuan"]["ok"])
+        # 不访问罗盘地址，且沿用缓存结论
+        self.assertFalse(any("compass.jinritemai.com" in u for u in s.urls))
+        self.assertTrue(out["compass"].get("ok"))
+        self.assertEqual(out["compass"].get("shop_id"), "S1")
+
 
 if __name__ == "__main__":
     unittest.main()
