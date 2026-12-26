@@ -7155,10 +7155,29 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         if adv and str(p.get("advertiser_name") or "") and not adv_names.get(adv):
             adv_names[adv] = str(p.get("advertiser_name") or "")
 
-    # 视频按 (子账号, 商品) 归组；历史空 advertiser_id 仅在「唯一归属」时回填
+    # 视频按 (子账号, 商品) 归组；历史空 advertiser_id 仅在「唯一归属」时回填。
+    # 同组重复视频行（同 video_id 或同文件）必须去重：否则会把同一文件重复塞进批量上传，
+    # 平台按内容/文件名去重后容易把重复项判失败，导致已下载视频出现“上传不了”的假象。
     videos_by_key: Dict[Tuple[str, str], list] = {}
+    seen_video_keys: Dict[Tuple[str, str], Set[str]] = {}
     ambiguous: List[dict] = []
     missing_file_videos = 0
+    duplicate_video_rows = 0
+
+    def _add_upload_video(adv_key: str, pid_v: str, v: dict) -> None:
+        nonlocal duplicate_video_rows
+        fp_v = str(v.get("file_path") or "")
+        vid_v = str(v.get("video_id") or Path(fp_v).stem).strip()
+        seen = seen_video_keys.setdefault((adv_key, pid_v), set())
+        k_id = f"id:{vid_v}"
+        k_fp = f"fp:{os.path.abspath(fp_v)}"
+        if k_id in seen or k_fp in seen:
+            duplicate_video_rows += 1
+            return
+        seen.add(k_id)
+        seen.add(k_fp)
+        videos_by_key.setdefault((adv_key, pid_v), []).append(v)
+
     for v in storage.list_videos(task_id):
         pid = str(v.get("product_id") or "")
         fp = str(v.get("file_path") or "")
@@ -7172,17 +7191,17 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
             continue
         adv = str(v.get("advertiser_id") or "")
         if adv:
-            videos_by_key.setdefault((adv, pid), []).append(v)
+            _add_upload_video(adv, pid, v)
             continue
         # 商品级下载的视频（advertiser_id 为空）：子账号归属取 products.orders>0（无有单子账号时
         # 才退回该商品全部归属子账号），分别上传到各自有单计划；不再按“多归属不猜”跳过。
         cand = product_adv_ordered.get(pid) or product_adv.get(pid) or set()
         if not cand:
             # 商品没有取数归属子账号：保留占位组合，回传时明确记录失败原因，避免静默滞留待回传
-            videos_by_key.setdefault(("", pid), []).append(v)
+            _add_upload_video("", pid, v)
             continue
         for one_adv in sorted(cand):
-            videos_by_key.setdefault((one_adv, pid), []).append(v)
+            _add_upload_video(one_adv, pid, v)
 
     all_pids = set(_dedup_pids(task_id))
     plans_by_pid: Dict[str, list] = {}
@@ -7288,9 +7307,9 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         raise HTTPException(400, "该任务没有可上传的视频文件，请先完成视频下载")
     _LOG.info(
         "[手动回传范围] task=%s fetch_pids=%d video_keys=%d video_rows=%d "
-        "missing_file_videos=%d ambiguous=%d",
+        "missing_file_videos=%d duplicate_video_rows=%d ambiguous=%d",
         task_id, len(all_pids), len(keys_all), len(storage.list_videos(task_id)),
-        missing_file_videos, len(ambiguous),
+        missing_file_videos, duplicate_video_rows, len(ambiguous),
     )
 
     # 真实回传时跳过「全部视频都已存在」的组合，便于前端自动分批推进下一批

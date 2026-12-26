@@ -297,6 +297,121 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         flows = {f["product_id"]: f for f in self.main._build_product_flows(tid)["products"]}
         self.assertEqual(flows["P2"]["videos"][0]["upload_status"], "uploaded")
 
+    def test_duplicate_video_rows_do_not_block_upload(self) -> None:
+        """同任务内重复视频行：上传前按视频ID去重，之前下载的唯一视频都能上传完成。"""
+        from app.workers_py import upload_plan as up_mod
+
+        tid = "t_dup_rows"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "advertiser_name": "子1", "orders": 5},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 5},
+        ])
+        f1 = self._mkv("v1.mp4")
+        f2 = self._mkv("v2.mp4")
+        # 模拟历史重复入库：v1/v2 各有两条记录
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v1", "file": f1, "advertiser_id": "A1"},
+            {"product_id": "P1", "video_id": "v1", "file": f1, "advertiser_id": "A1"},
+            {"product_id": "P1", "video_id": "v2", "file": f2, "advertiser_id": "A1"},
+            {"product_id": "P1", "video_id": "v2", "file": f2, "advertiser_id": "A1"},
+        ])
+        calls = []
+
+        def fake_batch(session, advertiser_id, plan_id, video_paths, tab=None, task_id=""):
+            out = []
+            for p in video_paths:
+                stem = Path(p).stem
+                calls.append(stem)
+                out.append({"status": "uploaded", "ad_id": str(plan_id), "video_id": stem,
+                            "material_id": "m_" + stem, "message": "ok"})
+            return out
+
+        def fake_single(session, advertiser_id, plan_id, video_path, tab=None, task_id=""):
+            stem = Path(video_path).stem
+            calls.append(stem)
+            return {"status": "uploaded", "ad_id": str(plan_id), "video_id": stem,
+                    "material_id": "m_" + stem, "message": "ok"}
+
+        orig_batch, orig_single = up_mod.upload_plan_batch, up_mod.upload_plan_video
+        up_mod.upload_plan_batch, up_mod.upload_plan_video = fake_batch, fake_single
+        try:
+            body = self.main.UploadBody(confirmed=True, dry_run=False, limit=1, account="acc")
+            res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
+        finally:
+            up_mod.upload_plan_batch, up_mod.upload_plan_video = orig_batch, orig_single
+        # 每个唯一视频只提交一次，不会把重复文件塞进批量上传
+        self.assertEqual(sorted(calls), ["v1", "v2"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res.get("remaining_keys"), 0)
+        self.assertEqual(self._pending_count(tid), 0)
+        for vid, fp in (("v1", f1), ("v2", f2)):
+            self.assertTrue(storage.material_ok_for_target(tid, "P1", "A1", "AD1", vid, fp))
+        flows = {f["product_id"]: f for f in self.main._build_product_flows(tid)["products"]}
+        vst = {v["video_id"]: v["upload_status"] for v in flows["P1"]["videos"]}
+        self.assertEqual(vst, {"v1": "uploaded", "v2": "uploaded"})
+
+    def test_platform_duplicate_still_recorded_uploaded(self) -> None:
+        """跨任务/跨商品同计划已有同名视频（平台去重）：当前任务仍记为已回传，不遗留待传。"""
+        from app.workers_py import upload_plan as up_mod
+        from app.upload_queue import build_product_upload_targets
+
+        tid = "t_dup_platform"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "advertiser_name": "子1", "orders": 2},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 2},
+        ])
+        f1 = self._mkv("v1.mp4", "platform")
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v1", "file": f1, "advertiser_id": "A1"},
+        ])
+        build_product_upload_targets(tid, "P1", [{"video_id": "v1", "file": f1}])
+        # 其它任务此前已把同视频传到同计划（平台侧已存在同名素材）
+        storage.record_uploaded_material(
+            "other_task", "P1", f1, name="v1.mp4", video_id="v1",
+            advertiser_id="A1", status="uploaded", message="ok", ad_id="AD1")
+
+        calls = []
+
+        def fake_batch(session, advertiser_id, plan_id, video_paths, tab=None, task_id=""):
+            out = []
+            for p in video_paths:
+                stem = Path(p).stem
+                calls.append(stem)
+                # 平台对重复素材会去重：不新增素材ID，但素材列表里已有该文件
+                out.append({"status": "uploaded", "ad_id": str(plan_id), "video_id": stem,
+                            "material_id": "",
+                            "message": f"计划素材已包含该视频：{p.name}（平台去重未重复新增，视为已存在）"})
+            return out
+
+        def fake_single(session, advertiser_id, plan_id, video_path, tab=None, task_id=""):
+            stem = Path(video_path).stem
+            calls.append(stem)
+            return {"status": "uploaded", "ad_id": str(plan_id), "video_id": stem,
+                    "material_id": "",
+                    "message": f"计划素材已包含该视频：{Path(video_path).name}（平台去重未重复新增，视为已存在）"}
+
+        orig_batch, orig_single = up_mod.upload_plan_batch, up_mod.upload_plan_video
+        up_mod.upload_plan_batch, up_mod.upload_plan_video = fake_batch, fake_single
+        try:
+            body = self.main.UploadBody(confirmed=True, dry_run=False, limit=1, account="acc")
+            res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
+        finally:
+            up_mod.upload_plan_batch, up_mod.upload_plan_video = orig_batch, orig_single
+        self.assertEqual(calls, ["v1"])
+        self.assertEqual(res.get("remaining_keys"), 0)
+        self.assertEqual(self._pending_count(tid), 0)
+        targets = storage.list_upload_targets(tid)
+        self.assertEqual([(r["video_id"], r["status"]) for r in targets], [("v1", "uploaded")])
+        flows = {f["product_id"]: f for f in self.main._build_product_flows(tid)["products"]}
+        self.assertEqual(flows["P1"]["videos"][0]["upload_status"], "uploaded")
+        self.assertEqual(flows["P1"]["accounts"][0]["upload_targets"]["uploaded"], 1)
+
     def test_missing_file_and_no_plan_do_not_stay_pending(self) -> None:
         tid = "t_miss"
         storage.create_task(tid, "2026-12-24")
