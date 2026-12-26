@@ -191,5 +191,31 @@ class UploadPlanConcurrencyTest(unittest.TestCase):
         self.assertEqual(tracker["open_now"], 0)
 
 
+class AutoUploadTabSelectionTest(unittest.TestCase):
+    """自动回传并发槽选标签：本次新建的标签不得被第二个槽再次复用。"""
+
+    def test_created_tab_excluded_from_reuse(self) -> None:
+        from app import main as main_mod
+        infos = [
+            {"type": "page", "targetId": "t1", "browserContextId": "ctx1",
+             "url": "https://qianchuan.jinritemai.com/uni-prom"},
+        ]
+        # 首个槽可以复用用户早已打开的千川工作标签
+        self.assertEqual(
+            main_mod._pick_reusable_qianchuan_tab(infos, "ctx1", set()), "t1")
+        # 后续槽排除本次并发池新建的 t1，必须重新建独立标签（否则并发 2 只有 1 个标签）
+        self.assertEqual(
+            main_mod._pick_reusable_qianchuan_tab(infos, "ctx1", {"t1"}), "")
+        # 其它 browserContext / 非千川标签都不复用
+        self.assertEqual(
+            main_mod._pick_reusable_qianchuan_tab(
+                [{"type": "page", "targetId": "t2", "browserContextId": "ctx2",
+                  "url": "https://qianchuan.jinritemai.com/uni-prom"}], "ctx1", set()), "")
+        self.assertEqual(
+            main_mod._pick_reusable_qianchuan_tab(
+                [{"type": "page", "targetId": "t3", "browserContextId": "ctx1",
+                  "url": "https://compass.jinritemai.com/"}], "ctx1", set()), "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5290,6 +5290,31 @@ def _ignored_reason_brief(ignored) -> str:
     return "、".join(parts)
 
 
+def _pick_reusable_qianchuan_tab(target_infos, want_ctx: str,
+                                 exclude_ids: Optional[Set[str]] = None) -> str:
+    """从已打开的标签中挑一个可复用的千川工作标签（仅并发池首个槽使用）。
+
+    exclude_ids 必须排除本次并发池新建的标签：否则第二个并发槽会把第一个槽刚建的
+    标签当成「既有标签」再复用一次，导致并发 2 实际只有 1 个标签且两线程共用一个标签。
+    """
+    excl = exclude_ids or set()
+    for tinfo in (target_infos or []):
+        if str(tinfo.get("type") or "") != "page":
+            continue
+        tctx = str(tinfo.get("browserContextId") or "")
+        if want_ctx:
+            if tctx != want_ctx:
+                continue
+        elif tctx:
+            continue
+        tid = str(tinfo.get("targetId") or "")
+        if not tid or tid in excl:
+            continue
+        if "qianchuan.jinritemai.com" in str(tinfo.get("url") or "").lower():
+            return tid
+    return ""
+
+
 def _auto_upload_concurrency() -> int:
     """自动回传并发上限：读取运行期 UPLOAD_CONCURRENCY（1..UPLOAD_CONCURRENCY_MAX）。
 
@@ -5341,7 +5366,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         "rejected_spec": 0, "failed": 0, "no_plan": 0,
     }
     dl_ui = {"active": False, "txt": ""}
-    upload_tab_box: Dict[str, object] = {"created": set(), "used_existing": False}
+    upload_tab_box: Dict[str, object] = {
+        "created": set(), "used_existing": False, "first_slot_ready": False}
     upload_tab_lock = threading.Lock()
     upload_ctx_box: Dict[str, object] = {"resolved": False, "ctx": "", "primary": False}
     upload_account_box = {"name": ""}
@@ -5813,22 +5839,16 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                                                "primary": is_primary})
                     want_ctx = str(upload_ctx_box.get("ctx") or "") or None
                     tid = ""
-                    # 仅首次复用已打开的千川工作标签；后续并发槽各自新建独立标签
-                    if not upload_tab_box.get("used_existing"):
-                        for tinfo in (_target_infos(page_obj) or []):
-                            if str(tinfo.get("type") or "") != "page":
-                                continue
-                            tctx = str(tinfo.get("browserContextId") or "")
-                            if want_ctx:
-                                if tctx != want_ctx:
-                                    continue
-                            elif tctx:
-                                continue
-                            if "qianchuan.jinritemai.com" in str(tinfo.get("url") or "").lower():
-                                tid = str(tinfo.get("targetId") or "")
-                                break
+                    created_ids = set(upload_tab_box.get("created") or set())
+                    # 仅并发池**第一个槽**检查是否复用用户早已打开的千川工作标签；
+                    # 本次新建的标签（created_ids）绝不能当作既有标签被后续槽再次复用，
+                    # 否则并发 2 时第二个槽会拿到第一个槽的标签，Chrome 里始终只有 1 个标签。
+                    if not upload_tab_box.get("first_slot_ready"):
+                        tid = _pick_reusable_qianchuan_tab(
+                            _target_infos(page_obj), str(want_ctx or ""), created_ids)
                         if tid:
                             upload_tab_box["used_existing"] = True
+                        upload_tab_box["first_slot_ready"] = True
                     if not tid:
                         create_args = {"url": "https://qianchuan.jinritemai.com/uni-prom"}
                         if want_ctx:
@@ -5885,7 +5905,26 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         upload_pool_state["creating"] = max(
                             0, int(upload_pool_state["creating"]) - 1)
                         if tab_obj is not None:
-                            upload_pool_state["all"].append(tab_obj)
+                            # 防御：同一标签对象/同一 tab_id 绝不能被当成两个并发槽
+                            dup = False
+                            new_tid = str(getattr(tab_obj, "tab_id", "") or "")
+                            for x in upload_pool_state["all"]:
+                                try:
+                                    if x is tab_obj or (
+                                            new_tid and
+                                            str(getattr(x, "tab_id", "") or "") == new_tid):
+                                        dup = True
+                                        break
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            if dup:
+                                _LOG.warning(
+                                    "[自动回传-并发标签池] task=%s 检测到重复标签 tab=%s，"
+                                    "放弃该并发槽避免两线程共用同一标签",
+                                    task_id, new_tid[:10])
+                                tab_obj = None
+                            else:
+                                upload_pool_state["all"].append(tab_obj)
                         upload_pool_cond.notify_all()
                     if tab_obj is None:
                         return None
@@ -6158,6 +6197,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     continue
                 last_gen = cur_gen
                 try:
+                    # 设置页修改并发后下一轮立即生效（不重启任务）
+                    svc.max_workers = _auto_upload_concurrency()
                     ust = svc.run_pending()
                     _LOG.info(
                         "持久化回传队列 task=%s claimed=%d uploaded=%d skipped=%d "
