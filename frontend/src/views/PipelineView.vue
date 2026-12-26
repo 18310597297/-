@@ -37,8 +37,32 @@ function mainAccountTitle(name) {
   if (hit.display_name || hit.account) parts.push(`配置：${hit.display_name || hit.account}`)
   const orgs = (hit.qianchuan_orgs || []).filter((o) => o && (o.org_name || o.ebpid))
   if (orgs.length) {
-    parts.push(`主体：${orgs.map((o) => `${o.org_name || ''}${o.ebpid ? `（${o.ebpid}）` : ''}${o.role ? ` ${o.role}` : ''}`).join('、')}`)
+    parts.push(`组织：${orgs.map((o) => `${o.org_name || ''}${o.ebpid ? `（${o.ebpid}）` : ''}${o.role ? ` ${o.role}` : ''}`).join('、')}`)
   }
+  return parts.join(' · ')
+}
+// 每一行的主账号 = 该行子账号的直接上级千川组织（回传 SSO 按这个组织进入该子账号）
+function rowParentAccountLabel(row) {
+  const a = row?.account || {}
+  const org = String(a.org_name || '').trim()
+  const ebp = String(a.ebpid || '').trim()
+  if (org) return org
+  if (ebp) return ebp
+  return mainAccountLabel(row?.main_account)
+}
+function rowParentAccountTitle(row) {
+  const a = row?.account || {}
+  const parts = []
+  const org = String(a.org_name || '').trim()
+  const ebp = String(a.ebpid || '').trim()
+  if (org || ebp) {
+    parts.push(`子账号上级组织：${org || '-'}${ebp ? `（${ebp}）` : ''}`)
+  }
+  if (a.advertiser_name || a.advertiser_id) {
+    parts.push(`子账号：${a.advertiser_name || a.advertiser_id}${a.advertiser_id && a.advertiser_name ? `（${a.advertiser_id}）` : ''}`)
+  }
+  const parent = mainAccountLabel(row?.main_account)
+  if (parent) parts.push(`巨量主账号：${parent}`)
   return parts.join(' · ')
 }
 
@@ -1655,12 +1679,12 @@ onBeforeUnmount(() => {
             </div>
             <div v-for="row in pagedRows" :key="'row-' + row.key" class="result-row">
               <div class="col-shop">
-                <div class="shop-main-card" :class="{ unknown: !mainAccountLabel(row.main_account) }">
+                <div class="shop-main-card" :class="{ unknown: !rowParentAccountLabel(row) }">
                   <span class="shop-role-tag">主账号</span>
                   <span
                     class="shop-main-name"
-                    :title="mainAccountLabel(row.main_account) ? mainAccountTitle(row.main_account) : '历史任务创建时未保存主账号，且当前无 roster/视频记录可回填；补跑或回传一次会自动补写'"
-                  >{{ mainAccountLabel(row.main_account) || '主账号未知' }}</span>
+                    :title="rowParentAccountLabel(row) ? rowParentAccountTitle(row) : '历史任务未保存子账号的上级组织，且无可用映射可回填'"
+                  >{{ rowParentAccountLabel(row) || '主账号未知' }}</span>
                 </div>
                 <template v-if="row.account">
                   <div class="shop-sub-line">

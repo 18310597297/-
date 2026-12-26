@@ -362,6 +362,43 @@ class UpsertAndStorageTest(UploadTargetsTestBase):
         self.assertEqual(res["task_id"], tid)
         self.assertEqual(storage.get_task(tid)["account"], "shopA")
 
+    def test_each_subaccount_gets_its_own_parent_org(self) -> None:
+        """同一商品下不同子账号应各自带出直接上级组织（不回退成多个组织汇总）。"""
+        import json
+        from unittest import mock
+        from app import main as main_mod
+
+        tid = "t_parent_org"
+        storage.create_task(tid, "2026-12-24", "")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "advertiser_name": "子1", "orders": 2},
+            {"product_id": "P1", "advertiser_id": "A2", "advertiser_name": "子2", "orders": 1},
+        ])
+        storage.replace_plans(tid, [
+            {"advertiser_id": "A1", "ad_id": "ad1", "product_id": "P1", "orders": 2, "ebpid": "E1"},
+            {"advertiser_id": "A2", "ad_id": "ad2", "product_id": "P1", "orders": 1, "ebpid": "E2"},
+        ])
+        cfg = Path(_TMP_DIR) / "parent_org"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "org_accounts.json").write_text(
+            json.dumps({"A1": {"name": "子1", "ebpid": "E1", "org_name": "上级组织A"}}),
+            encoding="utf-8",
+        )
+        (cfg / "account_roster.json").write_text(
+            json.dumps({
+                "date": "2026-12-24", "account": "shopA",
+                "orgs": [{"ebpid": "E2", "org_name": "上级组织B"}],
+                "accounts": [{"advertiser_id": "A2", "ebpid": "E2", "org_name": "上级组织B"}],
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.object(main_mod.config, "DATA_DIR", cfg):
+            flows = main_mod._build_product_flows(tid)
+        prod = flows["products"][0]
+        accs = {a["advertiser_id"]: a for a in prod["accounts"]}
+        self.assertEqual((accs["A1"]["org_name"], accs["A1"]["ebpid"]), ("上级组织A", "E1"))
+        self.assertEqual((accs["A2"]["org_name"], accs["A2"]["ebpid"]), ("上级组织B", "E2"))
+
     def _row(self, **kw) -> dict:
         base = {
             "task_id": "t1", "product_id": "P1", "advertiser_id": "A1",

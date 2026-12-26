@@ -2578,6 +2578,63 @@ def _flow_status_badge(status: str) -> str:
     return "pending"
 
 
+def _adv_parent_org_maps() -> Tuple[Dict[str, dict], Dict[str, str]]:
+    """子账号 → 直接上级千川组织（ebpid/org_name）映射，全部来自取数落盘数据。
+
+    org_accounts.json 保存每个广告户的 ebpid/org_name；account_roster.json 的 accounts/orgs
+    作为补充。都是动态读取，不写死任何账号或组织。
+    """
+    adv_org: Dict[str, dict] = {}
+    ebp_org: Dict[str, str] = {}
+    try:
+        p = (config.DATA_DIR / "org_accounts.json").resolve()
+        if p.exists():
+            raw = json.loads(p.read_text(encoding="utf-8")) or {}
+            if isinstance(raw, dict):
+                for aid, info in raw.items():
+                    if not isinstance(info, dict) or not str(aid or "").strip():
+                        continue
+                    aid_s = str(aid).strip()
+                    eb = str(info.get("ebpid") or "").strip()
+                    on = str(info.get("org_name") or "").strip()
+                    rec = adv_org.setdefault(aid_s, {})
+                    if eb and not rec.get("ebpid"):
+                        rec["ebpid"] = eb
+                    if on and not rec.get("org_name"):
+                        rec["org_name"] = on
+                    if eb and on:
+                        ebp_org.setdefault(eb, on)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        roster = load_account_roster() or {}
+        if isinstance(roster, dict):
+            for o in (roster.get("orgs") or []):
+                if isinstance(o, dict):
+                    eb = str(o.get("ebpid") or "").strip()
+                    on = str(o.get("org_name") or "").strip()
+                    if eb and on:
+                        ebp_org.setdefault(eb, on)
+            for a in (roster.get("accounts") or []):
+                if not isinstance(a, dict):
+                    continue
+                aid_s = str(a.get("advertiser_id") or "").strip()
+                if not aid_s:
+                    continue
+                eb = str(a.get("ebpid") or "").strip()
+                on = str(a.get("org_name") or "").strip()
+                rec = adv_org.setdefault(aid_s, {})
+                if eb and not rec.get("ebpid"):
+                    rec["ebpid"] = eb
+                if on and not rec.get("org_name"):
+                    rec["org_name"] = on
+                if eb and on:
+                    ebp_org.setdefault(eb, on)
+    except Exception:  # noqa: BLE001
+        pass
+    return adv_org, ebp_org
+
+
 def _build_product_flows(task_id: str) -> dict:
     """任务详情「商品全流程」：每个商品ID一条，覆盖 取数→商品卡→下载→回传，并带全部视频。
 
@@ -2603,6 +2660,7 @@ def _build_product_flows(task_id: str) -> dict:
             pass
     up_job = job.get("upload") or {}
     up_results = list(up_job.get("results") or [])
+    adv_org_map, ebp_org_map = _adv_parent_org_maps()
 
     # 回传目标异常元数据（issue_type/frozen/重试次数）索引：用于前端展示分类与可自愈/冻结分组
     try:
@@ -2809,6 +2867,14 @@ def _build_product_flows(task_id: str) -> dict:
         adv = str(pl.get("advertiser_id") or "")
         if pid and adv:
             plans_by_adv_pid.setdefault((pid, adv), []).append(pl)
+        # 由计划里的 ebpid 补全该子账号的直接上级组织（子账号的上一级主账号）
+        if adv and pl.get("ebpid"):
+            _eb = str(pl.get("ebpid") or "").strip()
+            _rec = adv_org_map.setdefault(adv, {})
+            if _eb and not _rec.get("ebpid"):
+                _rec["ebpid"] = _eb
+            if _eb and not _rec.get("org_name") and ebp_org_map.get(_eb):
+                _rec["org_name"] = ebp_org_map[_eb]
         if not pid or pid not in flows:
             continue
         item = flows[pid]
@@ -3036,6 +3102,12 @@ def _build_product_flows(task_id: str) -> dict:
             _covered_vids = tgt_vids_by_adv.get((pid, _adv_key), set())
             _ts_acc["missing_videos"] = max(0, len(_all_vids - _covered_vids)) if _all_vids else 0
             acc["upload_targets"] = _ts_acc
+            # 该子账号的直接上级千川组织（回传 SSO 选主体用的就是它）
+            _pinfo = adv_org_map.get(_adv_key) or {}
+            if not acc.get("ebpid"):
+                acc["ebpid"] = str(_pinfo.get("ebpid") or "")
+            if not acc.get("org_name"):
+                acc["org_name"] = str(_pinfo.get("org_name") or "")
             accounts.append(acc)
         accounts.sort(key=lambda x: (-int(x.get("orders") or 0), -int(x.get("video_count") or 0),
                                       str(x.get("advertiser_id") or "")))
