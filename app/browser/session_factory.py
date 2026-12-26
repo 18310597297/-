@@ -170,11 +170,44 @@ def _first_profile() -> str:
     return "Default"
 
 
+def _owned_marker_path():
+    return Path(config.DATA_DIR) / "chrome_owned.pid"
+
+
+def _read_owned_marker() -> int | None:
+    try:
+        p = _owned_marker_path()
+        if not p.exists():
+            return None
+        txt = p.read_text(encoding="utf-8").strip()
+        return int(txt) if txt.isdigit() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _write_owned_marker(pid: int) -> None:
+    try:
+        _owned_marker_path().write_text(str(int(pid)), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _clear_owned_marker() -> None:
+    try:
+        p = _owned_marker_path()
+        if p.exists():
+            p.unlink()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def set_program_owned(owned: bool) -> None:
     """记录当前 9223 Chrome 是否由本程序启动（供任务/探测收尾判断能否自动关闭）。"""
     global _program_owned, _owned_pid
     _program_owned = bool(owned)
     _owned_pid = None
+    if not _program_owned:
+        _clear_owned_marker()
 
 
 def _chrome_pid_9223() -> int | None:
@@ -200,13 +233,24 @@ def is_program_owned() -> bool:
 
     用户原本就开着的 Chrome 返回 False（收尾禁止自动关闭，避免误关其它罗盘窗口）；
     端口已无 Chrome、或端口上的 Chrome 已换成用户重新打开的进程（PID 变化）时复位为 False。
+    程序启动 Chrome 后会把主进程 PID 落盘，后端重启后仍能识别并关闭遗留的程序 Chrome，
+    避免罗盘使用结束后浏览器窗口残留。
     """
     global _program_owned, _owned_pid
-    if not _program_owned:
-        return False
     if not port_alive(config.CHROME_PORT):
         _program_owned = False
         _owned_pid = None
+        _clear_owned_marker()
+        return False
+    if not _program_owned:
+        saved = _read_owned_marker()
+        if saved:
+            cur = _chrome_pid_9223()
+            if cur is not None and int(cur) == int(saved):
+                _program_owned = True
+                _owned_pid = int(cur)
+                return True
+            _clear_owned_marker()
         return False
     if _owned_pid is None:
         pid = None
@@ -220,12 +264,14 @@ def is_program_owned() -> bool:
             pid = _chrome_pid_9223()
         if pid:
             _owned_pid = int(pid)
+            _write_owned_marker(_owned_pid)
         return True
     cur_pid = _chrome_pid_9223()
     if cur_pid is not None and cur_pid != _owned_pid:
         # 原程序启动的 Chrome 已退出，当前端口上是用户重新打开的 Chrome：不再是本次拥有
         _program_owned = False
         _owned_pid = None
+        _clear_owned_marker()
         return False
     return True
 

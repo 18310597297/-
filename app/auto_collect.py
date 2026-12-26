@@ -225,12 +225,14 @@ def _probe_loop(targets: List[str], interval: int) -> None:
             with _probe_lock:
                 _probe_state["done"] = idx + 1
 
-    # 罗盘账号额度探测完成：关闭本次拉起的 Chrome，避免后台残留窗口
-    if not was_running:
-        try:
+    # 罗盘账号额度探测完成：程序启动的 Chrome 立即关闭，不残留窗口；用户 Chrome 只释放工作标签
+    try:
+        if session_factory.is_program_owned():
             session_factory.close_chrome()
-        except Exception:  # noqa: BLE001
-            pass
+        else:
+            session_factory.detach_current()
+    except Exception:  # noqa: BLE001
+        pass
     with _probe_lock:
         _probe_state.update({"running": False, "finished_at": int(time.time())})
         _probe_thread = None

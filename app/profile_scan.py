@@ -356,21 +356,18 @@ def _runner(names: List[str], capture: bool, on_done=None, trigger: str = "manua
             json.dump(report, f, ensure_ascii=False, indent=1)
     except Exception:
         pass
-    # 罗盘/账号探测完成：仅当本次扫描是自己拉起 Chrome（扫描前用户没有运行 Chrome）时才关闭，
-    # 避免误关用户原本开着/其它罗盘 Chrome 窗口；用户主动中止扫描时也不关闭，便于接管页面。
-    if not stopped:
-        if chrome_was_running:
-            _LOG.info("[账号扫描] 探测完成：Chrome 为用户原有窗口，保留不关闭")
+    # 罗盘/账号扫描结束（含用户主动中止）：程序启动的 Chrome 立即关闭，不残留窗口；
+    # 用户手动启动的 Chrome 只释放工作标签，不关闭用户浏览器。
+    try:
+        from app.browser.session_factory import close_chrome, detach_current, is_program_owned
+        if is_program_owned():
+            closed = close_chrome()
+            _LOG.info("[账号扫描] 扫描结束立即关闭本次启动的 Chrome: %s", closed)
         else:
-            try:
-                from app.browser.session_factory import close_chrome, is_program_owned
-                if is_program_owned():
-                    closed = close_chrome()
-                    _LOG.info("[账号扫描] 探测完成已关闭本次启动的 Chrome: %s", closed)
-                else:
-                    _LOG.info("[账号扫描] 探测完成：未确认 Chrome 由本次启动，保留不关闭")
-            except Exception as e:  # noqa: BLE001
-                _LOG.warning("[账号扫描] 探测完成关闭 Chrome 失败: %s", str(e)[:160])
+            detach_current()
+            _LOG.info("[账号扫描] 扫描结束：Chrome 为用户原有窗口，已释放工作标签不关闭")
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("[账号扫描] 扫描结束关闭 Chrome 失败: %s", str(e)[:160])
     with _LOCK:
         _STATE.update(running=False, current="", finished_at=_now(), stopped=stopped,
                       results=[_summary(x) for x in results],

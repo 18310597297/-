@@ -85,14 +85,19 @@ _BROWSER_BUSY = threading.Lock()
 
 
 def _close_chrome_after_probe(reason: str = "") -> None:
-    """账号/罗盘探测结束后关闭 Chrome（登录态已落盘保留），避免探测完残留浏览器窗口。
+    """账号/罗盘探测或任务收尾：关闭本次程序使用的 Chrome（登录态已落盘保留），不残留窗口。
 
-    仅关闭本次由程序启动的 Chrome；用户原本就有 Chrome（可能开着其它罗盘窗口）时保留不关闭。
+    程序启动的 Chrome（含后端重启前由程序启动、PID 落盘可识别的遗留 Chrome）一律立即关闭；
+    若是用户手动启动的 Chrome，则只释放本次探测创建的工作标签，不关闭用户浏览器。
     """
     try:
-        from .browser.session_factory import close_chrome, is_program_owned
+        from .browser.session_factory import close_chrome, detach_current, is_program_owned
         if not is_program_owned():
-            _LOG.info("[探测收尾] %s 结束：Chrome 非本次启动（或用户原有），保留不关闭", reason)
+            try:
+                detach_current()
+            except Exception:  # noqa: BLE001
+                pass
+            _LOG.info("[探测收尾] %s 结束：Chrome 非本次启动（或用户原有），已释放工作标签", reason)
             return
         res = close_chrome()
         _LOG.info("[探测收尾] %s 已关闭本次启动的 Chrome: %s", reason, res)
@@ -1766,8 +1771,8 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
         }
     finally:
         try:
-            # 仅为本次探测拉起 Chrome 时，探测结束自动关闭；原本已运行的 Chrome 保留
-            if probe_started and not was_running:
+            # 罗盘额度探测结束立即关闭程序启动的 Chrome（含之前遗留的），不残留窗口
+            if probe_started:
                 _close_chrome_after_probe("quota_refresh")
         except Exception:  # noqa: BLE001
             pass
@@ -2062,8 +2067,8 @@ def api_login_check(account: Optional[str] = None):
         raise HTTPException(500, "登录检测失败：" + str(e).splitlines()[0][:200])
     finally:
         try:
-            # 本次检测若由系统拉起 Chrome，检测完成后关闭；用户原本打开的 Chrome 保留
-            if probe_started and not was_running:
+            # 检测结束立即关闭程序启动的 Chrome（含之前遗留的），不残留窗口
+            if probe_started:
                 _close_chrome_after_probe("login_check")
         except Exception:  # noqa: BLE001
             pass
@@ -2213,9 +2218,9 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True,
     finally:
         if busy_acquired:
             try:
-                # 账号/罗盘探测完成：若本次验证拉起了 Chrome 则关闭避免残留；
-                # 但由后续任务串联调用（keep_chrome=True 且验证通过）时保留 Chrome，避免关闭后马上又自动拉起。
-                if not port_was_alive and not (keep_chrome and probe_ok):
+                # 账号/罗盘探测完成：立即关闭程序启动的 Chrome 避免残留；
+                # 仅一键流程串联调用（keep_chrome=True 且验证通过）时保留 Chrome 交给后续任务使用。
+                if not (keep_chrome and probe_ok):
                     _close_chrome_after_probe("env_verify")
             except Exception:  # noqa: BLE001
                 pass
@@ -2403,15 +2408,8 @@ def api_env_verify_all(restore: bool = True):
                 item["error"] = str(e).splitlines()[0][:200]
             results.append(item)
 
-    if restore and original and port_was_alive:
-        try:
-            switch_to_profile(original)
-        except Exception:
-            pass
-    elif not port_was_alive:
-        # 罗盘/账号全部探测完成：仅当本次拉起了 Chrome（原本未运行）才自动关闭，不残留窗口；
-        # 用户原本开着 Chrome 时保留，避免误关其它罗盘窗口。
-        _close_chrome_after_probe("env_verify_all")
+    # 罗盘/账号全部探测结束：立即关闭程序启动的 Chrome（登录态已落盘），不残留窗口
+    _close_chrome_after_probe("env_verify_all")
 
     reliable = [r for r in results if r.get("ok") and r.get("quota", {}).get("remaining") is not None]
     best = reliable[0] if reliable else next((r for r in results if r.get("ok")), None)
@@ -5378,9 +5376,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         后立刻开始下一步时与这里的关闭/清理并发，出现“任务结束后又自动拉起 Chrome/误关窗口”。
 
         - 停止自动回传线程并清理本次创建的罗盘临时标签；
-        - 仅当 Chrome 是本次由程序启动且无剩余待回传时才关闭整个浏览器；
-        - 用户原本开着 Chrome（可能还有其它罗盘窗口）时绝不自动关闭，只释放当前工作会话；
-        - 仍有待回传/失败目标时保留 Chrome 供后续回传复用，避免结束后又重新拉起。
+        - Chrome 是程序启动的（含之前遗留、PID 可识别）时，下载/回传使用结束立即关闭整个浏览器，
+          登录态已落盘，后续补跑回传会按需重新拉起，不再常驻占用；
+        - 用户手动启动的 Chrome 绝不自动关闭，只释放当前工作会话。
         """
         nonlocal _cleanup_done
         if _cleanup_done:
@@ -5410,23 +5408,13 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             pass
         try:
             from .browser import session_factory as _sf
-            try:
-                _ts_tail = storage.upload_targets_summary(task_id)
-                _remain_upload = sum(int(_ts_tail.get(k) or 0)
-                                     for k in ("pending", "running", "failed"))
-            except Exception:  # noqa: BLE001
-                _remain_upload = 0
             if _sf.is_program_owned():
-                if _remain_upload <= 0:
-                    _sf.close_chrome()
-                    _LOG.info("下载阶段结束自动关闭本次启动的 Chrome task=%s", task_id)
-                else:
-                    _sf.detach_current()
-                    _LOG.info("下载阶段结束保留 Chrome 供后续回传复用 task=%s remaining=%d",
-                              task_id, _remain_upload)
+                # 罗盘/下载使用结束立即关闭程序启动的 Chrome（登录态已落盘，补跑回传会按需重开）
+                _sf.close_chrome()
+                _LOG.info("下载阶段结束立即关闭本次启动的 Chrome task=%s", task_id)
             else:
                 _sf.detach_current()
-                _LOG.info("下载阶段结束保留用户 Chrome（不自动关闭）task=%s", task_id)
+                _LOG.info("下载阶段结束释放会话（用户 Chrome 不自动关闭）task=%s", task_id)
         except Exception:  # noqa: BLE001
             pass
 
@@ -8072,18 +8060,13 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
         _cleanup_done = True
         try:
             from .browser import session_factory as _sf
-            try:
-                _ts = storage.upload_targets_summary(task_id)
-                _remain = sum(int(_ts.get(k) or 0) for k in ("pending", "running", "failed"))
-            except Exception:  # noqa: BLE001
-                _remain = 0
-            if _sf.is_program_owned() and _remain <= 0:
+            if _sf.is_program_owned():
+                # 任务结束立即关闭程序启动的 Chrome（登录态已落盘，下次补跑按需重开）
                 _sf.close_chrome()
-                _LOG.info("回传任务结束自动关闭本次启动的 Chrome task=%s", task_id)
+                _LOG.info("回传任务结束立即关闭本次启动的 Chrome task=%s", task_id)
             else:
                 _sf.detach_current()
-                _LOG.info("回传任务结束保留 Chrome task=%s owned=%s remaining=%d",
-                          task_id, _sf.is_program_owned(), _remain)
+                _LOG.info("回传任务结束释放会话（用户 Chrome 不自动关闭）task=%s", task_id)
         except Exception:  # noqa: BLE001
             pass
 

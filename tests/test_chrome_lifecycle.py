@@ -41,6 +41,33 @@ class OwnershipTest(unittest.TestCase):
         with mock.patch.object(sf, "port_alive", return_value=True):
             self.assertFalse(sf.is_program_owned())
 
+    def test_owned_marker_recognizes_program_chrome_after_restart(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="juliang_owned_"))
+        try:
+            with mock.patch.object(sf.config, "DATA_DIR", tmp):
+                marker = tmp / "chrome_owned.pid"
+                marker.write_text("4321", encoding="utf-8")
+                # 模拟后端重启：内存中的 owned 标记丢失，但 PID 落盘仍在
+                sf.set_program_owned(True)
+                marker.write_text("4321", encoding="utf-8")
+                sf._program_owned = False
+                sf._owned_pid = None
+                with mock.patch.object(sf, "port_alive", return_value=True), \
+                        mock.patch.object(sf, "_chrome_pid_9223", return_value=4321):
+                    self.assertTrue(sf.is_program_owned())
+                # PID 不一致（用户自己重开了 Chrome）→ 不是程序拥有，并清除标记
+                sf._program_owned = False
+                sf._owned_pid = None
+                marker.write_text("4321", encoding="utf-8")
+                with mock.patch.object(sf, "port_alive", return_value=True), \
+                        mock.patch.object(sf, "_chrome_pid_9223", return_value=9999):
+                    self.assertFalse(sf.is_program_owned())
+                self.assertFalse(marker.exists())
+        finally:
+            sf.set_program_owned(False)
+            sf._program_owned = False
+            sf._owned_pid = None
+
     def test_detach_current_keeps_browser_for_non_attach(self) -> None:
         class _FakeSession:
             attach = False
@@ -87,9 +114,11 @@ class ProbeCloseGuardTest(unittest.TestCase):
         from app import main as main_mod
 
         with mock.patch.object(sf, "is_program_owned", return_value=False), \
+                mock.patch.object(sf, "detach_current") as m_detach, \
                 mock.patch.object(sf, "close_chrome") as m_close:
             main_mod._close_chrome_after_probe("unit")
         m_close.assert_not_called()
+        m_detach.assert_called_once()
 
     def test_close_after_probe_closes_when_owned(self) -> None:
         from app import main as main_mod
@@ -123,12 +152,18 @@ class ProfileScanLifecycleTest(unittest.TestCase):
         return m_close, m_detach
 
     def test_scan_keeps_user_existing_chrome(self) -> None:
-        m_close, m_detach = self._run_scan(chrome_was_running=True)
+        # 用户手动启动的 Chrome（非程序拥有）：扫描结束释放工作标签但不关闭浏览器
+        m_close, m_detach = self._run_scan(chrome_was_running=True, owned=False)
         m_close.assert_not_called()
         self.assertGreaterEqual(m_detach.call_count, 1)
 
     def test_scan_closes_only_program_started_chrome(self) -> None:
         m_close, _ = self._run_scan(chrome_was_running=False, owned=True)
+        m_close.assert_called_once()
+
+    def test_scan_closes_owned_chrome_even_if_was_running(self) -> None:
+        # 程序之前启动遗留的 Chrome（PID 可识别为程序拥有）：扫描结束也必须立即关闭
+        m_close, _ = self._run_scan(chrome_was_running=True, owned=True)
         m_close.assert_called_once()
 
     def test_scan_started_chrome_but_not_owned_keeps_open(self) -> None:
@@ -172,7 +207,7 @@ class TaskUploadCleanupTest(unittest.TestCase):
         m_close2.assert_called_once()
         m_detach2.assert_not_called()
 
-    def test_upload_task_keeps_owned_chrome_when_pending_remains(self) -> None:
+    def test_upload_task_closes_owned_chrome_even_when_pending_remains(self) -> None:
         from app import main as main_mod
 
         class _Body:
@@ -190,8 +225,8 @@ class TaskUploadCleanupTest(unittest.TestCase):
                 mock.patch.object(sf, "close_chrome") as m_close, \
                 mock.patch.object(sf, "detach_current") as m_detach:
             main_mod._run_upload_task("t_upload_lifecycle", _Body(), "P1", _TMP_DIR)
-        m_close.assert_not_called()
-        m_detach.assert_called()
+        m_close.assert_called_once()
+        m_detach.assert_not_called()
 
 
 if __name__ == "__main__":
