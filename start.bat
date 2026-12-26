@@ -182,6 +182,152 @@ BACKEND_URL = f"http://{PROBE_HOST}:{WEB_PORT}"
 # 当前目录还没有项目代码时，从这个仓库自动拉取
 REPO_URL = os.environ.get("JULIANG_REPO_URL", "https://github.com/18310597297/-.git")
 
+# Windows Job Object（KILL_ON_JOB_CLOSE）：启动器/终端断开时由系统回收全部子进程与后代（含 Chrome）
+_JOB_HANDLE = None
+
+
+def _process_alive(pid: int) -> bool:
+    """判断 PID 是否存活（Windows 用 OpenProcess/GetExitCodeProcess，其它平台 os.kill 0）。"""
+    if not pid or int(pid) <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            h = k32.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return int(code.value) == 259
+            finally:
+                k32.CloseHandle(h)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _create_kill_on_close_job():
+    """创建 Job Object（关闭句柄即杀掉组内所有进程）；非 Windows 返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            k32.CloseHandle(job)
+            return None
+        return job
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _assign_process_to_job(job, pid: int) -> bool:
+    """把子进程加入 Job Object（其后代默认继承该 Job，终端断开时一并终止）。"""
+    if not job or not pid or os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        # PROCESS_SET_QUOTA(0x0100) | PROCESS_TERMINATE(0x0001)，AssignProcessToJobObject 所需
+        h = k32.OpenProcess(0x0100 | 0x0001, False, int(pid))
+        if not h:
+            return False
+        try:
+            return bool(k32.AssignProcessToJobObject(job, h))
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _terminate_job(job) -> None:
+    """立即终止 Job Object 内全部进程（含后端派生的 Chrome 等后代）并关闭句柄。"""
+    if not job:
+        return
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.TerminateJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.TerminateJobObject(job, 1)
+            k32.CloseHandle(job)
+    except Exception:  # noqa: BLE001
+        pass
+
 # (import 名, 安装名) —— 运行必需的第三方包；Py3.8 使用兼容旧版本
 if sys.version_info < (3, 9):
     REQUIRED_PKGS = [
@@ -1196,10 +1342,10 @@ def _stop_port(port: int, label: str, pid_file: Path = None) -> bool:
 
 
 def _launch_child(cmd, cwd, log_path: Path, pid_path: Path) -> subprocess.Popen:
-    """作为当前启动终端的子进程启动服务（关闭启动终端时前后端一并终止）。
+    """作为当前启动终端的子进程启动服务（终端断开/关闭时前后端及后代一并终止）。
 
-    不脱离控制台、不新建进程组，服务进程与启动终端处于同一控制台/Job 中，
-    关闭窗口或按 Ctrl+C 时系统会连同服务进程一起终止。
+    不脱离控制台、不新建进程组；子进程加入 KILL_ON_JOB_CLOSE 的 Job Object，
+    启动器进程退出、终端断开或被结束时由系统回收全部子进程与后代（含 Chrome）。
     """
     out = open(log_path, "wb")
     proc = subprocess.Popen(
@@ -1207,6 +1353,7 @@ def _launch_child(cmd, cwd, log_path: Path, pid_path: Path) -> subprocess.Popen:
         stdin=subprocess.DEVNULL, close_fds=True,
     )
     out.close()
+    _assign_process_to_job(_JOB_HANDLE, proc.pid)
     try:
         pid_path.write_text(str(proc.pid), encoding="ascii")
     except Exception:
@@ -1215,7 +1362,8 @@ def _launch_child(cmd, cwd, log_path: Path, pid_path: Path) -> subprocess.Popen:
 
 
 def _hold_services(procs) -> None:
-    """前台驻留等待服务进程，直到启动终端被关闭或服务异常退出时统一终止。"""
+    """前台驻留等待服务进程，直到启动终端断开/关闭或服务异常退出时统一终止。"""
+    parent_pid = os.getppid()
     try:
         while True:
             exited = [(name, p) for name, p in procs if p.poll() is not None]
@@ -1223,9 +1371,13 @@ def _hold_services(procs) -> None:
                 name, p = exited[0]
                 log(f"\n[中止] {name}进程已退出（退出码 {p.returncode}），正在终止其余服务…")
                 raise SystemExit(1)
-            time.sleep(1)
+            # 终端/启动器父进程消失（终端断开）→ 立即停止全部服务，不继续后台执行
+            if parent_pid and not _process_alive(parent_pid):
+                log("\n[断开] 启动终端已断开，正在停止前后端及所有子程序…")
+                raise SystemExit(0)
+            time.sleep(0.5)
     except KeyboardInterrupt:
-        log("\n[停止] 收到 Ctrl+C，正在终止前后端服务…")
+        log("\n[停止] 收到 Ctrl+C，正在终止前后端及所有子程序…")
     finally:
         for _, p in procs:
             if p.poll() is None:
@@ -1241,6 +1393,8 @@ def _hold_services(procs) -> None:
                     p.kill()
                 except Exception:
                     pass
+        # Job Object 兜底：连同后端派生的 Chrome 等后代一起终止
+        _terminate_job(_JOB_HANDLE)
 
 
 def start_backend() -> subprocess.Popen:
@@ -1357,6 +1511,10 @@ def main() -> int:
             return 1
         run_validation()
         push_if_needed(can_push, note)
+        global _JOB_HANDLE
+        _JOB_HANDLE = _create_kill_on_close_job()
+        if _JOB_HANDLE is None and os.name == "nt":
+            log("[提示] 创建终端绑定 Job 失败，将依赖父进程监控停止服务")
         backend = start_backend()
         try:
             frontend = start_frontend()

@@ -699,9 +699,99 @@ def api_auto_collect_probe_status():
     return auto_collect.probe_status()
 
 
+# 启动终端 PID：终端断开（父进程退出）时用于自动停止全部后台任务/浏览器并退出
+_TERMINAL_PARENT_PID = 0
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断指定 PID 是否仍存活（终端断开检测；无法判断时按存活处理避免误杀）。"""
+    if not pid or int(pid) <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return int(code.value) == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _terminal_watchdog(parent_pid: int) -> None:
+    """监控启动终端：一旦终端断开/父进程消失，立即停止任务与浏览器并退出进程。
+
+    配合启动器的 Windows Job Object（终端关闭时系统直接回收子进程），
+    这里覆盖直接命令行启动 uvicorn 的场景，保证终端断开后不继续执行。
+    """
+    while True:
+        time.sleep(1.0)
+        if _pid_alive(parent_pid):
+            continue
+        try:
+            _LOG.warning(
+                "[终端断开] 启动终端已断开（parent=%s），停止全部任务/浏览器并退出", parent_pid)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            with _JOBS_LOCK:
+                for _jid, _j in list(_JOBS.items()):
+                    if isinstance(_j, dict):
+                        _j["running"] = False
+                        _j["stop_requested"] = True
+                        _j["message"] = "终端已断开，任务已停止"
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from .browser.session_factory import close_chrome as _close_chrome
+            _close_chrome()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from . import scheduler as _sched
+            _sched.stop_scheduler()
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(0)
+
+
 @app.on_event("startup")
 def _startup() -> None:
+    global _TERMINAL_PARENT_PID
     storage.init_db()
+    # 终端断开保护：父进程（启动终端/启动器）消失即停止所有任务与浏览器并退出
+    try:
+        if os.environ.get("JULIANG_DISABLE_TERMINAL_WATCH", "").strip().lower() not in (
+            "1", "true", "yes", "on",
+        ):
+            _TERMINAL_PARENT_PID = int(os.getppid() or 0)
+            if _TERMINAL_PARENT_PID > 0:
+                threading.Thread(
+                    target=_terminal_watchdog, args=(_TERMINAL_PARENT_PID,),
+                    daemon=True, name="terminal-watchdog",
+                ).start()
+    except Exception as e:  # noqa: BLE001
+        print("[startup] terminal_watchdog 启动异常:", e)
     # 启动自动采集：零浏览器快照 + 可选后台额度探测（默认关闭，JULIANG_STARTUP_QUOTA_SCAN=1 开启）
     try:
         from . import auto_collect
