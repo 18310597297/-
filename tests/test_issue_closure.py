@@ -312,6 +312,30 @@ class AuthExpiredSkipTest(ClosureTestBase):
         self.assertFalse(upload_plan._auth_expired_popup(t2))
         self.assertFalse(upload_plan._auth_expired_skip_hit(t2))
 
+    def test_auth_popup_matches_real_modal_dom_and_slots_tab(self) -> None:
+        captured = {}
+
+        class SlottedTab:
+            __slots__ = ("url",)
+
+            def __init__(self) -> None:
+                self.url = ""
+
+            def run_js(self, js, timeout=8):
+                captured["js"] = js
+                return True
+
+        tab = SlottedTab()
+        with mock.patch.object(upload_plan.time, "sleep", lambda *_a: None):
+            self.assertTrue(upload_plan._auth_expired_popup(tab))
+        # 真实弹窗 DOM：.tools-vmok-plugin-modal__body 内的 div.operate-button 我知道了
+        self.assertIn(".tools-vmok-plugin-modal__body", captured["js"])
+        self.assertIn("operate-button", captured["js"])
+        # 标签对象不可 setattr 时也要能命中跳过标记（全局表兜底）
+        self.assertTrue(upload_plan._auth_expired_skip_hit(tab))
+        upload_plan._clear_auth_expired(tab)
+        self.assertFalse(upload_plan._auth_expired_skip_hit(tab))
+
     def test_upload_plan_video_skips_on_auth_popup(self) -> None:
         class FakeSet:
             def activate(self):

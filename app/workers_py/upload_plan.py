@@ -1077,10 +1077,38 @@ return (function(){
 
 
 _AUTH_EXPIRED_MARK = "_jl_auth_expired_skip"
+_AUTH_EXPIRED_TABS: set = set()  # 已命中授权失效弹窗的标签 id（兼容标签对象不可 setattr 的情况）
+_AUTH_EXPIRED_TABS_LOCK = threading.Lock()
 _AUTH_EXPIRED_SKIP_MSG = (
     "页面提示「以下全域投放授权已失效，相关全域投放不可用」：已自动跳过该计划素材上传，"
     "按正常结束处理（不计入未完成上传，无需重试）"
 )
+
+
+def _clear_auth_expired(tab) -> None:
+    """清掉标签上的授权失效跳过标记（新一次上传/复查开始前调用）。"""
+    try:
+        with _AUTH_EXPIRED_TABS_LOCK:
+            _AUTH_EXPIRED_TABS.discard(id(tab))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        setattr(tab, _AUTH_EXPIRED_MARK, False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _mark_auth_expired(tab) -> None:
+    """标记标签已命中授权失效弹窗。"""
+    try:
+        with _AUTH_EXPIRED_TABS_LOCK:
+            _AUTH_EXPIRED_TABS.add(id(tab))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        setattr(tab, _AUTH_EXPIRED_MARK, True)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _body_auth_expired(body: str) -> bool:
@@ -1103,11 +1131,6 @@ def _auth_expired_popup(tab) -> bool:
     js = """
 return (function(){
   function norm(s){return (s||'').replace(/\\s+/g,' ').trim();}
-  var bt=norm(document.body?document.body.innerText:'');
-  var hit=bt.indexOf('全域投放授权已失效')>=0
-       || (bt.indexOf('全域投放')>=0 && bt.indexOf('授权已失效')>=0)
-       || bt.indexOf('相关全域投放不可用')>=0;
-  if(!hit) return false;
   function vis(e){
     if(!e) return false;
     var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
@@ -1115,24 +1138,50 @@ return (function(){
     if(st.display==='none'||st.visibility==='hidden'||st.opacity==='0') return false;
     return true;
   }
-  var els=document.querySelectorAll('button,a,[role="button"],span,div');
+  function hitAny(t){
+    return t.indexOf('全域投放授权已失效')>=0
+        || (t.indexOf('全域投放')>=0 && t.indexOf('授权已失效')>=0)
+        || t.indexOf('相关全域投放不可用')>=0;
+  }
+  // 1) 优先按真实弹窗结构识别：.tools-vmok-plugin-modal__body 内的标题
+  var modal=document.querySelector('.tools-vmok-plugin-modal__body');
+  var hit=false;
+  if(modal && vis(modal) && hitAny(norm(modal.innerText))) hit=true;
+  // 2) 兜底：页面可见文本命中（innerText 不含隐藏元素）
+  if(!hit){
+    var bt=norm(document.body?document.body.innerText:'');
+    hit=hitAny(bt);
+  }
+  if(!hit) return false;
+  // 关闭弹窗：该弹窗按钮是 div.operate-button『我知道了』（不是 button 标签）
   var cands=[];
-  for(var i=0;i<els.length;i++){
-    var e=els[i]; var t=norm(e.innerText);
-    if(t!=='我知道了' && t!=='知道了') continue;
-    if(!vis(e)) continue;
-    cands.push(e);
+  var sels=['.tools-vmok-plugin-modal__body .operate-button',
+            '.tools-vmok-plugin-modal__body .operate div'];
+  for(var s=0;s<sels.length;s++){
+    var ns=document.querySelectorAll(sels[s]);
+    for(var j=0;j<ns.length;j++){
+      var t=norm(ns[j].innerText);
+      if((t==='我知道了' || t==='知道了') && vis(ns[j])) cands.push(ns[j]);
+    }
+  }
+  if(!cands.length){
+    var els=document.querySelectorAll('button,a,[role="button"],span,div');
+    for(var i=0;i<els.length;i++){
+      var e=els[i]; var et=norm(e.innerText);
+      if(et!=='我知道了' && et!=='知道了') continue;
+      if(!vis(e)) continue;
+      cands.push(e);
+    }
   }
   cands.sort(function(a,b){return (a.innerText||'').length-(b.innerText||'').length;});
-  for(var k=0;k<cands.length;k++){
+  for(var k=0;k<cands.length && k<2;k++){
     var x=cands[k];
-    var target=x.closest('button,a,[role="button"]')||x;
+    try{ x.click(); }catch(err){}
     try{
       ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){
-        target.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,view:window}));
+        x.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,view:window}));
       });
     }catch(err){}
-    try{ target.click(); }catch(err){}
   }
   return true;
 })()
@@ -1142,10 +1191,7 @@ return (function(){
     except Exception:  # noqa: BLE001
         hit = False
     if hit:
-        try:
-            setattr(tab, _AUTH_EXPIRED_MARK, True)
-        except Exception:  # noqa: BLE001
-            pass
+        _mark_auth_expired(tab)
         _LOG.warning("[上传跳过-全域投放授权失效] %s", _AUTH_EXPIRED_SKIP_MSG)
         time.sleep(0.5)
     return hit
@@ -1153,6 +1199,12 @@ return (function(){
 
 def _auth_expired_skip_hit(tab) -> bool:
     """当前上传标签是否已命中「全域投放授权失效」弹窗（命中即跳过并按正常结束）。"""
+    try:
+        with _AUTH_EXPIRED_TABS_LOCK:
+            if id(tab) in _AUTH_EXPIRED_TABS:
+                return True
+    except Exception:  # noqa: BLE001
+        pass
     try:
         return bool(getattr(tab, _AUTH_EXPIRED_MARK, False))
     except Exception:  # noqa: BLE001
@@ -1681,10 +1733,7 @@ def check_plan_status(session, advertiser_id: str, plan_id: str, tab=None,
             return _out("error", f"无法取得工作标签：{str(e)[:160]}")
     if tab is None:
         return _out("error", "目标 profile 没有可用工作标签")
-    try:
-        setattr(tab, _AUTH_EXPIRED_MARK, False)
-    except Exception:  # noqa: BLE001
-        pass
+    _clear_auth_expired(tab)
     url = QC_UNI_PROM.format(aavid=advertiser_id)
     try:
         for _ in (1, 2):
@@ -2059,10 +2108,7 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
     if tab is None:
         return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                 "message": "目标 profile 没有可用工作标签（未创建/CDP 上下文异常）"}
-    try:
-        setattr(tab, _AUTH_EXPIRED_MARK, False)  # 新一次上传：清掉上一次的授权失效跳过标记
-    except Exception:  # noqa: BLE001
-        pass
+    _clear_auth_expired(tab)  # 新一次上传：清掉上一次的授权失效跳过标记
     url = QC_UNI_PROM.format(aavid=advertiser_id)
     try:
         # 每次进入前重新导航，清掉上一次的抽屉/弹窗/选择账户状态。
@@ -2523,10 +2569,7 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths,
             return _err_rest("failed", f"无法取得目标 profile 的工作标签：{str(e)[:160]}")
     if tab is None:
         return _err_rest("failed", "目标 profile 没有可用工作标签（未创建/CDP 上下文异常）")
-    try:
-        setattr(tab, _AUTH_EXPIRED_MARK, False)  # 新一次上传：清掉上一次的授权失效跳过标记
-    except Exception:  # noqa: BLE001
-        pass
+    _clear_auth_expired(tab)  # 新一次上传：清掉上一次的授权失效跳过标记
 
     url = QC_UNI_PROM.format(aavid=advertiser_id)
     try:
