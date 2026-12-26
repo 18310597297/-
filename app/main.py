@@ -7066,6 +7066,10 @@ def _repair_video_paths(task_id: str) -> int:
     fallback_dir = config.FILES_DIR / str(task_id)
     valid_by_key: Dict[Tuple[str, str], str] = {}
     valid_ids: Dict[Tuple[str, str], int] = {}
+    # 从本任务已有有效路径反推可能的下载根（<root>/<task_id>/<pid>/<file>），
+    # 兼容用户多次改保存目录或直接搬盘的情况
+    extra_roots: List[Path] = []
+    tid_seg = str(task_id)
     for v in rows:
         fp = str(v.get("file_path") or "")
         if not fp or not os.path.exists(fp):
@@ -7073,9 +7077,24 @@ def _repair_video_paths(task_id: str) -> int:
         key = (str(v.get("product_id") or ""), os.path.normcase(os.path.basename(fp)))
         valid_by_key.setdefault(key, fp)
         valid_ids.setdefault(key, int(v.get("id") or 0))
+        try:
+            parts = Path(fp).parts
+            if tid_seg in parts:
+                idx = len(parts) - 1 - parts[::-1].index(tid_seg)
+                if idx > 0:
+                    root = Path(*parts[:idx]) / tid_seg
+                    if root not in extra_roots:
+                        extra_roots.append(root)
+        except Exception:  # noqa: BLE001
+            pass
+    cand_roots: List[Path] = []
+    for d0 in [out_dir, *extra_roots, fallback_dir]:
+        if d0 is not None and d0 not in cand_roots:
+            cand_roots.append(d0)
     changed = 0
     drop_ids: List[int] = []
     drop_pids: set = set()
+    drop_cnt: Dict[str, int] = {}
     for v in rows:
         fp = str(v.get("file_path") or "")
         if fp and os.path.exists(fp):
@@ -7087,7 +7106,7 @@ def _repair_video_paths(task_id: str) -> int:
             continue
         key = (pid, os.path.normcase(base))
         found = ""
-        for cand_dir in (out_dir, fallback_dir):
+        for cand_dir in cand_roots:
             if cand_dir is None:
                 continue
             cand = cand_dir / pid / base
@@ -7104,12 +7123,18 @@ def _repair_video_paths(task_id: str) -> int:
                 changed += 1
                 valid_by_key[key] = found
                 valid_ids[key] = vid
+                try:
+                    storage.update_upload_target_file_paths(
+                        task_id, pid, str(v.get("video_id") or Path(found).stem), fp, found)
+                except Exception:  # noqa: BLE001
+                    pass
             continue
         # 同视频已有有效记录（或文件本来就在有效行上）：当前行是重复失效行，清掉避免虚增/滞留待回传
         if key in valid_ids and vid:
             drop_ids.append(vid)
             if pid:
                 drop_pids.add(pid)
+                drop_cnt[pid] = drop_cnt.get(pid, 0) + 1
     dropped = 0
     if drop_ids:
         try:
@@ -7117,7 +7142,8 @@ def _repair_video_paths(task_id: str) -> int:
         except Exception as e:  # noqa: BLE001
             _LOG.warning("清理重复失效视频行失败 task=%s: %s", task_id, str(e)[:160])
     if dropped and drop_pids:
-        # 去重后同步 downloads 的累计数量，避免「已下载」仍按旧的含重复行数值展示而与明细对不上
+        # 去重后同步 downloads 的累计数量/目标数（目标数扣除被清理的重复行），
+        # 避免「已下载」仍按旧的含重复行数值展示而与明细对不上，也避免把清理掉的行算成缺失
         try:
             cnt_map: Dict[str, int] = {}
             byte_map: Dict[str, int] = {}
@@ -7133,13 +7159,16 @@ def _repair_video_paths(task_id: str) -> int:
                     continue
                 cnt = cnt_map.get(pv, 0)
                 b = byte_map.get(pv, 0)
-                tgt = max(int(d.get("target_videos") or 0),
-                          int(d.get("expected_videos") or 0), cnt)
+                dc = int(drop_cnt.get(pv, 0))
+                old_tgt = max(int(d.get("target_videos") or 0),
+                              int(d.get("expected_videos") or 0))
+                tgt = max(cnt, old_tgt - dc)
                 storage.upsert_download(
                     task_id, pv,
                     video_count=cnt, downloaded_videos=cnt,
                     video_bytes=b, file_size=b,
-                    target_videos=tgt, missing_videos=max(0, tgt - cnt),
+                    target_videos=tgt, expected_videos=max(cnt, int(d.get("expected_videos") or 0) - dc),
+                    missing_videos=max(0, tgt - cnt),
                 )
         except Exception as e:  # noqa: BLE001
             _LOG.warning("同步下载计数失败 task=%s: %s", task_id, str(e)[:160])

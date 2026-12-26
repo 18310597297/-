@@ -877,6 +877,24 @@ def update_video_file_path(record_id: int, file_path: str) -> bool:
         return bool(cur.rowcount)
 
 
+def update_upload_target_file_paths(task_id: str, product_id: str, video_id: str,
+                                    old_path: str, new_path: str) -> int:
+    """视频文件重定位后同步回传目标表里的 file_path，避免自动回传继续读旧路径。"""
+    if not task_id or not new_path:
+        return 0
+    try:
+        with conn() as c:
+            cur = c.execute(
+                "UPDATE upload_targets SET file_path=? WHERE task_id=? AND product_id=? "
+                "AND (file_path=? OR (video_id=? AND video_id!=''))",
+                (str(new_path), str(task_id), str(product_id or ""),
+                 str(old_path or ""), str(video_id or "")),
+            )
+            return int(cur.rowcount or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def delete_video_rows_by_ids(task_id: str, record_ids: Iterable[int]) -> int:
     """只删 videos 表记录，不动磁盘文件（用于清理路径迁移遗留的重复失效行）。"""
     ids = []
