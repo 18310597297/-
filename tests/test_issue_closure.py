@@ -235,18 +235,41 @@ class RecheckAndDismissTest(ClosureTestBase):
         for v in [v for f in flows["products"] for v in f["videos"]]:
             self.assertEqual(v["upload_status"], "pending")
 
-    def test_recheck_keeps_frozen_when_plan_deleted(self) -> None:
-        tid = "t_recheck_deleted"
-        self._seed_plan_frozen(tid, n_videos=1, plan="AD9", code="C_PLAN_NOT_FOUND")
-        with mock.patch.object(upload_plan, "check_plan_status",
-                               return_value={"status": "deleted", "message": "已删除"}):
-            res = self.main.api_recheck_plan_issues(tid)
-        self.assertEqual(res["checked_plans"], 1)
-        self.assertEqual(res["recovered_targets"], 0)
-        self.assertEqual(len(res["still_frozen"]), 1)
-        self.assertEqual(res["still_frozen"][0]["status"], "deleted")
-        rows = storage.list_upload_targets(tid)
-        self.assertGreater(int(rows[0]["frozen_at"] or 0), 0)
+    def test_recheck_skips_paused_deleted_stopped_plan_as_not_failed(self) -> None:
+        """计划已暂停/已删除/已停止全域投放：标记已跳过（不计失败），不再保留冻结失败。"""
+        for idx, st in enumerate(("deleted", "paused", "stopped")):
+            tid = f"t_recheck_skip_{st}"
+            self._seed_plan_frozen(tid, n_videos=1, plan="AD9", code="C_PLAN_NOT_FOUND")
+            with mock.patch.object(upload_plan, "check_plan_status",
+                                   return_value={"status": st, "message": st}):
+                res = self.main.api_recheck_plan_issues(tid)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["checked_plans"], 1)
+            self.assertEqual(res["recovered_targets"], 0)
+            self.assertEqual(res["still_frozen"], [])
+            self.assertEqual(res["skipped_targets"], 1)
+            self.assertEqual(len(res["skipped_plans"]), 1)
+            self.assertEqual(res["skipped_plans"][0]["status"], st)
+            rows = storage.list_upload_targets(tid)
+            self.assertEqual(rows[0]["status"], "skipped_already_present")
+            self.assertEqual(int(rows[0]["frozen_at"] or 0), 0)
+            self.assertEqual(rows[0]["issue_code"], "")
+            flows = self.main._build_product_flows(tid)
+            v = [x for f in flows["products"] for x in f["videos"]][0]
+            self.assertEqual(v["upload_status"], "skipped_already_present")
+            self.assertIn("已跳过", v["upload_message"])
+            s = storage.upload_targets_summary(tid)
+            self.assertEqual(s["failed"], 0)
+            self.assertEqual(s["skipped"], 1)
+
+    def test_plan_skip_kind_detects_stopped_label(self) -> None:
+        self.assertEqual(upload_plan._plan_skip_kind("计划已暂停 188"), "已暂停/已删除")
+        self.assertEqual(upload_plan._plan_skip_kind("计划已删除 188"), "已暂停/已删除")
+        # 已停止全域投放标签（无投放中）：跳过
+        self.assertEqual(upload_plan._plan_skip_kind("188 停止全域投放 查看素材"),
+                         "已停止全域投放")
+        # 活跃计划行里带「停止全域投放」操作按钮且显示投放中：不能误判为已停止
+        self.assertEqual(upload_plan._plan_skip_kind("188 投放中 停止全域投放"), "")
 
     def test_dismiss_archives_plan_frozen_only_and_hides_everywhere(self) -> None:
         tid = "t_dismiss"

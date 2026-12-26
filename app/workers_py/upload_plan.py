@@ -1713,6 +1713,23 @@ return (function(pid){
         return False
 
 
+def _plan_skip_kind(row_text: str) -> str:
+    """识别计划行是否已暂停/已删除/已停止全域投放（应跳过上传，不计失败）。
+
+    注意：活跃计划行里可能带「停止全域投放」操作按钮并同时显示投放中/推广中等状态，
+    这种不能误判为已停止。
+    """
+    t = str(row_text or "")
+    if not t:
+        return ""
+    if "已暂停" in t or "已删除" in t:
+        return "已暂停/已删除"
+    if "停止全域投放" in t and not any(
+            k in t for k in ("投放中", "推广中", "进行中", "生效中")):
+        return "已停止全域投放"
+    return ""
+
+
 def check_plan_status(session, advertiser_id: str, plan_id: str, tab=None,
                       task_id: str = "") -> dict:
     """复查计划当前是否可用（只打开 uni-prom 搜索计划行，不上传任何素材）。
@@ -1824,6 +1841,8 @@ return (function(pid){
             return _out("deleted", f"计划 {plan_id} 已删除")
         if "已暂停" in row_text:
             return _out("paused", f"计划 {plan_id} 已暂停")
+        if _plan_skip_kind(row_text) == "已停止全域投放":
+            return _out("stopped", f"计划 {plan_id} 已停止全域投放")
         if not row_text and not _plan_row_exists(tab, str(plan_id)):
             return _out("not_found", f"搜索不到计划 {plan_id} 的结果行（计划可能已删除或无权限）")
         return _out("available", f"计划 {plan_id} 存在且可投放")
@@ -2218,11 +2237,12 @@ return (function(pid){
             row_text = tab.run_js(row_js, timeout=8) or ""
         except Exception:
             row_text = ""
-        if "已暂停" in row_text or "已删除" in row_text:
-            return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
-                    "material_id": None,
-                    "plan_unavailable": True, "issue_code": "C_PLAN_UNAVAILABLE",
-                    "message": f"计划 {plan_id} 当前为已暂停/已删除，请先启用计划再上传素材"}
+        _skip_kind = _plan_skip_kind(row_text)
+        if _skip_kind:
+            # 计划已暂停/已删除/已停止全域投放：按正常跳过处理，不计入失败
+            return {"status": "skipped_already_present", "ad_id": str(plan_id),
+                    "video_id": vid_id, "material_id": None,
+                    "message": f"计划 {plan_id} {_skip_kind}，已跳过（不计入失败）"}
         # 2) 打开计划行的「素材」
         if not _click_plan_material(tab, plan_id):
             if not _plan_row_exists(tab, str(plan_id)):
@@ -2669,8 +2689,11 @@ return (function(pid){
             row_text = tab.run_js(row_js, timeout=8) or ""
         except Exception:
             row_text = ""
-        if "已暂停" in row_text or "已删除" in row_text:
-            return _err_rest("failed", f"计划 {plan_id} 当前为已暂停/已删除，请先启用计划再上传素材")
+        _skip_kind = _plan_skip_kind(row_text)
+        if _skip_kind:
+            # 计划已暂停/已删除/已停止全域投放：按正常跳过处理，不计入失败
+            return _err_rest("skipped_already_present",
+                             f"计划 {plan_id} {_skip_kind}，已跳过（不计入失败）")
 
         if not _click_plan_material(tab, plan_id):
             if not _plan_row_exists(tab, str(plan_id)):

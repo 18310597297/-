@@ -52,7 +52,8 @@ _MISSING_FILE_KEYWORDS = (
     "未找到本地视频", "未找到本地文件", "源文件不存在", "本地文件不存在",
     "file not found", "no such file", "filenotfounderror",
 )
-_PLAN_DELETED_PAUSED = ("已暂停", "已删除", "请先启用计划", "计划不存在", "计划已关闭")
+_PLAN_DELETED_PAUSED = ("已暂停", "已删除", "已停止全域投放", "停止全域投放",
+                        "请先启用计划", "计划不存在", "计划已关闭")
 _PLAN_NOT_FOUND = ("搜索不到计划", "计划可能已删除", "找不到计划", "未找到计划", "结果行")
 _NO_PERMISSION = ("无权限", "没有权限", "权限不足", "未登录/无权限")
 _NO_PLAN = (
@@ -83,8 +84,15 @@ def is_corrupt_message(msg: Any) -> bool:
 def classify_upload_result(result: dict) -> dict:
     """按一次回传结果（含 plan_unavailable/issue_code 标记或消息文本）归类。"""
     r = result or {}
-    st = str(r.get("status") or "failed")
+    st = str(r.get("status") or "failed").strip().lower()
     msg = str(r.get("message") or r.get("error") or "")
+    if st in ("uploaded", "verified", "skipped_already_present", "skipped"):
+        # 成功/跳过（含计划已暂停/已删除/已停止全域投放跳过）不属于异常，不能按消息误判成计划冻结
+        return {
+            "issue_type": "", "issue_code": "", "group": "", "action": "",
+            "action_text": "", "frozen": False, "frozen_reason": "",
+            "retryable": False, "label": "",
+        }
     if r.get("plan_unavailable"):
         code = str(r.get("issue_code") or "C_PLAN_UNAVAILABLE")
         if code in PLAN_FROZEN_CODES:
@@ -101,6 +109,9 @@ def classify_upload_result(result: dict) -> dict:
 def is_plan_unavailable_result(result: dict) -> bool:
     """单条回传结果是否属于计划不可用（整计划一次判定后其余视频不再重复尝试）。"""
     r = result or {}
+    if str(r.get("status") or "").strip().lower() in (
+            "uploaded", "verified", "skipped_already_present", "skipped"):
+        return False
     if r.get("plan_unavailable"):
         return True
     cls = classify_upload_result(r)

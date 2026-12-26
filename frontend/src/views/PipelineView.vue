@@ -137,7 +137,7 @@ function derivePipelineFromTask() {
     pipeline.stage = 'confirm'
     pipeline.awaitUpload = true
     pipeline.steps.upload = 'idle'
-    pipeline.message = `已下载 ${stat.value.downloaded} 个视频，等待确认回传`
+    pipeline.message = `已下载 ${stat.value.downloaded} 个视频，点击「一键补跑」开始回传千川`
   } else if (downloadDone && stat.value.downloaded > 0) {
     pipeline.stage = 'downloaded'
     pipeline.message = t.message || j.message || `已下载 ${stat.value.downloaded} 个视频`
@@ -232,7 +232,7 @@ function startResumePoll() {
       pipeline.steps = { fetch: 'done', download: 'done', upload: 'idle' }
       pipeline.stage = 'confirm'
       pipeline.awaitUpload = true
-      pipeline.message = `已下载 ${stat.value.downloaded} 个视频，等待确认回传`
+      pipeline.message = `已下载 ${stat.value.downloaded} 个视频，点击「一键补跑」开始回传千川`
     } else {
       pipeline.steps = { fetch: 'done', download: 'done', upload: 'idle' }
       pipeline.stage = 'done'
@@ -416,6 +416,17 @@ function authExpiredSkipped(f) {
 function isAuthExpiredSkipped(v) {
   return String(v?.upload_status || '') === 'skipped_already_present'
     && String(v?.upload_message || '').includes('全域投放授权失效')
+}
+// 计划已暂停/已删除/已停止全域投放：上传时直接跳过，不计失败，前端给出可见说明
+function isPlanSkipped(v) {
+  const msg = String(v?.upload_message || '')
+  return ['skipped_already_present', 'skipped'].includes(String(v?.upload_status || ''))
+    && (msg.includes('已停止全域投放') || msg.includes('已暂停/已删除')
+      || (msg.includes('计划') && msg.includes('已跳过')))
+}
+function planSkipped(f) {
+  const vids = Array.isArray(f?.videos) ? f.videos : []
+  return vids.filter(isPlanSkipped)
 }
 
 // 回传失败/异常的具体说明：优先展示后端返回的原因；原因缺失时给出可读提示
@@ -676,7 +687,7 @@ async function waitJob(label) {
   throw new Error(`${label}等待超时（已超过 12 小时）`)
 }
 
-// 一键开始：检查账号 → 千川取数 → 短视频榜按商品ID下载一次（多子账号有单计划分别回传）→ 停下等待确认回传
+// 一键开始：检查账号 → 千川取数 → 短视频榜按商品ID下载一次（多子账号有单计划分别回传）→ 点击「一键补跑」回传
 async function startPipeline() {
   await runPipeline('normal')
 }
@@ -854,11 +865,11 @@ async function runPipeline(mode = 'normal') {
     }
     pipeline.steps.download = 'done'
 
-    // 3. 停下等待用户确认回传
+    // 3. 下载完成：统一由「一键补跑」入口开始回传（不再展示单独的确认回传条）
     pipeline.stage = 'confirm'
     pipeline.awaitUpload = true
-    pipeline.message = `已下载 ${stat.value.downloaded} 个视频，等待确认回传`
-    msg.value = '视频已下载完成，请确认是否回传千川'
+    pipeline.message = `已下载 ${stat.value.downloaded} 个视频，点击「一键补跑」开始回传千川`
+    msg.value = '视频已下载完成，点击「一键补跑」开始回传千川'
   } catch (e) {
     // 同步一次账号状态，避免页面残留与实际检测不一致的「已登录/未登录」提示
     try { await refreshWorkspace() } catch { /* 忽略刷新失败 */ }
@@ -1269,18 +1280,8 @@ onBeforeUnmount(() => {
           <div v-if="pipeline.running && taskProgress > 0" class="progress"><div :style="{ width: taskProgress + '%' }"></div></div>
         </div>
 
-        <!-- 回传确认 -->
-        <div v-if="pipeline.awaitUpload" class="confirm-bar">
-          <div>
-            <div class="cell-strong">已下载 {{ stat.downloaded }} 个视频，确认回传千川？</div>
-            <div class="small muted">确认后会写入该商品有单子账号对应计划的素材；已上传或已存在的视频会自动跳过，不会重复上传。</div>
-          </div>
-          <div class="row tight">
-            <button class="btn primary" :disabled="pipeline.running" @click="confirmUpload"><Icon name="upload" :size="15" />确认回传</button>
-            <button class="btn ghost" :disabled="pipeline.running" @click="skipUpload">暂不回传</button>
-          </div>
-        </div>
-        <div v-else-if="canUploadAgain && !pipeline.running" class="row tight">
+        <!-- 回传入口统一收敛为下方「一键补跑」，不再单独展示确认回传条 -->
+        <div v-if="canUploadAgain && !pipeline.running" class="row tight">
           <button class="btn" @click="confirmUpload"><Icon name="upload" :size="15" />回传已下载的视频</button>
           <span class="small muted">仅回传当前任务已下载、尚未上传的视频</span>
         </div>
@@ -1403,6 +1404,9 @@ onBeforeUnmount(() => {
                 <div class="cell-sub" style="margin-top: 6px">已传 {{ f.upload?.uploaded || 0 }} · 跳过 {{ f.upload?.skipped || 0 }} · 待传 {{ (f.upload?.pending || 0) + (f.upload?.planned || 0) }}</div>
                 <div v-if="authExpiredSkipped(f).length" class="cell-sub" style="color: var(--accent)">
                   已跳过 {{ authExpiredSkipped(f).length }} 条：全域投放授权已失效，相关全域投放不可用（已自动关闭弹窗，按正常结束，不计失败）
+                </div>
+                <div v-if="planSkipped(f).length" class="cell-sub" style="color: var(--accent)">
+                  已跳过 {{ planSkipped(f).length }} 条：计划已暂停/已删除/已停止全域投放（按正常结束，不计失败）
                 </div>
                 <div v-if="(f.upload?.failed || 0) + (f.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
                   失败 {{ f.upload?.failed || 0 }} · 规格不符 {{ f.upload?.rejected_spec || 0 }}
@@ -1580,6 +1584,9 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="isAuthExpiredSkipped(previewCur)" class="small" style="padding: 0 14px 10px; color: var(--accent)">
           {{ previewCur.upload_message || '页面提示「以下全域投放授权已失效，相关全域投放不可用」：已自动跳过该计划素材上传，按正常结束处理（不计入未完成上传，无需重试）' }}
+        </div>
+        <div v-if="isPlanSkipped(previewCur)" class="small" style="padding: 0 14px 10px; color: var(--accent)">
+          {{ previewCur.upload_message || '该视频所属计划已暂停/已删除/已停止全域投放：已自动跳过上传，按正常结束处理（不计入失败，无需重试）' }}
         </div>
       </div>
     </div>

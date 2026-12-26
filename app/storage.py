@@ -1851,6 +1851,52 @@ def dismiss_upload_targets(task_id: str, filters: list[dict] | None = None,
         return matched
 
 
+def skip_upload_targets(task_id: str, filters: list[dict] | None = None,
+                        message: str = "") -> list[dict]:
+    """把计划已暂停/已删除/已停止全域投放的目标标记为「已跳过」（不计失败）。
+
+    - 仅处理未成功、未忽略的行（含冻结失败项）：
+      状态置 skipped_already_present，清空失败/冻结/异常分类/重试次数；
+    - filters 为空匹配全部；否则按 product_id/advertiser_id/ad_id/video_id 通配匹配；
+    - 返回被标记跳过的目标行（供调用方同步素材记录为跳过）。
+    """
+    now = _now()
+    msg = str(message or "计划已暂停/已删除/已停止全域投放，已跳过（不计失败）")
+    want = [f for f in (filters or []) if isinstance(f, dict)]
+    with conn() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(ignored_at,0)=0 "
+            "ORDER BY id", (str(task_id),),
+        ).fetchall()]
+        matched: list[dict] = []
+        for r in rows:
+            st = _norm_upload_target_status(r.get("status"))
+            if st in _UPLOAD_TARGET_OK_STATUSES:
+                continue
+            if want:
+                ok = False
+                for f in want:
+                    def _eq(key: str) -> bool:
+                        v = str(f.get(key) or "")
+                        return (not v) or (str(r.get(key) or "") == v)
+                    if (_eq("product_id") and _eq("advertiser_id")
+                            and _eq("ad_id") and _eq("video_id")):
+                        ok = True
+                        break
+                if not ok:
+                    continue
+            matched.append(r)
+        for r in matched:
+            c.execute(
+                "UPDATE upload_targets SET status='skipped_already_present', attempts=0, "
+                "retry_count=0, error=?, material_id='', issue_type='', issue_code='', "
+                "issue_action='', frozen_reason='', frozen_at=0, ignored_at=0, updated_at=? "
+                "WHERE id=?",
+                (msg, now, int(r["id"])),
+            )
+        return matched
+
+
 def is_source_video_frozen(task_id: str, product_id: str, video_id: str) -> bool:
     """下载阶段判断：该源视频是否已因坏片重下仍不完整被冻结（避免重复下载坏片）。"""
     if not task_id or not product_id or not video_id:

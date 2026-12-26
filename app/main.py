@@ -6819,8 +6819,8 @@ def _skip_plan_result(j: dict, src_r: dict) -> dict:
 def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_dir: str) -> dict:
     """按 docx 回传到计划素材：uni-prom → 计划 → 素材 → 添加视频 → 上传视频。
 
-    按「子账号」并发（config.UPLOAD_CONCURRENCY）：一个子账号 = 一个并发槽，
-    同户内的计划/视频全部由该槽串行处理并复用同一个标签；不同子账号之间才并发。
+    按「子账号 × 计划」并发（config.UPLOAD_CONCURRENCY）：一个并发槽 = 一个计划任务，
+    各自开专用标签，同一计划内多视频批量上传，用完即关；不同计划/子账号之间并发。
     上传前先用运行时动态枚举的子账号清单对账，清单里没有的户不执行（逐条 failed）。
 
     归属匹配（关键）：视频只回传到**它自己那个子账号**的计划上——
@@ -8372,6 +8372,7 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
     - 仅复查已冻结的计划不可用类（C_PLAN_UNAVAILABLE / C_PLAN_NOT_FOUND / C_NO_PERMISSION）；
     - 同 (子账号, 计划) 的多个商品/视频合并为一次页面检索；
     - 已恢复可用 → 解除冻结 + 重置素材失败状态，等待回传补跑；
+    - 已暂停/已删除/已停止全域投放 → 整计划标记已跳过（不计失败，前端可见）；
     - 仍不可用/无法确认 → 保持冻结不重试。
     """
     if not storage.get_task(task_id):
@@ -8408,6 +8409,7 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
         return {
             "ok": True, "task_id": task_id, "checked_plans": 0, "recovered_plans": [],
             "recovered_targets": 0, "recovered_items": [], "still_frozen": [],
+            "skipped_plans": [], "skipped_targets": 0, "skipped_items": [],
             "reset_materials": 0,
             "summary": "没有需要复查的计划冻结项",
         }
@@ -8431,6 +8433,7 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
         return {
             "ok": False, "task_id": task_id, "checked_plans": 0, "recovered_plans": [],
             "recovered_targets": 0, "recovered_items": [], "still_frozen": [],
+            "skipped_plans": [], "skipped_targets": 0, "skipped_items": [],
             "reset_materials": 0,
             "summary": "无法连接已登录千川的浏览器，未复查计划状态（冻结项保留）",
         }
@@ -8443,6 +8446,8 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
     checked_plans = 0
     recovered_plan_rows: List[dict] = []
     recovered_plans: List[dict] = []
+    skipped_plan_rows: List[dict] = []
+    skipped_plans: List[dict] = []
     still_frozen: List[dict] = []
     try:
         for (adv, ad_id), grp in groups.items():
@@ -8459,6 +8464,13 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
                 recovered_plans.append({
                     "advertiser_id": adv, "ad_id": ad_id, "targets": len(grp),
                     "message": str((st or {}).get("message") or ""),
+                })
+            elif status in ("paused", "deleted", "stopped"):
+                # 计划已暂停/已删除/已停止全域投放：标记已跳过，不计失败也不需人工处理
+                skipped_plan_rows.extend(grp)
+                skipped_plans.append({
+                    "advertiser_id": adv, "ad_id": ad_id, "status": status,
+                    "targets": len(grp), "message": str((st or {}).get("message") or ""),
                 })
             else:
                 still_frozen.append({
@@ -8501,24 +8513,69 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
             except Exception:  # noqa: BLE001
                 pass
     recovered_targets = len(unfrozen)
+    # 已暂停/已删除/已停止全域投放的计划：整计划标记已跳过（不计失败），并同步素材记录为已跳过
+    skipped_rows: List[dict] = []
+    skip_message = "计划已暂停/已删除/已停止全域投放，已跳过（不计失败）"
+    if skipped_plan_rows:
+        try:
+            skip_filters = [{
+                "product_id": str(r.get("product_id") or ""),
+                "advertiser_id": str(r.get("advertiser_id") or ""),
+                "ad_id": str(r.get("ad_id") or ""),
+                "video_id": str(r.get("video_id") or ""),
+            } for r in skipped_plan_rows]
+            skipped_rows = storage.skip_upload_targets(task_id, skip_filters, message=skip_message)
+        except Exception as e:  # noqa: BLE001
+            _LOG.warning("[复查计划状态] 标记计划跳过失败 task=%s: %s", task_id, str(e)[:160])
+            skipped_rows = []
+        for r in skipped_rows:
+            fp = str(r.get("file_path") or "")
+            try:
+                storage.record_uploaded_material(
+                    task_id, str(r.get("product_id") or ""), fp,
+                    name=os.path.basename(fp), video_id=str(r.get("video_id") or ""),
+                    advertiser_id=str(r.get("advertiser_id") or ""),
+                    status="skipped_already_present", message=skip_message,
+                    ad_id=str(r.get("ad_id") or ""), target_kind="plan_creative",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+    skipped_targets = len(skipped_rows)
+    skip_seg = (f"跳过 {len(skipped_plans)} 个已暂停/已停止计划"
+                f"（{skipped_targets} 条目标，不计失败）") if skipped_plans else ""
     if recovered_targets:
         summary = (f"已复查 {checked_plans} 个计划：{len(recovered_plans)} 个已恢复可用，"
                    f"解冻 {recovered_targets} 条目标等待重试")
+        if skip_seg:
+            summary += f"；{skip_seg}"
         if still_frozen:
             summary += f"；仍有 {len(still_frozen)} 个计划不可用/无法确认（保持冻结）"
         try:
             storage.update_task(task_id, status="partial", message=summary)
         except Exception:  # noqa: BLE001
             pass
-    elif recovered_plans:
-        summary = (f"已复查 {checked_plans} 个计划：{len(recovered_plans)} 个已恢复可用，"
-                   f"但没有匹配到可解冻的冻结目标")
+    elif recovered_plans or skip_seg:
+        segs: List[str] = []
+        if recovered_plans:
+            segs.append(f"{len(recovered_plans)} 个已恢复可用"
+                        + ("" if recovered_targets else "，但没有匹配到可解冻的冻结目标"))
+        if skip_seg:
+            segs.append(skip_seg)
+        summary = f"已复查 {checked_plans} 个计划：" + "；".join(segs)
+        if still_frozen:
+            summary += f"；仍有 {len(still_frozen)} 个计划不可用/无法确认（保持冻结）"
+        if skip_seg:
+            try:
+                storage.update_task(task_id, status="partial", message=summary)
+            except Exception:  # noqa: BLE001
+                pass
     else:
         summary = f"已复查 {checked_plans} 个计划：均仍不可用/无法确认，冻结项保留"
     _LOG.info(
-        "[复查计划状态] task=%s checked=%d recovered_plans=%d unfrozen=%d still=%d reset_materials=%d",
+        "[复查计划状态] task=%s checked=%d recovered_plans=%d unfrozen=%d "
+        "skipped_plans=%d skipped_targets=%d still=%d reset_materials=%d",
         task_id, checked_plans, len(recovered_plans), recovered_targets,
-        len(still_frozen), reset_materials,
+        len(skipped_plans), skipped_targets, len(still_frozen), reset_materials,
     )
     return {
         "ok": True,
@@ -8532,6 +8589,14 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
             "ad_id": str(r.get("ad_id") or ""),
             "video_id": str(r.get("video_id") or ""),
         } for r in unfrozen],
+        "skipped_plans": skipped_plans,
+        "skipped_targets": skipped_targets,
+        "skipped_items": [{
+            "product_id": str(r.get("product_id") or ""),
+            "advertiser_id": str(r.get("advertiser_id") or ""),
+            "ad_id": str(r.get("ad_id") or ""),
+            "video_id": str(r.get("video_id") or ""),
+        } for r in skipped_rows],
         "still_frozen": still_frozen,
         "reset_materials": reset_materials,
         "summary": summary,
@@ -8703,8 +8768,12 @@ def api_auto_rerun_issues(task_id: str):
         if recheck.get("ok"):
             rec_plans = len(recheck.get("recovered_plans") or [])
             rec_targets = int(recheck.get("recovered_targets") or 0)
+            skip_plans = len(recheck.get("skipped_plans") or [])
+            skip_targets = int(recheck.get("skipped_targets") or 0)
             seg = (f"复查 {int(recheck.get('checked_plans') or 0)} 个冻结计划："
                    f"恢复 {rec_plans} 个、解冻重试 {rec_targets} 项")
+            if skip_plans:
+                seg += f"、跳过已暂停/已停止计划 {skip_plans} 个（{skip_targets} 项不计失败）"
             if dismissed_targets:
                 seg += f"、自动归档不可用计划 {dismissed_targets} 项"
             parts.append(seg)
@@ -8736,7 +8805,8 @@ def api_auto_rerun_issues(task_id: str):
         task_id, reset_uploads, unfrozen_targets, dismissed_targets, removed,
         redownload_pids,
         json.dumps({k: v for k, v in (recheck or {}).items() if k in (
-            "ok", "checked_plans", "recovered_targets", "summary")}, ensure_ascii=False),
+            "ok", "checked_plans", "recovered_targets", "skipped_targets", "summary")},
+            ensure_ascii=False),
         str((unfreeze_res or {}).get("summary") or "")[:200],
         summary,
     )
