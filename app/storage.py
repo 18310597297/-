@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from typing import Any, Iterable
 
 from .config import DB_PATH
+from . import issue_rules
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -193,6 +194,18 @@ CREATE TABLE IF NOT EXISTS upload_targets (
     UNIQUE(task_id, product_id, ad_id, video_id)
 );
 CREATE INDEX IF NOT EXISTS idx_upload_targets_task ON upload_targets(task_id);
+
+-- 异常自愈重试台账：记录同一视频自动重下/自动重试次数，用于次数上限判断
+CREATE TABLE IF NOT EXISTS issue_retries (
+    task_id     TEXT NOT NULL,
+    product_id  TEXT NOT NULL,
+    video_id    TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'redownload', -- redownload | retry
+    count       INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task_id, product_id, video_id, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_issue_retries_task ON issue_retries(task_id);
 """
 
 
@@ -278,6 +291,17 @@ _ADV_NAME_EXTRA_COLS = {
     "advertiser_name": "TEXT DEFAULT ''",
 }
 
+# upload_targets 表后加的列（老库自动迁移）：异常分类/冻结/重试次数
+_UPLOAD_TARGET_EXTRA_COLS = {
+    "issue_type": "TEXT DEFAULT ''",       # A|B|C|D
+    "issue_code": "TEXT DEFAULT ''",       # A_CORRUPT / C_PLAN_UNAVAILABLE ...
+    "issue_action": "TEXT DEFAULT ''",     # redownload|retry|fix_plan|manual ...
+    "frozen_reason": "TEXT DEFAULT ''",    # 冻结原因（C/D 类）
+    "frozen_at": "INTEGER DEFAULT 0",      # 0=未冻结；>0=冻结时间戳（冻结项不自动重试）
+    "retry_count": "INTEGER DEFAULT 0",    # 已自动重试次数（B 类上限 3）
+    "last_attempt_at": "INTEGER DEFAULT 0",
+}
+
 
 def init_db() -> None:
     with conn() as c:
@@ -304,6 +328,10 @@ def init_db() -> None:
             for name, decl in _ADV_NAME_EXTRA_COLS.items():
                 if name not in pcols:
                     c.execute(f"ALTER TABLE {tbl} ADD COLUMN {name} {decl}")
+        utcols = {r["name"] for r in c.execute("PRAGMA table_info(upload_targets)").fetchall()}
+        for name, decl in _UPLOAD_TARGET_EXTRA_COLS.items():
+            if name not in utcols:
+                c.execute(f"ALTER TABLE upload_targets ADD COLUMN {name} {decl}")
 
 
 # ---------- tasks ----------
@@ -1351,11 +1379,116 @@ def list_materials(task_id: str) -> list[dict]:
 # 不再重试的终态：成功态 + 规格不符 + 无计划。upsert 不允许把它们降级回 pending/running/failed。
 _UPLOAD_TARGET_OK_STATUSES = _UPLOAD_SUCCESS_STATUSES
 _UPLOAD_TARGET_LOCKED_STATUSES = _UPLOAD_SUCCESS_STATUSES + ("rejected_spec", "no_plan")
+_UPLOAD_ISSUE_STATUSES = ("failed", "rejected_spec", "no_plan")
 
 
 def _norm_upload_target_status(status: Any) -> str:
     """状态归一（小写去空白）；空值默认 pending。"""
     return str(status or "").strip().lower() or "pending"
+
+
+# ---------- 异常自愈台账/分类辅助 ----------
+def get_issue_retry_count(task_id: str, product_id: str, video_id: str,
+                          kind: str = "redownload") -> int:
+    """读取某任务/商品/视频在指定类别下的自动重试次数（默认自动重下次数）。"""
+    if not task_id or not product_id or not video_id:
+        return 0
+    with conn() as c:
+        row = c.execute(
+            "SELECT count FROM issue_retries WHERE task_id=? AND product_id=? AND video_id=? AND kind=?",
+            (str(task_id), str(product_id), str(video_id), str(kind or "redownload")),
+        ).fetchone()
+        return int(row["count"] or 0) if row else 0
+
+
+def bump_issue_retry_count(task_id: str, product_id: str, video_id: str,
+                           kind: str = "redownload") -> int:
+    """自动重试/重下次数 +1，返回累加后的次数。"""
+    now = _now()
+    k = str(kind or "redownload")
+    with conn() as c:
+        row = c.execute(
+            "SELECT count FROM issue_retries WHERE task_id=? AND product_id=? AND video_id=? AND kind=?",
+            (str(task_id), str(product_id), str(video_id), k),
+        ).fetchone()
+        if row is None:
+            c.execute(
+                "INSERT INTO issue_retries(task_id,product_id,video_id,kind,count,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (str(task_id), str(product_id), str(video_id), k, 1, now),
+            )
+            return 1
+        cnt = int(row["count"] or 0) + 1
+        c.execute(
+            "UPDATE issue_retries SET count=?, updated_at=? WHERE task_id=? AND product_id=? "
+            "AND video_id=? AND kind=?",
+            (cnt, now, str(task_id), str(product_id), str(video_id), k),
+        )
+        return cnt
+
+
+def list_issue_retries(task_id: str) -> dict[tuple, int]:
+    """一次取出某任务全部重试台账：{(product_id, video_id, kind): count}。"""
+    with conn() as c:
+        rows = c.execute(
+            "SELECT product_id, video_id, kind, count FROM issue_retries WHERE task_id=?",
+            (str(task_id),),
+        ).fetchall()
+    return {
+        (str(r["product_id"] or ""), str(r["video_id"] or ""), str(r["kind"] or "")):
+            int(r["count"] or 0)
+        for r in rows
+    }
+
+
+def clear_issue_retries(task_id: str, product_id: str = "", video_id: str = "",
+                        kind: str = "") -> int:
+    """清理重试台账（人工解除冻结时重置上限，让该视频可再走一次自动补下/重试）。"""
+    sql = "DELETE FROM issue_retries WHERE task_id=?"
+    args: list[Any] = [str(task_id)]
+    if product_id:
+        sql += " AND product_id=?"
+        args.append(str(product_id))
+    if video_id:
+        sql += " AND video_id=?"
+        args.append(str(video_id))
+    if kind:
+        sql += " AND kind=?"
+        args.append(str(kind))
+    with conn() as c:
+        cur = c.execute(sql, tuple(args))
+        return int(cur.rowcount or 0)
+
+
+def _classify_target(task_id: str, product_id: str, video_id: str, status: str,
+                     error: str, file_path: str = "", retry_count: int = 0,
+                     retries: dict | None = None) -> dict:
+    """按状态/错误信息归类回传异常（A/B/C/D），结合该视频已自动重下次数与目标已重试次数。"""
+    if retries is not None:
+        rc = int(retries.get((str(product_id), str(video_id), "redownload"), 0))
+    else:
+        rc = get_issue_retry_count(task_id, product_id, video_id, "redownload")
+    return issue_rules.classify_upload_issue(
+        status, error,
+        file_exists=bool(file_path and os.path.exists(str(file_path))),
+        redownload_count=rc,
+        retry_count=retry_count,
+    )
+
+
+def _issue_columns(cls: dict | None, now: int, retry_count: int = 0) -> tuple:
+    """生成写入 issue_type/issue_code/issue_action/frozen_reason/frozen_at/retry_count/last_attempt_at 的值。"""
+    if not cls:
+        return ("", "", "", "", 0, retry_count, 0)
+    return (
+        cls.get("issue_type") or "",
+        cls.get("issue_code") or "",
+        cls.get("action") or "",
+        cls.get("frozen_reason") or "",
+        now if cls.get("frozen") else 0,
+        retry_count,
+        now,
+    )
 
 
 def upsert_upload_targets(rows: Iterable[dict]) -> int:
@@ -1364,6 +1497,8 @@ def upsert_upload_targets(rows: Iterable[dict]) -> int:
     - 新行默认 status='pending'、attempts=0；
     - 已有成功终态（uploaded/verified/skipped_already_present）不被后续写入降级/覆盖；
       终态 rejected_spec/no_plan 也不会被降级为 pending/running/failed；
+    - 已冻结目标（frozen_at>0）不被自动写入改写，只能经人工解除冻结/重置恢复；
+    - 失败/规格不符/无计划写入时自动按消息归类 A/B/C/D 并落库 issue_type/frozen；
     - 缺 task_id/product_id/video_id 的行直接跳过；
     - 显式 SELECT + UPDATE/INSERT（不依赖 UPSERT 语法），兼容各版本 SQLite。
     返回实际写入（插入 + 更新）的行数。
@@ -1388,17 +1523,25 @@ def upsert_upload_targets(rows: Iterable[dict]) -> int:
             error = str(r.get("error") or "")
 
             hit = c.execute(
-                "SELECT id, status, advertiser_id, advertiser_name, file_path "
+                "SELECT id, status, advertiser_id, advertiser_name, file_path, frozen_at, retry_count "
                 "FROM upload_targets WHERE task_id=? AND product_id=? AND ad_id=? AND video_id=?",
                 (task_id, product_id, ad_id, video_id),
             ).fetchone()
             if hit is None:
+                retry_count = int(r.get("retry_count") or 0)
+                cls = None
+                if status in _UPLOAD_ISSUE_STATUSES:
+                    cls = _classify_target(task_id, product_id, video_id, status, error,
+                                           file_path, retry_count=retry_count)
+                cols = _issue_columns(cls, now, retry_count=retry_count)
                 c.execute(
                     "INSERT INTO upload_targets(task_id,product_id,advertiser_id,advertiser_name,"
-                    "ad_id,video_id,file_path,status,attempts,material_id,error,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "ad_id,video_id,file_path,status,attempts,material_id,error,updated_at,"
+                    "issue_type,issue_code,issue_action,frozen_reason,frozen_at,retry_count,last_attempt_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (task_id, product_id, advertiser_id, advertiser_name, ad_id, video_id,
-                     file_path, status, int(r.get("attempts") or 0), material_id, error, now),
+                     file_path, status, int(r.get("attempts") or 0), material_id, error, now,
+                     cols[0], cols[1], cols[2], cols[3], cols[4], cols[5], cols[6]),
                 )
                 written += 1
                 if status in _UPLOAD_TARGET_OK_STATUSES:
@@ -1413,6 +1556,9 @@ def upsert_upload_targets(rows: Iterable[dict]) -> int:
             # 成功终态：永不被覆盖（不降级、不丢 material_id）
             if old_status in _UPLOAD_TARGET_OK_STATUSES:
                 continue
+            # 冻结项：不自动改写（仅人工解除冻结/重置可恢复），避免被后续 upsert 重新放回队列
+            if int(hit["frozen_at"] or 0) > 0:
+                continue
             # 该商品/子账号已有成功目标时，清理同侧「无计划专属」旧失败占位行
             if status in _UPLOAD_TARGET_OK_STATUSES:
                 c.execute(
@@ -1425,13 +1571,22 @@ def upsert_upload_targets(rows: Iterable[dict]) -> int:
                 "pending", "running", "failed",
             ):
                 continue
+            retry_count = int(hit["retry_count"] or 0)
+            cls = None
+            if status in _UPLOAD_ISSUE_STATUSES:
+                cls = _classify_target(task_id, product_id, video_id, status, error,
+                                       file_path, retry_count=retry_count)
+            cols = _issue_columns(cls, now, retry_count=retry_count)
             c.execute(
                 "UPDATE upload_targets SET advertiser_id=?, advertiser_name=?, file_path=?, "
-                "status=?, material_id=?, error=?, updated_at=? WHERE id=?",
+                "status=?, material_id=?, error=?, updated_at=?, "
+                "issue_type=?, issue_code=?, issue_action=?, frozen_reason=?, frozen_at=?, "
+                "retry_count=?, last_attempt_at=? WHERE id=?",
                 (advertiser_id or str(hit["advertiser_id"] or ""),
                  advertiser_name or str(hit["advertiser_name"] or ""),
                  file_path or str(hit["file_path"] or ""),
-                 status, material_id, error, now, hit["id"]),
+                 status, material_id, error, now,
+                 cols[0], cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], hit["id"]),
             )
             written += 1
     return written
@@ -1478,16 +1633,17 @@ def reset_running_upload_targets(task_id: str | None = None) -> int:
 
 
 def reset_failed_upload_targets(task_id: str) -> int:
-    """用户显式再次「一键开始/补跑」时，把 failed 目标恢复为 pending 且 attempts=0。
+    """用户显式再次「一键开始/补跑」时，把未冻结的 failed 目标恢复为 pending 且 attempts=0。
 
-    成功终态（uploaded/verified/skipped_already_present）与 rejected_spec/no_plan 不受影响。
-    否则失败 3 次后即使修好环境（如装好 ffmpeg、启用计划）也无法再次补跑。
+    成功终态（uploaded/verified/skipped_already_present）与 rejected_spec/no_plan 不受影响；
+    冻结项（frozen_at>0，C/D 类）不自动重试，需经人工「解除冻结并重试」处理。
     """
     now = _now()
     with conn() as c:
         cur = c.execute(
-            "UPDATE upload_targets SET status='pending', attempts=0, error='', updated_at=? "
-            "WHERE task_id=? AND status='failed'",
+            "UPDATE upload_targets SET status='pending', attempts=0, retry_count=0, error='', "
+            "issue_type='', issue_code='', issue_action='', frozen_reason='', frozen_at=0, updated_at=? "
+            "WHERE task_id=? AND status='failed' AND COALESCE(frozen_at,0)=0",
             (now, str(task_id)),
         )
         return int(cur.rowcount or 0)
@@ -1498,6 +1654,7 @@ def reset_upload_issue_targets(task_id: str, include_failed: bool = True) -> int
 
     - 成功终态不动；
     - 无计划占位行（ad_id='' 的 no_plan/failed/rejected_spec）直接删除，避免空计划被再次领取；
+    - 同时清除冻结标记/异常分类/重试次数（人工显式重置即解除冻结）；
     - 返回恢复/清理的目标行数。
     """
     now = _now()
@@ -1509,7 +1666,8 @@ def reset_upload_issue_targets(task_id: str, include_failed: bool = True) -> int
             tuple([str(task_id)] + wanted),
         )
         cur = c.execute(
-            f"UPDATE upload_targets SET status='pending', attempts=0, error='', updated_at=? "
+            f"UPDATE upload_targets SET status='pending', attempts=0, retry_count=0, error='', "
+            f"issue_type='', issue_code='', issue_action='', frozen_reason='', frozen_at=0, updated_at=? "
             f"WHERE task_id=? AND ad_id<>'' AND status IN ({ph})",
             tuple([now, str(task_id)] + wanted),
         )
@@ -1528,10 +1686,124 @@ def reset_upload_issue_materials(task_id: str) -> int:
         return int(cur.rowcount or 0)
 
 
+def reset_upload_materials_for_issue(task_id: str, product_id: str, video_id: str,
+                                     advertiser_id: str = "", ad_id: str = "",
+                                     match_scope: bool = False, message: str = "",
+                                     ) -> int:
+    """只重置某条/某视频异常对应的失败素材记录为 empty（自动自愈用，不误清冻结项）。
+
+    match_scope=True 时按 商品×子账号×计划×视频 精确匹配；否则按 商品×视频 全范围匹配
+    （用于损坏视频移除或仅能从商品全流程定位到的历史失败记录）。
+    """
+    if not task_id or not product_id or not video_id:
+        return 0
+    now = _now()
+    msg = str(message or "异常自愈重跑：已重置等待重试")
+    sql = (
+        "UPDATE materials SET status='empty', message=?, created_at=? "
+        "WHERE task_id=? AND product_id=? AND video_id=? "
+        "AND status IN ('failed','rejected_spec','no_plan')"
+    )
+    args: list[Any] = [msg, now, str(task_id), str(product_id), str(video_id)]
+    if match_scope:
+        sql += " AND advertiser_id=? AND ad_id=?"
+        args.extend([str(advertiser_id or ""), str(ad_id or "")])
+    with conn() as c:
+        cur = c.execute(sql, tuple(args))
+        return int(cur.rowcount or 0)
+
+
+def freeze_upload_target(target_id: int, issue_type: str, issue_code: str,
+                         issue_action: str, frozen_reason: str) -> bool:
+    """把目标标记为冻结（C/D 类）：保留原状态与错误信息，只补异常分类与冻结标记。"""
+    if not target_id:
+        return False
+    now = _now()
+    with conn() as c:
+        cur = c.execute(
+            "UPDATE upload_targets SET issue_type=?, issue_code=?, issue_action=?, "
+            "frozen_reason=?, frozen_at=CASE WHEN COALESCE(frozen_at,0)>0 THEN frozen_at ELSE ? END, "
+            "updated_at=? WHERE id=?",
+            (str(issue_type or ""), str(issue_code or ""), str(issue_action or ""),
+             str(frozen_reason or ""), now, now, int(target_id)),
+        )
+        return bool(cur.rowcount)
+
+
+def reset_target_auto_retry(target_id: int, retry_count: int) -> bool:
+    """异常自愈重跑：把可自愈目标（A/B）恢复 pending 并记录重试次数（不越过次数上限）。"""
+    if not target_id:
+        return False
+    now = _now()
+    with conn() as c:
+        cur = c.execute(
+            "UPDATE upload_targets SET status='pending', attempts=0, error='', "
+            "issue_type='', issue_code='', issue_action='', frozen_reason='', frozen_at=0, "
+            "retry_count=?, updated_at=? WHERE id=?",
+            (int(retry_count or 0), now, int(target_id)),
+        )
+        return bool(cur.rowcount)
+
+
+def delete_upload_targets_for_video(task_id: str, product_id: str, video_id: str) -> int:
+    """删除某视频的全部回传目标（损坏/缺失视频移除后，等待补跑下载重新生成目标）。"""
+    if not task_id or not product_id or not video_id:
+        return 0
+    with conn() as c:
+        cur = c.execute(
+            "DELETE FROM upload_targets WHERE task_id=? AND product_id=? AND video_id=?",
+            (str(task_id), str(product_id), str(video_id)),
+        )
+        return int(cur.rowcount or 0)
+
+
+def unfreeze_upload_targets(task_id: str, filters: list[dict] | None = None) -> list[dict]:
+    """人工解除冻结并重试：把冻结目标恢复为待回传。
+
+    - filters 为空/None：解除该任务全部冻结项；否则按每项给出的
+      product_id / advertiser_id / ad_id / video_id 过滤（空字段视为通配）；
+    - 无计划占位行（ad_id=''）直接删除，等待重新展开真实计划目标；
+    - 返回被解除冻结的目标行（含原状态/异常分类，供调用方清理素材记录/重试台账）。
+    """
+    now = _now()
+    with conn() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)>0 ORDER BY id",
+            (str(task_id),),
+        ).fetchall()]
+        matched: list[dict] = []
+        want = [f for f in (filters or []) if isinstance(f, dict)]
+        for r in rows:
+            if want:
+                ok = False
+                for f in want:
+                    def _eq(key: str) -> bool:
+                        v = str(f.get(key) or "")
+                        return (not v) or (str(r.get(key) or "") == v)
+                    if (_eq("product_id") and _eq("advertiser_id")
+                            and _eq("ad_id") and _eq("video_id")):
+                        ok = True
+                        break
+                if not ok:
+                    continue
+            matched.append(r)
+        for r in matched:
+            if not str(r.get("ad_id") or ""):
+                c.execute("DELETE FROM upload_targets WHERE id=?", (int(r["id"]),))
+            else:
+                c.execute(
+                    "UPDATE upload_targets SET status='pending', attempts=0, retry_count=0, error='', "
+                    "issue_type='', issue_code='', issue_action='', frozen_reason='', frozen_at=0, "
+                    "last_attempt_at=0, updated_at=? WHERE id=?",
+                    (now, int(r["id"])),
+                )
+        return matched
+
+
 def claim_upload_targets(task_id: str, limit: int = 200, *, max_attempts: int = 3) -> list[dict]:
     """原子领取待回传目标：状态置 running、attempts+1，返回领取到的行。
 
-    只领取 pending，或 failed 且 attempts < max_attempts 的行（rejected_spec 等终态不再领取）。
+    只领取 pending，或 failed 且 attempts < max_attempts 的未冻结行（rejected_spec/no_plan/冻结项不领取）。
     单事务内 BEGIN IMMEDIATE 先锁写再读改，避免多线程/多进程重复领取。
     """
     lim = max(1, int(limit))
@@ -1539,7 +1811,7 @@ def claim_upload_targets(task_id: str, limit: int = 200, *, max_attempts: int = 
     with conn() as c:
         c.execute("BEGIN IMMEDIATE")
         rows = c.execute(
-            "SELECT * FROM upload_targets WHERE task_id=? "
+            "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)=0 "
             "AND (status='pending' OR (status='failed' AND attempts<?)) "
             "ORDER BY id LIMIT ?",
             (str(task_id), int(max_attempts), lim),
@@ -1564,22 +1836,44 @@ def mark_upload_target(id: int, status: str, error: str = "", material_id: str =
     """更新单条回传目标的终态/错误/素材ID；行不存在或已是成功终态时返回 False。
 
     - 已是成功终态（uploaded/verified/skipped_already_present）的行不再被改写（不降级）；
+    - 冻结行不再被自动结果改写（避免并发/重复消费改变冻结态）；
+    - 非成功结果（failed/rejected_spec）自动归类 A/B/C/D 并落库 issue_type/frozen；
     - update_attempts=True 时 attempts+1（默认 False，因为 claim 时已计数）。
     """
     status_norm = _norm_upload_target_status(status)
     if not str(status or "").strip():
         return False
+    now = _now()
     with conn() as c:
         hit = c.execute(
-            "SELECT id, status FROM upload_targets WHERE id=?", (int(id),)
+            "SELECT id, status, task_id, product_id, video_id, file_path, retry_count, frozen_at "
+            "FROM upload_targets WHERE id=?", (int(id),)
         ).fetchone()
         if hit is None:
             return False
         old_status = _norm_upload_target_status(hit["status"])
         if old_status in _UPLOAD_TARGET_OK_STATUSES:
             return False
-        sets = "status=?, error=?, material_id=?, updated_at=?"
-        params: list[Any] = [status_norm, str(error or ""), str(material_id or ""), _now()]
+        if int(hit["frozen_at"] or 0) > 0 and status_norm not in _UPLOAD_TARGET_OK_STATUSES:
+            return False
+        retry_count = int(hit["retry_count"] or 0)
+        cls = None
+        if status_norm in _UPLOAD_ISSUE_STATUSES:
+            cls = _classify_target(
+                str(hit["task_id"] or ""), str(hit["product_id"] or ""),
+                str(hit["video_id"] or ""), status_norm, error,
+                str(hit["file_path"] or ""), retry_count=retry_count,
+            )
+        cols = _issue_columns(cls, now, retry_count=retry_count)
+        sets = (
+            "status=?, error=?, material_id=?, updated_at=?, "
+            "issue_type=?, issue_code=?, issue_action=?, frozen_reason=?, frozen_at=?, "
+            "retry_count=?, last_attempt_at=?"
+        )
+        params: list[Any] = [
+            status_norm, str(error or ""), str(material_id or ""), now,
+            cols[0], cols[1], cols[2], cols[3], cols[4], cols[5], cols[6],
+        ]
         if update_attempts:
             sets += ", attempts=attempts+1"
         params.append(int(id))

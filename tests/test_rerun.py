@@ -435,7 +435,7 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         )
         storage.record_uploaded_material(
             tid, "P1", f_ok, name="ok.mp4", video_id="ok", advertiser_id="A1",
-            status="failed", ad_id="AD1", message="当前为已暂停，请先启用计划",
+            status="failed", ad_id="AD1", message="上传超时：TimeoutError",
         )
         backup_root = Path(self._vid_dir) / "data"
         with mock.patch.object(self.main.config, "DATA_DIR", backup_root):
