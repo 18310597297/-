@@ -761,7 +761,7 @@ const INCOMPLETE_MSG_PREFIXES = ['回传未全部完成', '补跑回传结束', 
 function isIncompleteMessage(text) {
   const s = String(text || '')
   if (!s) return false
-  if (s.includes('仍有') && (s.includes('条需要处理') || s.includes('条待回传') || s.includes('条未完成'))) return true
+  if (s.includes('仍有') && (s.includes('条需要处理') || s.includes('条待回传') || s.includes('条视频待回传') || s.includes('条未完成'))) return true
   return INCOMPLETE_MSG_PREFIXES.some((p) => s.startsWith(p))
 }
 function incompleteParts() {
@@ -789,8 +789,8 @@ function incompleteParts() {
 function buildIncompleteMessage(prefix = '回传未全部完成', fallbackCount = 0) {
   const { p, needDeal, detail, missingTip } = incompleteParts()
   let head = ''
-  if (p > 0 && needDeal > 0) head = `仍有 ${p} 条待回传，${needDeal} 项需要处理${detail}`
-  else if (p > 0) head = `仍有 ${p} 条待回传`
+  if (p > 0 && needDeal > 0) head = `仍有 ${p} 条视频待回传，${needDeal} 项需要处理${detail}`
+  else if (p > 0) head = `仍有 ${p} 条视频待回传`
   else if (needDeal > 0) head = `待回传已清空，仍有 ${needDeal} 项需要处理${detail}`
   else head = `仍有 ${fallbackCount || (p + needDeal)} 项未完成`
   return `${prefix}：${head}${missingTip}；可点「一键补跑」继续处理`
@@ -798,7 +798,7 @@ function buildIncompleteMessage(prefix = '回传未全部完成', fallbackCount 
 function completionMessage() {
   const d = Number(stat.value.downloaded) || 0
   const u = Number(stat.value.uploaded) || 0
-  return d > 0 ? `全部流程完成：已下载 ${d} 个视频（去重），已回传 ${u} 条目标` : '全部流程完成'
+  return d > 0 ? `全部流程完成：已下载 ${d} 个视频（去重），已回传 ${u} 条视频` : '全部流程完成'
 }
 const missingTargets = computed(() => resultRows.value.reduce(
   (n, r) => n + (Number(r.upload?.missing_videos) || 0), 0))
@@ -1804,15 +1804,15 @@ onBeforeUnmount(() => {
               <div class="simple-stat-hint">按商品×视频去重，多子账号复用</div>
             </div>
             <div class="simple-stat">
-              <div class="simple-stat-label">已回传（条次 · 不去重）</div>
+              <div class="simple-stat-label">已回传视频</div>
               <div class="simple-stat-value">{{ stat.uploaded }}</div>
-              <div class="simple-stat-hint">按子账号×计划×视频实际计（真实上传 {{ stat.uploaded_only }} · 计划不可用跳过 {{ stat.skipped }}）</div>
+              <div class="simple-stat-hint">按子账号×计划×视频计，不去重（真实上传 {{ stat.uploaded_only }} · 计划不可用跳过 {{ stat.skipped }}）</div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.pending + missingTargets > 0 }">
-              <div class="simple-stat-label">待回传（目标条次）</div>
+              <div class="simple-stat-label">待回传视频</div>
               <div class="simple-stat-value">{{ stat.pending }}</div>
               <div class="simple-stat-hint">
-                按子账号×计划×视频计，同视频多计划/多子账号分别计<template v-if="missingTargets > 0">（另有 {{ missingTargets }} 个视频缺少回传目标，需补跑）</template>
+                同视频多计划/多子账号分别计<template v-if="missingTargets > 0">（另有 {{ missingTargets }} 个视频缺少回传目标，需补跑）</template>
               </div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.rejected + stat.failed > 0 }">
@@ -1919,7 +1919,7 @@ onBeforeUnmount(() => {
               <div class="col-upload">
                 <span class="pill" :class="row.upload?.final?.cls || flowPill(row.upload?.status)">{{ row.upload?.final?.label || flowLabel(row.upload?.status) }}</span>
                 <div class="cell-sub" style="margin-top: 6px">
-                  已完成 {{ (row.upload?.uploaded || 0) + (row.upload?.skipped || 0) }} / 应传 {{ row.upload?.target_total || row.upload?.video_total || 0 }} 条目标
+                  已完成 {{ (row.upload?.uploaded || 0) + (row.upload?.skipped || 0) }} / 应传 {{ row.upload?.target_total || row.upload?.video_total || 0 }} 条视频
                   · 已传 {{ row.upload?.uploaded || 0 }}
                   · 跳过 {{ row.upload?.skipped || 0 }}
                   · 失败 {{ (row.upload?.failed || 0) + (row.upload?.rejected_spec || 0) }}
@@ -1935,7 +1935,7 @@ onBeforeUnmount(() => {
                   v-if="(row.upload?.target_total || 0) > row.videos.length && (row.fetch?.with_orders_plan_count || 0) > 1"
                   class="cell-sub faint"
                 >
-                  {{ row.fetch?.with_orders_plan_count || 0 }} 个有单计划 × 视频 = {{ row.upload.target_total }} 条目标（同视频多计划分别回传）
+                  {{ row.fetch?.with_orders_plan_count || 0 }} 个有单计划 × 视频 = {{ row.upload.target_total }} 条视频（同视频多计划分别回传）
                 </div>
                 <div v-if="row.upload?.missing_videos > 0" class="cell-sub" style="color: var(--red)">
                   有 {{ row.upload.missing_videos }} 个视频未生成回传目标，请点「一键补跑」或「补跑回传」补齐

@@ -574,11 +574,11 @@ onMounted(async () => {
     <div class="stat-grid four">
       <StatCard label="商品数" :value="fmtInt(stat.products)" hint="每个商品ID一行" icon="box" tone="cyan" />
       <StatCard label="已下载视频" :value="fmtInt(stat.downloaded)" hint="按商品ID×视频ID去重（同商品多子账号复用只算一次）" icon="video" tone="violet" />
-      <StatCard label="已回传" :value="fmtInt(stat.uploaded)" :hint="`按子账号×计划×视频实际计（真实上传，不含计划不可用跳过 ${stat.skipped}）`" icon="upload" tone="green" />
+      <StatCard label="已回传视频" :value="fmtInt(stat.uploaded)" :hint="`按子账号×计划×视频计，不去重（真实上传，不含计划不可用跳过 ${stat.skipped}）`" icon="upload" tone="green" />
       <StatCard
         label="待回传 / 异常"
         :value="`${stat.pending} / ${stat.rejected + stat.failed}`"
-        :hint="stat.missing > 0 ? `待回传目标条次 / 规格不符与失败；另有 ${stat.missing} 个视频缺少回传目标（需补跑）` : '待回传目标条次 / 规格不符与失败（原因见下方商品行）'"
+        :hint="stat.missing > 0 ? `待回传视频条数 / 规格不符与失败；另有 ${stat.missing} 个视频缺少回传目标（需补跑）` : '待回传视频条数 / 规格不符与失败（原因见下方商品行）'"
         icon="alert"
         tone="amber"
       />
@@ -617,7 +617,7 @@ onMounted(async () => {
                 <div v-if="rowAcc.account.advertiser_id" class="cell-sub mono">{{ rowAcc.account.advertiser_id }}</div>
                 <div v-if="rowAcc.account.org_name || rowAcc.account.ebpid" class="cell-sub">上级：{{ rowAcc.account.org_name || rowAcc.account.ebpid }}</div>
                 <div v-if="Number(rowAcc.upload.target_total || 0) > 0 || Number(rowAcc.upload.video_total || 0) > 0" class="cell-sub">
-                  已传 {{ rowAcc.upload.uploaded || 0 }} / 应传 {{ rowAcc.upload.target_total || 0 }} 条目标
+                  已传 {{ rowAcc.upload.uploaded || 0 }} / 应传 {{ rowAcc.upload.target_total || 0 }} 条视频
                   <template v-if="Number(rowAcc.upload.skipped || 0) > 0"> · 跳过 {{ rowAcc.upload.skipped }}</template>
                   <template v-if="(Number(rowAcc.upload.pending || 0) + Number(rowAcc.upload.planned || 0)) > 0">
                     · 待传 {{ (Number(rowAcc.upload.pending) || 0) + (Number(rowAcc.upload.planned) || 0) }}
@@ -673,7 +673,7 @@ onMounted(async () => {
           <div class="col-upload">
             <span class="pill" :class="uploadOf(f).final.cls">{{ uploadOf(f).final.label }}</span>
             <div class="cell-sub" style="margin-top: 6px">
-              已传 {{ uploadOf(f).uploaded }} / 应传 {{ uploadOf(f).target_total }} 条目标 · 跳过 {{ uploadOf(f).skipped }} · 待传 {{ (Number(uploadOf(f).pending) || 0) + (Number(uploadOf(f).planned) || 0) }}
+              已传 {{ uploadOf(f).uploaded }} / 应传 {{ uploadOf(f).target_total }} 条视频 · 跳过 {{ uploadOf(f).skipped }} · 待传 {{ (Number(uploadOf(f).pending) || 0) + (Number(uploadOf(f).planned) || 0) }}
             </div>
             <div v-if="(Number(uploadOf(f).failed) || 0) + (Number(uploadOf(f).rejected_spec) || 0) > 0" class="cell-sub" style="color: var(--red)">
               失败 {{ uploadOf(f).failed || 0 }} · 规格不符 {{ uploadOf(f).rejected_spec || 0 }}

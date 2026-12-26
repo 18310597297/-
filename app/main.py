@@ -5633,7 +5633,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             dl_txt = str(dl_ui.get("txt") or "")
             up_txt = ""
             if ul.get("active") or int(ul.get("processed") or 0) > 0:
-                parts = [f"逐商品回传中：已处理 {int(ul.get('processed') or 0)} 条",
+                parts = [f"逐商品回传中：已处理 {int(ul.get('processed') or 0)} 条视频",
                          f"成功 {int(ul.get('uploaded') or 0)}",
                          f"跳过（计划不可用/授权失效） {int(ul.get('skipped') or 0)}"]
                 if int(ul.get("rejected_spec") or 0):
@@ -6605,9 +6605,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                             f"规格不符 {up_summary['rejected_spec']}，"
                             f"失败 {up_summary['failed']}")
             if _upload_timed_out:
-                summary_msg += f"；自动回传等待超时已停止，待回传仍剩 {_upload_left} 条"
+                summary_msg += f"；自动回传等待超时已停止，待回传仍剩 {_upload_left} 条视频"
             elif _upload_left > 0:
-                summary_msg += f"；仍有待回传/失败目标 {_upload_left} 条，可点「补跑回传」继续"
+                summary_msg += f"；仍有待回传/失败视频 {_upload_left} 条，可点「补跑回传」继续"
             if _upload_reject > 0 and _upload_left <= 0:
                 summary_msg += f"；另有规格不符/无计划 {_upload_reject} 条需处理"
             if _upload_left > 0 or _upload_reject > 0:
@@ -6622,7 +6622,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                            f"规格不符 {up_summary['rejected_spec']}，"
                            f"失败 {up_summary['failed']}")
                 if _upload_left > 0:
-                    upl_txt += f"；仍有待回传/失败目标 {_upload_left} 条，可点「补跑回传」继续"
+                    upl_txt += f"；仍有待回传/失败视频 {_upload_left} 条，可点「补跑回传」继续"
                 final_status = "partial" if (up_total > 0 or _upload_left > 0) else "failed"
                 job_stage = "upload_done" if _upload_left <= 0 else "upload"
             else:
@@ -7613,7 +7613,7 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                 os.path.basename(fp), r_status, material_id, r_msg[:500],
             )
             up_total = max(len(planned), len(results))
-            up_msg = (f"千川回传中：已处理 {len(results)}/{up_total} 条，"
+            up_msg = (f"千川回传中：已处理 {len(results)}/{up_total} 条视频，"
                       f"成功 {uploaded}，跳过 {skipped}（计划不可用/授权失效），"
                       f"规格不符 {rejected}，失败 {failed}")
             if r.get("product_id"):
@@ -8920,10 +8920,10 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
                 pass
     skipped_targets = len(skipped_rows)
     skip_seg = (f"跳过 {len(skipped_plans)} 个已暂停/已停止计划"
-                f"（{skipped_targets} 条目标，不计失败）") if skipped_plans else ""
+                f"（{skipped_targets} 条视频，不计失败）") if skipped_plans else ""
     if recovered_targets:
         summary = (f"已复查 {checked_plans} 个计划：{len(recovered_plans)} 个已恢复可用，"
-                   f"解冻 {recovered_targets} 条目标等待重试")
+                   f"解冻 {recovered_targets} 条视频等待重试")
         if skip_seg:
             summary += f"；{skip_seg}"
         if still_frozen:
