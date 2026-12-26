@@ -25,7 +25,10 @@ _LOG = logging.getLogger("juliang")
 QC_UNI_PROM = "https://qianchuan.jinritemai.com/uni-prom?aavid={aavid}&ct=1"
 QC_PAGE_SETTLE = 6.0
 UPLOAD_WAIT = 120.0
+UPLOAD_WAIT_PER_FILE = 90.0  # 批量上传文件越多，等待上传完成的超时按文件数放宽
 VERIFY_WAIT = 60.0
+# 千川添加视频弹窗一次最多同时勾选 10 个文件（超过会提示只上传前 10 个）
+MAX_FILES_PER_BATCH = 10
 
 # 低清素材是否自动放大到千川规格后再上传（方案A）。
 # 罗盘只给 540x960 转码片的视频，千川要求竖版 ≥720x1280，只能本地等比例放大。
@@ -46,6 +49,9 @@ SPEC_PAD_MARGIN = 1.0   # 不足 4s 补到 5s，避免临界值被判不合规
 # 千川要求视频码率 ≥516kbps、大小 ≤1000M：不达标时本地重编码为 1500kbps CBR
 # （CBR + HRD 填充保证实际视频流码率稳定高于下限，同时 300s 体积仅约 60MB 远小于上限）。
 SPEC_MIN_KBPS = 516
+# 平台实测/取整口径可能低于 ffmpeg 显示值，且视频流码率与整体码率都可能被校验；
+# 低于安全阈值或读不到视频流码率时统一重编码，避免临界值被平台判「码率不符合规范」。
+SPEC_SAFE_MIN_KBPS = 800
 SPEC_TARGET_KBPS = 1500
 SPEC_MAX_BYTES = 1000 * 1024 * 1024
 
@@ -246,8 +252,12 @@ def _normalized_copy(src: Path, *, width: int | None = None, height: int | None 
                 return False
             if pdur and pmeta.get("has_audio") != src_audio:
                 return False
-            if pdur and _effective_bitrate_kbps(p, pdur, pmeta) < SPEC_MIN_KBPS:
-                return False
+            if pdur:
+                pv = pmeta.get("video_kbps")
+                if not pv or float(pv) < SPEC_SAFE_MIN_KBPS:
+                    return False
+                if _effective_bitrate_kbps(p, pdur, pmeta) < SPEC_SAFE_MIN_KBPS:
+                    return False
             return True
         except Exception:  # noqa: BLE001
             return False
@@ -348,11 +358,18 @@ def _prepare_upload_source(path: Path):
         file_bytes = path.stat().st_size
     except Exception:  # noqa: BLE001
         file_bytes = 0
-    kbps = _effective_bitrate_kbps(path, dur, meta) if dur > 0 else 0.0
-    low_bitrate = bool(kbps and kbps < SPEC_MIN_KBPS)
+    video_kbps = meta.get("video_kbps")
+    overall_kbps = (file_bytes * 8.0 / dur / 1000.0) if dur > 0 else 0.0
+    low_bitrate = False
+    if dur <= 0:
+        low_bitrate = True
+        notes.append("时长/码率无法识别→重编码规范化")
+    elif ((not video_kbps) or float(video_kbps) < SPEC_SAFE_MIN_KBPS
+          or overall_kbps < SPEC_SAFE_MIN_KBPS):
+        low_bitrate = True
+        shown = int(video_kbps) if video_kbps else int(overall_kbps)
+        notes.append(f"码率 {shown}kbps 低于安全阈值 {SPEC_SAFE_MIN_KBPS}kbps→重编码")
     oversize = bool(file_bytes > SPEC_MAX_BYTES)
-    if low_bitrate:
-        notes.append(f"码率 {kbps:.0f}kbps 低于 {SPEC_MIN_KBPS}kbps→重编码")
     if oversize:
         notes.append(f"大小 {file_bytes / 1048576:.0f}MB 超过 1000MB→重编码")
 
@@ -371,6 +388,10 @@ def _prepare_upload_source(path: Path):
         return None, "", f"处理后时长仍不足 {int(SPEC_MIN_SECONDS)}s：{path.name}（{out_dur:.1f}s）"
     if out_dur and out_dur > SPEC_MAX_SECONDS + 0.05:
         return None, "", f"处理后时长仍超限：{path.name}（{out_dur:.1f}s）"
+    out_vk = out_meta.get("video_kbps")
+    if not out_vk or float(out_vk) < SPEC_SAFE_MIN_KBPS:
+        return None, "", (f"处理后码率仍偏低：{path.name}"
+                          f"（{(out_vk or 0)}kbps < 安全阈值 {SPEC_SAFE_MIN_KBPS}kbps）")
     return out, f"（{'；'.join(notes)} 后上传）", ""
 
 
@@ -2052,6 +2073,47 @@ return (function(names){
 })(%s)
 """
 
+# 读取上传列表中每一条「不符合规范/码率不符合」的素材行文本（含文件名，便于只标记真正被拒的文件）
+_BATCH_REJECT_ROWS_JS = """
+return (function(){
+  var kws=['不符合规范','不符合要求','请检查后重新上传','码率不符合','时长不符合','分辨率不符合'];
+  var out=[];
+  var all=Array.from(document.querySelectorAll('*'));
+  for(var i=0;i<all.length;i++){
+    var e=all[i];
+    if(e.children.length!==0) continue;
+    var t=(e.textContent||'').trim();
+    if(!t) continue;
+    var hit=false;
+    for(var k=0;k<kws.length;k++){ if(t.indexOf(kws[k])>=0){hit=true;break;} }
+    if(!hit) continue;
+    var row=e;
+    var best=e;
+    for(var j=0;j<9 && row;j++){
+      var rt=(row.innerText||'');
+      var cnt=(rt.match(/\\.mp4/g)||[]).length;
+      if(cnt>=1){
+        best=row;
+        if(cnt===1) break;
+      }
+      row=row.parentElement;
+    }
+    var txt=((best&&best.innerText)||t).replace(/\\s+/g,' ');
+    if(txt && out.indexOf(txt)<0) out.push(txt.slice(0,400));
+  }
+  return out;
+})()
+"""
+
+
+def _batch_reject_rows(tab) -> list:
+    """返回当前上传列表里被平台判定不符合规范的行文本列表。"""
+    try:
+        rows = tab.run_js(_BATCH_REJECT_ROWS_JS, timeout=8) or []
+    except Exception:  # noqa: BLE001
+        rows = []
+    return [str(x) for x in rows if str(x).strip()]
+
 
 def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, tab=None) -> list:
     """一次打开上传抽屉，把同一计划下多个视频批量提交（减少反复跳转/开关抽屉）。
@@ -2063,6 +2125,15 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, ta
     n = len(paths)
     if n == 0:
         return []
+    # 平台「添加视频」一次最多同时选 10 个文件，超过会被弹窗截断只传前 10 个；
+    # 这里拆成 ≤10 个一组依次上传，结果按原顺序合并。
+    if n > MAX_FILES_PER_BATCH:
+        merged: list = []
+        for start in range(0, n, MAX_FILES_PER_BATCH):
+            chunk = paths[start:start + MAX_FILES_PER_BATCH]
+            merged.extend(upload_plan_batch(
+                session, advertiser_id, plan_id, [str(x) for x in chunk], tab=tab))
+        return merged
     out: list = [None] * n
     adv_note = ""
 
@@ -2244,14 +2315,29 @@ return (function(pid){
         names = [p.name for _, p, _, _ in to_upload]
         vids = [vid for _, _, vid, _ in to_upload]
         need = len(to_upload)
-        end = time.time() + UPLOAD_WAIT
+        # 按文件数放宽等待时间，避免大文件批量上传还在进行时被误判失败
+        wait_secs = max(UPLOAD_WAIT, UPLOAD_WAIT_PER_FILE * need)
+        end = time.time() + wait_secs
         seen = False
         reject_msg = ""
+        reject_rows: list = []
         while time.time() < end:
             try:
                 body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
             except Exception:
                 body = ""
+            if "最多同时可选" in body:
+                # 平台一次最多同时选 10 个文件：点取消关闭提示并明确报错，避免空等超时
+                try:
+                    for b in tab.eles('tag:button'):
+                        if (b.text or "").strip() in ("取消", "我知道了"):
+                            b.click()
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
+                return _err_rest(
+                    "failed",
+                    "平台提示一次最多同时选 10 个文件，当前批次超出限制，请关闭提示后点「补跑回传」重试")
             all_listed = all((nm in body or vid in body) for nm, vid in zip(names, vids))
             if all_listed:
                 sel = 0
@@ -2273,6 +2359,12 @@ return (function(pid){
                 if sel >= need or "上传成功" in body or (need == 1 and "已选择 1/" in body):
                     seen = True
                     break
+                for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
+                    if kw in body:
+                        reject_msg = kw
+                        break
+                if reject_msg:
+                    break
             for kw in ("不符合规范", "不符合要求", "请检查后重新上传"):
                 if kw in body:
                     reject_msg = kw
@@ -2281,10 +2373,40 @@ return (function(pid){
                 break
             time.sleep(2)
         if reject_msg:
+            # 只标记真正被平台拒绝的文件；同批其它文件重新走上传，不能整批判死
+            reject_rows = _batch_reject_rows(tab)
+            rejected_set = {
+                idx for idx, p, vid, note in to_upload
+                if any((p.name in row or vid in row) for row in reject_rows)
+            }
+            if not rejected_set and need == 1:
+                rejected_set = {to_upload[0][0]}
+            if rejected_set:
+                for idx, p, vid, note in to_upload:
+                    if idx in rejected_set:
+                        row_msg = next(
+                            (r for r in reject_rows if p.name in r or vid in r), "")
+                        out[idx] = {"status": "rejected_spec", "ad_id": str(plan_id),
+                                    "video_id": vid, "material_id": None,
+                                    "message": (f"平台拒绝素材（{reject_msg}）：{p.name}"
+                                                + (f"；{row_msg[:160]}" if row_msg else ""))}
+                remain = [(idx, p) for idx, p, vid, note in to_upload
+                          if idx not in rejected_set]
+                if remain:
+                    rr = upload_plan_batch(
+                        session, advertiser_id, plan_id,
+                        [str(p) for _, p in remain], tab=tab)
+                    for (_idx, _p), _r in zip(remain, rr or []):
+                        out[_idx] = _r
+                return out
+            # 页面只给报错文案、定位不到具体文件：逐个上传隔离坏文件，避免整批失败
             for idx, p, vid, note in to_upload:
-                out[idx] = {"status": "rejected_spec", "ad_id": str(plan_id),
-                            "video_id": vid, "material_id": None,
-                            "message": f"平台拒绝素材（{reject_msg}）：{p.name}"}
+                if out[idx] is not None:
+                    continue
+                rr = upload_plan_batch(session, advertiser_id, plan_id, [str(p)], tab=tab)
+                out[idx] = (rr[0] if rr else {
+                    "status": "failed", "ad_id": str(plan_id), "video_id": vid,
+                    "material_id": None, "message": f"平台拒绝素材（{reject_msg}）：{p.name}"})
             return out
         if not seen:
             return _err_rest("failed", "批量上传后文件未全部出现在列表或未完成勾选")
@@ -2343,18 +2465,33 @@ return (function(pid){
                 if new_ids or after_count > before_count or success_toast:
                     break
         name_seen = False
+        material_body = ""
         if not new_ids and after_count <= before_count and not success_toast:
             try:
                 if _click_plan_material(tab, plan_id):
                     time.sleep(4)
                     _rb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
                     last_body = _rb
+                    material_body = _rb
                     m3 = re.search(r"共(\d+)个视频", _rb)
                     if m3:
                         after_count = int(m3.group(1))
                     name_seen = all((nm in _rb or vid in _rb) for nm, vid in zip(names, vids))
             except Exception:
                 pass
+        added_early = max(0, after_count - before_count)
+        # 平台只新增了部分视频（部分被忽略/失败）时，回素材列表核对，避免把缺失文件也记成 uploaded
+        if 0 < added_early < need and not material_body:
+            try:
+                if _click_plan_material(tab, plan_id):
+                    time.sleep(4)
+                    material_body = tab.run_js(
+                        "return document.body?document.body.innerText:''", timeout=8) or ""
+                    m4 = re.search(r"共(\d+)个视频", material_body)
+                    if m4:
+                        after_count = int(m4.group(1))
+            except Exception:  # noqa: BLE001
+                material_body = ""
         if not new_ids and after_count <= before_count and not success_toast and not name_seen:
             try:
                 from app import config
@@ -2371,7 +2508,20 @@ return (function(pid){
 
         material_id = sorted(new_ids)[-1] if new_ids else ""
         added = max(0, after_count - before_count)
+        missing_set = set()
+        if material_body and added < need:
+            for idx, p, vid, note in to_upload:
+                if not (p.name in material_body or vid in material_body):
+                    missing_set.add(idx)
         for idx, p, vid, note in to_upload:
+            if idx in missing_set:
+                out[idx] = {
+                    "status": "failed", "ad_id": str(plan_id), "video_id": vid,
+                    "material_id": None,
+                    "message": (f"批量确认后计划素材列表未找到该视频：{p.name}"
+                                f"（本次新增 {added}/{need}，可能被平台忽略/仍在处理），等待重试"),
+                }
+                continue
             if new_ids or added > 0:
                 msg = (f"已批量添加到计划素材：{p.name}（共 {need} 个视频，素材ID "
                        f"{material_id or '未读取到'}，总数 {before_count}→{after_count}）")

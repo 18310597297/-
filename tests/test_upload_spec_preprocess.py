@@ -54,6 +54,12 @@ class UploadSpecPreprocessTest(unittest.TestCase):
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-b:v", "1200k",
             "-c:a", "aac", "-b:a", "128k", "-shortest",
         ])
+        # 720x1280 + 6s + 约 600kbps：高于平台硬性 516kbps 但低于安全阈值，也要重编码
+        cls.mid_bitrate = cls.tmp / "mid_bitrate.mp4"
+        _gen(cls.mid_bitrate, [
+            "-f", "lavfi", "-i", "testsrc=size=720x1280:rate=12:duration=6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-b:v", "600k",
+        ])
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -87,6 +93,34 @@ class UploadSpecPreprocessTest(unittest.TestCase):
         self.assertEqual(err2, "")
         self.assertEqual(str(out2), str(out))
         self.assertEqual(note2, "")
+
+    def test_mid_bitrate_below_safety_threshold_reenconded(self) -> None:
+        # 安全阈值高于平台下限：临界码率视频也要重编码到 1500kbps CBR
+        out, note, err = up._prepare_upload_source(self.mid_bitrate)
+        self.assertEqual(err, "")
+        self.assertIsNotNone(out)
+        self.assertNotEqual(str(out), str(self.mid_bitrate))
+        meta = up._probe_media_meta(out)
+        self.assertGreaterEqual(float(meta.get("video_kbps") or 0), up.SPEC_SAFE_MIN_KBPS)
+        self.assertIn("码率", note)
+
+    def test_unknown_bitrate_triggers_reencode(self) -> None:
+        from unittest import mock
+        orig = up._probe_media_meta
+
+        def fake(path):
+            m = orig(path)
+            if str(path) == str(self.long_video):
+                m = dict(m)
+                m["video_kbps"] = 0  # 模拟 ffmpeg 读不到视频流码率
+            return m
+
+        with mock.patch.object(up, "_probe_media_meta", side_effect=fake):
+            out, note, err = up._prepare_upload_source(self.long_video)
+        self.assertEqual(err, "")
+        self.assertIsNotNone(out)
+        self.assertNotEqual(str(out), str(self.long_video))
+        self.assertIn("码率", note)
 
     def test_short_with_audio_pads_audio_too(self) -> None:
         out, note, err = up._prepare_upload_source(self.short_audio)
