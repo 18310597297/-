@@ -8174,7 +8174,8 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
             except Exception as e:  # noqa: BLE001
                 st = {"status": "error", "message": f"{type(e).__name__}: {str(e)[:160]}"}
             status = str((st or {}).get("status") or "error")
-            if status == "available":
+            # auth_expired：页面提示全域投放授权已失效，上传会自动跳过并按正常结束 → 同样解冻
+            if status in ("available", "auth_expired"):
                 recovered_plan_rows.extend(grp)
                 recovered_plans.append({
                     "advertiser_id": adv, "ad_id": ad_id, "targets": len(grp),

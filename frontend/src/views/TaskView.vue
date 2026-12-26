@@ -1413,6 +1413,9 @@ onBeforeUnmount(() => {
                           <div v-if="v.upload_message && ['rejected_spec', 'failed'].includes(v.upload_status)" class="cell-sub" style="margin-top: 4px; color: var(--red)" :title="v.upload_message">
                             {{ String(v.upload_message).slice(0, 60) }}
                           </div>
+                          <div v-else-if="v.upload_status === 'skipped_already_present' && String(v.upload_message || '').includes('全域投放授权已失效')" class="cell-sub" style="margin-top: 4px" :title="v.upload_message">
+                            {{ String(v.upload_message).slice(0, 60) }}
+                          </div>
                         </div>
                       </article>
                     </div>

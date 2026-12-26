@@ -1076,11 +1076,115 @@ return (function(){
     return False
 
 
+_AUTH_EXPIRED_MARK = "_jl_auth_expired_skip"
+_AUTH_EXPIRED_SKIP_MSG = (
+    "页面提示「以下全域投放授权已失效，相关全域投放不可用」：已自动跳过该计划素材上传，"
+    "按正常结束处理（不计入未完成上传，无需重试）"
+)
+
+
+def _body_auth_expired(body: str) -> bool:
+    """页面文本是否出现「全域投放授权已失效/相关全域投放不可用」提示。"""
+    t = str(body or "")
+    return (
+        "全域投放授权已失效" in t
+        or ("全域投放" in t and "授权已失效" in t)
+        or "相关全域投放不可用" in t
+    )
+
+
+def _auth_expired_popup(tab) -> bool:
+    """检测并关闭「以下全域投放授权已失效，相关全域投放不可用」弹窗。
+
+    业务约定：出现该弹窗说明该广告户全域投放授权已失效，相关计划素材无需再传；
+    调用方应立即跳过该计划（全部视频按正常结束 skipped_already_present 落账，
+    不计入未完成/失败，也不冻结重试）。返回 True 表示弹窗出现（已尝试点『我知道了』）。
+    """
+    js = """
+return (function(){
+  function norm(s){return (s||'').replace(/\\s+/g,' ').trim();}
+  var bt=norm(document.body?document.body.innerText:'');
+  var hit=bt.indexOf('全域投放授权已失效')>=0
+       || (bt.indexOf('全域投放')>=0 && bt.indexOf('授权已失效')>=0)
+       || bt.indexOf('相关全域投放不可用')>=0;
+  if(!hit) return false;
+  function vis(e){
+    if(!e) return false;
+    var r=e.getBoundingClientRect(); var st=getComputedStyle(e);
+    if(r.width<=0||r.height<=0) return false;
+    if(st.display==='none'||st.visibility==='hidden'||st.opacity==='0') return false;
+    return true;
+  }
+  var els=document.querySelectorAll('button,a,[role="button"],span,div');
+  var cands=[];
+  for(var i=0;i<els.length;i++){
+    var e=els[i]; var t=norm(e.innerText);
+    if(t!=='我知道了' && t!=='知道了') continue;
+    if(!vis(e)) continue;
+    cands.push(e);
+  }
+  cands.sort(function(a,b){return (a.innerText||'').length-(b.innerText||'').length;});
+  for(var k=0;k<cands.length;k++){
+    var x=cands[k];
+    var target=x.closest('button,a,[role="button"]')||x;
+    try{
+      ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){
+        target.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,view:window}));
+      });
+    }catch(err){}
+    try{ target.click(); }catch(err){}
+  }
+  return true;
+})()
+"""
+    try:
+        hit = bool(tab.run_js(js, timeout=6))
+    except Exception:  # noqa: BLE001
+        hit = False
+    if hit:
+        try:
+            setattr(tab, _AUTH_EXPIRED_MARK, True)
+        except Exception:  # noqa: BLE001
+            pass
+        _LOG.warning("[上传跳过-全域投放授权失效] %s", _AUTH_EXPIRED_SKIP_MSG)
+        time.sleep(0.5)
+    return hit
+
+
+def _auth_expired_skip_hit(tab) -> bool:
+    """当前上传标签是否已命中「全域投放授权失效」弹窗（命中即跳过并按正常结束）。"""
+    try:
+        return bool(getattr(tab, _AUTH_EXPIRED_MARK, False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _auth_expired_result(plan_id: str, vid_id: str = "") -> dict:
+    """构造“全域投放授权失效 → 跳过、正常结束”的单条回传结果。
+
+    使用 skipped_already_present 终态：与其他成功态一样计入已回传/跳过，不进入
+    待回传、未完成或异常清单，也不触发重试/冻结。
+    """
+    _LOG.warning("[上传跳过-全域投放授权失效] ad=%s video=%s: %s",
+                 plan_id, vid_id, _AUTH_EXPIRED_SKIP_MSG)
+    return {
+        "status": "skipped_already_present",
+        "ad_id": str(plan_id),
+        "video_id": vid_id or None,
+        "material_id": "",
+        "message": _AUTH_EXPIRED_SKIP_MSG,
+    }
+
+
 def _dismiss_blocking_popups(tab, max_rounds: int = 4) -> bool:
     """关闭遮挡弹窗：乘方升级/我知道了，以及通用大叉图标、点击关闭等。"""
     hit_any = False
     for _ in range(max(1, int(max_rounds))):
         try:
+            # 先识别业务跳过弹窗（全域投放授权失效）：记录标记供调用方正常结束，不误当普通失败
+            if _auth_expired_popup(tab):
+                hit_any = True
+                continue
             if _close_upgrade_modal(tab):
                 hit_any = True
                 continue
@@ -1394,7 +1498,11 @@ def _open_upload_tab(tab, plan_id: str, timeout: float = 20.0) -> bool:
         return False
 
     while time.time() < end:
+        if _auth_expired_skip_hit(tab):
+            return False  # 已命中全域投放授权失效弹窗：由调用方按正常结束跳过
         if _dismiss_blocking_popups(tab):
+            if _auth_expired_skip_hit(tab):
+                return False
             continue
         if _upload_page_ready(tab):
             return True
@@ -1557,8 +1665,9 @@ def check_plan_status(session, advertiser_id: str, plan_id: str, tab=None,
                       task_id: str = "") -> dict:
     """复查计划当前是否可用（只打开 uni-prom 搜索计划行，不上传任何素材）。
 
-    返回 {status, message}；status ∈ available | paused | deleted | not_found |
-    no_permission | login | error。
+    返回 {status, message}；status ∈ available | auth_expired | paused | deleted |
+    not_found | no_permission | login | error。
+    auth_expired 表示页面提示全域投放授权已失效：上传会直接跳过并按正常结束处理。
     """
     def _out(status: str, message: str = "") -> dict:
         _LOG.info("[复查计划状态] task=%s adv=%s ad=%s status=%s msg=%s",
@@ -1572,6 +1681,10 @@ def check_plan_status(session, advertiser_id: str, plan_id: str, tab=None,
             return _out("error", f"无法取得工作标签：{str(e)[:160]}")
     if tab is None:
         return _out("error", "目标 profile 没有可用工作标签")
+    try:
+        setattr(tab, _AUTH_EXPIRED_MARK, False)
+    except Exception:  # noqa: BLE001
+        pass
     url = QC_UNI_PROM.format(aavid=advertiser_id)
     try:
         for _ in (1, 2):
@@ -1589,7 +1702,11 @@ def check_plan_status(session, advertiser_id: str, plan_id: str, tab=None,
             time.sleep(1.5)
         if "/login" in str(getattr(tab, "url", "") or ""):
             return _out("login", "千川页面跳转到登录页，请先登录千川")
+        if _auth_expired_popup(tab):
+            return _out("auth_expired", _AUTH_EXPIRED_SKIP_MSG)
         _dismiss_blocking_popups(tab)
+        if _auth_expired_skip_hit(tab):
+            return _out("auth_expired", _AUTH_EXPIRED_SKIP_MSG)
         try:
             body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
         except Exception:
@@ -1621,6 +1738,8 @@ def check_plan_status(session, advertiser_id: str, plan_id: str, tab=None,
         if not _chk.get("ok"):
             return _out("error", str(_chk.get("message") or "进页子账号校验失败"))
         _dismiss_blocking_popups(tab)
+        if _auth_expired_skip_hit(tab):
+            return _out("auth_expired", _AUTH_EXPIRED_SKIP_MSG)
         inp = None
         end = time.time() + 25
         while time.time() < end:
@@ -1940,6 +2059,10 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
     if tab is None:
         return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                 "message": "目标 profile 没有可用工作标签（未创建/CDP 上下文异常）"}
+    try:
+        setattr(tab, _AUTH_EXPIRED_MARK, False)  # 新一次上传：清掉上一次的授权失效跳过标记
+    except Exception:  # noqa: BLE001
+        pass
     url = QC_UNI_PROM.format(aavid=advertiser_id)
     try:
         # 每次进入前重新导航，清掉上一次的抽屉/弹窗/选择账户状态。
@@ -1967,6 +2090,9 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
         if "/login" in cur_url:
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": "目标 profile 的千川页面跳转到登录页，请先登录千川"}
+        # 页面出现「以下全域投放授权已失效，相关全域投放不可用」弹窗：按正常结束跳过该计划上传
+        if _auth_expired_popup(tab):
+            return _auth_expired_result(plan_id, vid_id)
         # 0) 有的千川账号打开 uni-prom 会先落到「选择账户」，此时按真实 advertiser_id 选择；
         #    不猜测账号，页面没有该 ID 就明确失败。
         _dismiss_blocking_popups(tab)
@@ -2010,6 +2136,8 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": str(_chk.get("message") or "进页子账号校验失败")}
         _dismiss_blocking_popups(tab)
+        if _auth_expired_skip_hit(tab):
+            return _auth_expired_result(plan_id, vid_id)
         # 1) 搜索计划ID（等待页面加载，最多 25 秒）
         inp = None
         end = time.time() + 25
@@ -2058,6 +2186,8 @@ return (function(pid){
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": f"找到计划 {plan_id} 但未找到/点不开『素材』入口（页面结构变化），无法进入素材列表"}
         time.sleep(4)
+        if _auth_expired_popup(tab):
+            return _auth_expired_result(plan_id, vid_id)
         before_ids = _material_ids(tab)
         try:
             _bb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
@@ -2071,8 +2201,12 @@ return (function(pid){
             before_count = 0
         # 3) 添加视频 → 上传视频（真实鼠标点击 + 自动重试/重开抽屉）
         if not _open_upload_tab(tab, str(plan_id), timeout=22):
+            if _auth_expired_skip_hit(tab):
+                return _auth_expired_result(plan_id, vid_id)
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": "未能进入『上传视频』上传页（未点中上传视频页签或添加视频抽屉未打开；已自动重试）"}
+        if _auth_expired_skip_hit(tab):
+            return _auth_expired_result(plan_id, vid_id)
         time.sleep(2)
         # 4) 先启用文件选择拦截并设置文件，再真实点击“点击上传”；
         #    以文件选择器是否真的被注入为准，点不中就换方式重试。
@@ -2092,6 +2226,9 @@ return (function(pid){
                 body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
             except Exception:
                 body = ""
+            if _body_auth_expired(body):
+                _auth_expired_popup(tab)
+                return _auth_expired_result(plan_id, vid_id)
             if name in body and ("已选择 1/" in body or "上传成功" in body):
                 seen = True
                 break
@@ -2386,6 +2523,10 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths,
             return _err_rest("failed", f"无法取得目标 profile 的工作标签：{str(e)[:160]}")
     if tab is None:
         return _err_rest("failed", "目标 profile 没有可用工作标签（未创建/CDP 上下文异常）")
+    try:
+        setattr(tab, _AUTH_EXPIRED_MARK, False)  # 新一次上传：清掉上一次的授权失效跳过标记
+    except Exception:  # noqa: BLE001
+        pass
 
     url = QC_UNI_PROM.format(aavid=advertiser_id)
     try:
@@ -2411,6 +2552,9 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths,
             return _err_rest("failed", f"打开 uni-prom 失败（{type(e).__name__}）：{_detail}")
         if "/login" in cur_url:
             return _err_rest("failed", "目标 profile 的千川页面跳转到登录页，请先登录千川")
+        # 页面出现「以下全域投放授权已失效，相关全域投放不可用」弹窗：按正常结束跳过该计划上传
+        if _auth_expired_popup(tab):
+            return _err_rest("skipped_already_present", _AUTH_EXPIRED_SKIP_MSG)
 
         # 选择账户页兜底（按真实 advertiser_id）
         _dismiss_blocking_popups(tab)
@@ -2446,6 +2590,9 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths,
         adv_note = str(_chk.get("note") or "")
         if not _chk.get("ok"):
             return _err_rest("failed", str(_chk.get("message") or "进页子账号校验失败"))
+        _dismiss_blocking_popups(tab)
+        if _auth_expired_skip_hit(tab):
+            return _err_rest("skipped_already_present", _AUTH_EXPIRED_SKIP_MSG)
 
         # 搜索计划
         inp = None
@@ -2487,6 +2634,8 @@ return (function(pid){
                 return _err_rest("failed", f"搜索不到计划 {plan_id} 的结果行（计划可能已删除或无权限），无法进入素材列表")
             return _err_rest("failed", f"找到计划 {plan_id} 但未找到/点不开『素材』入口（页面结构变化），无法进入素材列表")
         time.sleep(4)
+        if _auth_expired_popup(tab):
+            return _err_rest("skipped_already_present", _AUTH_EXPIRED_SKIP_MSG)
         before_ids = _material_ids(tab)
         try:
             _bb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
@@ -2524,7 +2673,11 @@ return (function(pid){
                 if not _click_text_real(tab, "添加视频"):
                     return _err_rest("failed", "点击添加视频失败")
         if not _open_upload_tab(tab, str(plan_id), timeout=22):
+            if _auth_expired_skip_hit(tab):
+                return _err_rest("skipped_already_present", _AUTH_EXPIRED_SKIP_MSG)
             return _err_rest("failed", "未能进入『上传视频』上传页（未点中上传视频页签或添加视频抽屉未打开；已自动重试）")
+        if _auth_expired_skip_hit(tab):
+            return _err_rest("skipped_already_present", _AUTH_EXPIRED_SKIP_MSG)
         time.sleep(2)
 
         # 一次性把多个文件交给文件选择器，再点一次「点击上传」；以选择器是否被触发为准
@@ -2556,6 +2709,9 @@ return (function(pid){
                 last_body = body
             except Exception:
                 body = ""
+            if _body_auth_expired(body):
+                _auth_expired_popup(tab)
+                return _err_rest("skipped_already_present", _AUTH_EXPIRED_SKIP_MSG)
             if "最多同时可选" in body:
                 # 平台一次最多同时选 10 个文件：点取消关闭提示并明确报错，避免空等超时
                 try:

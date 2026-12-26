@@ -289,5 +289,83 @@ class RecheckAndDismissTest(ClosureTestBase):
             {r["video_id"]: r for r in storage.list_upload_targets(tid)}["V1"]["ignored_at"] or 0), 0)
 
 
+class AuthExpiredSkipTest(ClosureTestBase):
+    def test_body_auth_expired_detection(self) -> None:
+        self.assertTrue(upload_plan._body_auth_expired(
+            "以下全域投放授权已失效，相关全域投放不可用"))
+        self.assertTrue(upload_plan._body_auth_expired("全域投放 授权已失效"))
+        self.assertFalse(upload_plan._body_auth_expired("视频列表 共30个视频 审核通过"))
+
+    def test_auth_popup_sets_skip_mark(self) -> None:
+        class FakeTab:
+            def __init__(self, hit: bool) -> None:
+                self.hit = hit
+
+            def run_js(self, js, timeout=8):
+                return self.hit
+
+        t1 = FakeTab(True)
+        with mock.patch.object(upload_plan.time, "sleep", lambda *_a: None):
+            self.assertTrue(upload_plan._auth_expired_popup(t1))
+        self.assertTrue(upload_plan._auth_expired_skip_hit(t1))
+        t2 = FakeTab(False)
+        self.assertFalse(upload_plan._auth_expired_popup(t2))
+        self.assertFalse(upload_plan._auth_expired_skip_hit(t2))
+
+    def test_upload_plan_video_skips_on_auth_popup(self) -> None:
+        class FakeSet:
+            def activate(self):
+                pass
+
+        class FakeTab:
+            url = ""
+            set = FakeSet()
+
+            def get(self, url, timeout=60):
+                self.url = url
+
+            def run_js(self, js, timeout=8):
+                # 模拟导航后页面出现「全域投放授权已失效」弹窗
+                return True
+
+        fp = self._mkv("auth_skip.mp4")
+        tab = FakeTab()
+        with mock.patch.object(upload_plan, "_prepare_upload_source",
+                               return_value=(Path(fp), "", "")), \
+                mock.patch.object(upload_plan.time, "sleep", lambda *_a: None):
+            res = upload_plan.upload_plan_video(
+                object(), "A1", "AD1", fp, tab=tab, task_id="t_auth_video")
+        self.assertEqual(res["status"], "skipped_already_present")
+        self.assertEqual(res["ad_id"], "AD1")
+        self.assertEqual(res["video_id"], "auth_skip")
+        self.assertIn("全域投放授权已失效", res["message"])
+        self.assertIn("正常结束", res["message"])
+        self.assertIn("不计入未完成上传", res["message"])
+        self.assertNotIn("plan_unavailable", res)
+
+    def test_auth_skip_counts_as_normal_completion(self) -> None:
+        tid = "t_auth_skip_flow"
+        fp = self._mkv("auth_ok.mp4")
+        self._seed(tid, [{"product_id": "P1", "video_id": "auth_ok", "file": fp}])
+        msg = upload_plan._AUTH_EXPIRED_SKIP_MSG
+        self._mat(tid, "auth_ok", fp, "skipped_already_present", msg)
+        self._tgt(tid, "auth_ok", fp, "skipped_already_present", msg)
+        flows = self.main._build_product_flows(tid)
+        prod = flows["products"][0]
+        v = prod["videos"][0]
+        self.assertEqual(v["upload_status"], "skipped_already_present")
+        self.assertFalse(v["issue_frozen"])
+        self.assertIn("全域投放授权已失效", v["upload_message"])
+        self.assertEqual(prod["upload"]["issues"], [])
+        self.assertEqual(prod["upload"]["status"], "done")
+        self.assertEqual(prod["upload"]["pending"], 0)
+        entries = self.main._diagnose_upload_issues(tid, flows)
+        self.assertEqual(entries, [])
+        payload = json.loads(Path(self.main.write_upload_diagnostics(tid, "test")).read_text(
+            encoding="utf-8"))
+        self.assertEqual(payload["non_success_count"], 0)
+        self.assertEqual(payload["issue_type_counts"], {})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
