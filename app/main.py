@@ -1632,8 +1632,10 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
                                  "x-e2e-platform": "compass"}, timeout=20000,
                     )
                     r2 = jj.get("remaining_cnt") if isinstance(jj, dict) else None
-                    if isinstance(r2, (int, float)):
-                        remaining = int(r2)
+                    from .browser.compass_accounts import sanitize_preview_remaining
+                    r2_val = sanitize_preview_remaining(r2)
+                    if r2_val is not None:
+                        remaining = int(r2_val)
                         source = "entity_ref_live" if live_probe else "entity_ref"
                         if live_probe:
                             msg = "已用今日视频 ref 实时探测额度（该店铺若今日未用过此 ref 可能消耗 1 次预览额度）"
@@ -4882,6 +4884,22 @@ def _ignored_reason_brief(ignored) -> str:
     return "、".join(parts)
 
 
+def _auto_upload_concurrency() -> int:
+    """自动回传并发上限：读取运行期 UPLOAD_CONCURRENCY（1..UPLOAD_CONCURRENCY_MAX）。
+
+    设置页保存后 config.UPLOAD_CONCURRENCY 即时更新，下一次启动回传调度即生效。
+    """
+    try:
+        v = int(getattr(config, "UPLOAD_CONCURRENCY", 2) or 2)
+    except Exception:  # noqa: BLE001
+        v = 2
+    try:
+        hi = int(getattr(config, "UPLOAD_CONCURRENCY_MAX", 6) or 6)
+    except Exception:  # noqa: BLE001
+        hi = 6
+    return max(1, min(v, hi))
+
+
 def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                           begin_date: Optional[str] = None, end_date: Optional[str] = None,
                           per_product: Optional[int] = None,
@@ -4917,7 +4935,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         "rejected_spec": 0, "failed": 0, "no_plan": 0,
     }
     dl_ui = {"active": False, "txt": ""}
-    upload_tab_box: Dict[str, object] = {"tab": None}
+    upload_tab_box: Dict[str, object] = {"tabs": {}, "created": set(), "used_existing": False}
+    upload_tab_lock = threading.Lock()
+    upload_ctx_box: Dict[str, object] = {"resolved": False, "ctx": "", "primary": False}
     upload_account_box = {"name": ""}
     try:
         task = storage.get_task(task_id)
@@ -5273,87 +5293,107 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         upload_queue = queue.Queue()
         upload_stop = threading.Event()
 
-        def _upload_tab():
-            """取得/创建回传账号（已登录千川的巨量账号）profile 内的专用上传标签。"""
-            cur = upload_tab_box.get("tab")
-            if cur is not None:
-                try:
-                    if not getattr(cur, "closed", False):
-                        return cur
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                acct, _note = _resolve_upload_account(None)
-                if not acct:
-                    _LOG.warning("自动回传未解析到可用千川账号 task=%s", task_id)
-                    return None
-                upload_account_box["name"] = acct
-                from .browser.session_factory import (
-                    _map_contexts, _open_profile_window, _running_profile, _target_infos)
-                page_obj = session.page
-                cmap = _map_contexts(page_obj) or {}
-                # _map_contexts 返回 {browserContextId: profile}，这里要按账号反查 ctx
-                ctx = next((str(cid) for cid, prof in cmap.items()
-                            if str(prof) == acct), "")
-                is_primary = False
-                if not ctx:
-                    # 启动 Chrome 时的主 profile 窗口使用默认 browserContext，
-                    # TargetInfo 不带 browserContextId，_map_contexts 无法映射；
-                    # 若回传账号就是当前主 profile，则在默认上下文里找/建千川标签。
-                    primary = ""
+        def _upload_tab(adv: str = ""):
+            """取得/创建指定子账号专用的上传标签。
+
+            同子账号内复用同一标签（串行）；不同子账号各自一个独立标签，才能并发上传。
+            标签都建在回传账号（已登录千川的巨量账号）所在的 browserContext 内。
+            """
+            key = str(adv or "")
+            with upload_tab_lock:
+                tabs = upload_tab_box["tabs"]
+                cur = tabs.get(key)
+                if cur is not None:
                     try:
-                        primary = str(_running_profile() or "")
+                        if not getattr(cur, "closed", False):
+                            return cur
                     except Exception:  # noqa: BLE001
                         pass
-                    is_primary = (primary == acct) or (not primary and acct == "Default")
-                    if not is_primary:
-                        try:
-                            _open_profile_window(acct)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        for _ in range(8):
-                            time.sleep(1.0)
-                            cmap = _map_contexts(page_obj) or {}
-                            ctx = next((str(cid) for cid, prof in cmap.items()
-                                        if str(prof) == acct), "")
-                            if ctx:
+                    tabs.pop(key, None)
+                try:
+                    from .browser.session_factory import (
+                        _map_contexts, _open_profile_window, _running_profile, _target_infos)
+                    page_obj = session.page
+                    if not upload_ctx_box.get("resolved"):
+                        acct, _note = _resolve_upload_account(None)
+                        if not acct:
+                            _LOG.warning("自动回传未解析到可用千川账号 task=%s", task_id)
+                            return None
+                        upload_account_box["name"] = acct
+                        cmap = _map_contexts(page_obj) or {}
+                        # _map_contexts 返回 {browserContextId: profile}，这里要按账号反查 ctx
+                        ctx = next((str(cid) for cid, prof in cmap.items()
+                                    if str(prof) == acct), "")
+                        is_primary = False
+                        if not ctx:
+                            # 启动 Chrome 时的主 profile 窗口使用默认 browserContext，
+                            # TargetInfo 不带 browserContextId，_map_contexts 无法映射；
+                            # 若回传账号就是当前主 profile，则在默认上下文里找/建千川标签。
+                            primary = ""
+                            try:
+                                primary = str(_running_profile() or "")
+                            except Exception:  # noqa: BLE001
+                                pass
+                            is_primary = (primary == acct) or (not primary and acct == "Default")
+                            if not is_primary:
+                                try:
+                                    _open_profile_window(acct)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                for _ in range(8):
+                                    time.sleep(1.0)
+                                    cmap = _map_contexts(page_obj) or {}
+                                    ctx = next((str(cid) for cid, prof in cmap.items()
+                                                if str(prof) == acct), "")
+                                    if ctx:
+                                        break
+                            if not ctx and not is_primary:
+                                _LOG.warning(
+                                    "自动回传找不到千川账号标签上下文 task=%s acct=%s primary=%s",
+                                    task_id, acct, primary)
+                                return None
+                        upload_ctx_box.update({"resolved": True, "ctx": ctx or "",
+                                               "primary": is_primary})
+                    want_ctx = str(upload_ctx_box.get("ctx") or "") or None
+                    tid = ""
+                    # 仅首次复用已打开的千川工作标签；后续子账号并发必须各自新建独立标签
+                    if not tabs and not upload_tab_box.get("used_existing"):
+                        for tinfo in (_target_infos(page_obj) or []):
+                            if str(tinfo.get("type") or "") != "page":
+                                continue
+                            tctx = str(tinfo.get("browserContextId") or "")
+                            if want_ctx:
+                                if tctx != want_ctx:
+                                    continue
+                            elif tctx:
+                                continue
+                            if "qianchuan.jinritemai.com" in str(tinfo.get("url") or "").lower():
+                                tid = str(tinfo.get("targetId") or "")
                                 break
-                    if not ctx and not is_primary:
-                        _LOG.warning(
-                            "自动回传找不到千川账号标签上下文 task=%s acct=%s primary=%s",
-                            task_id, acct, primary)
+                        if tid:
+                            upload_tab_box["used_existing"] = True
+                    if not tid:
+                        create_args = {"url": "https://qianchuan.jinritemai.com/uni-prom"}
+                        if want_ctx:
+                            create_args["browserContextId"] = want_ctx
+                        created = page_obj.run_cdp("Target.createTarget", **create_args) or {}
+                        tid = str((created or {}).get("targetId") or "")
+                        if tid:
+                            upload_tab_box["created"].add(tid)
+                    if not tid:
                         return None
-                want_ctx = ctx or None
-                tid = ""
-                for tinfo in (_target_infos(page_obj) or []):
-                    if str(tinfo.get("type") or "") != "page":
-                        continue
-                    tctx = str(tinfo.get("browserContextId") or "")
-                    if want_ctx:
-                        if tctx != want_ctx:
-                            continue
-                    elif tctx:
-                        continue
-                    if "qianchuan.jinritemai.com" in str(tinfo.get("url") or "").lower():
-                        tid = str(tinfo.get("targetId") or "")
-                        break
-                if not tid:
-                    create_args = {"url": "https://qianchuan.jinritemai.com/uni-prom"}
-                    if want_ctx:
-                        create_args["browserContextId"] = want_ctx
-                    created = page_obj.run_cdp("Target.createTarget", **create_args) or {}
-                    tid = str((created or {}).get("targetId") or "")
-                if not tid:
+                    tab_obj = page_obj.get_tab(tid)
+                    if tab_obj is None:
+                        return None
+                    tabs[key] = tab_obj
+                    _LOG.info("[自动回传-并发标签] task=%s adv=%s tab=%s 当前标签数=%d 并发上限=%d",
+                              task_id, key, tid[:10], len(tabs), _auto_upload_concurrency())
+                    time.sleep(0.6)
+                    return tab_obj
+                except Exception as e:  # noqa: BLE001
+                    _LOG.warning("自动回传打开千川标签失败 task=%s adv=%s: %s",
+                                 task_id, key, str(e)[:160])
                     return None
-                tab_obj = page_obj.get_tab(tid)
-                if tab_obj is None:
-                    return None
-                upload_tab_box["tab"] = tab_obj
-                time.sleep(1.0)
-                return tab_obj
-            except Exception as e:  # noqa: BLE001
-                _LOG.warning("自动回传打开千川标签失败 task=%s: %s", task_id, str(e)[:160])
-                return None
 
         def _record_upload_result(pid: str, adv: str, ad_id: str, fp: str,
                                   local_id: str, r: dict) -> None:
@@ -5423,11 +5463,24 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             with_orders = [p for p in owners if int(p.get("orders") or 0) > 0]
             return with_orders or owners
 
-        def _upload_one_result(res: dict) -> None:
-            """商品按 upload_targets 持久化队列回传：同计划多视频批量，重启可续跑。"""
+        # 自动回传调度：商品线程只负责把目标写入 upload_targets，调度线程按子账号并发上传；
+        # 多个商品/多个子账号的目标汇总到同一调度队列，避免旧版「单线程 + 单标签」退化为串行。
+        upload_event = threading.Event()
+        upload_gen_lock = threading.Lock()
+        upload_drain = threading.Event()
+        upload_gen = 0
+
+        def _wake_upload() -> None:
+            nonlocal upload_gen
+            with upload_gen_lock:
+                upload_gen += 1
+            upload_event.set()
+
+        def _prepare_upload_targets(res: dict) -> bool:
+            """把商品视频展开为 upload_targets 待回传行；返回是否有新目标需要调度上传。"""
             pid = str(res.get("product_id") or "")
             if not pid:
-                return
+                return False
             # 以数据库商品级视频为准（一个商品只有一份视频），缺失时回退本次结果
             raw_vids = [
                 {"file": v.get("file_path", ""), "video_id": v.get("video_id", "")}
@@ -5455,14 +5508,14 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     "可能文件缺失或路径不存在）",
                     task_id, pid, len(raw_vids), len(res.get("videos") or []),
                 )
-                return
+                return False
             with live_lock:
                 upload_live.update({
                     "active": True, "phase": "preparing",
                     "product_id": pid, "advertiser_id": "",
                 })
             _push_live()
-            from .upload_queue import build_product_upload_targets, UploadQueueService
+            from .upload_queue import build_product_upload_targets
             ts = build_product_upload_targets(
                 task_id, pid, vids,
                 include_zero_order_plans=bool(getattr(config, "UPLOAD_INCLUDE_ZERO_ORDER_PLANS", False)),
@@ -5492,110 +5545,159 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         pid, "", "", v["file"], v["video_id"],
                         {"status": "failed", "message": msg},
                     )
-                return
-            if int(ts.get("pending") or 0) <= 0:
-                return
-            from .workers_py import upload_plan as upload_plan_mod
-            from .workers_py.upload_plan import upload_plan_video
+                return False
+            return int(ts.get("pending") or 0) > 0
 
-            def _batch_upload(adv: str, ad_id: str, items: List[dict]) -> List[dict]:
-                """同子账号、同计划的多视频一次批量上传，并逐条记录素材状态。"""
-                tab_obj = _upload_tab()
-                if tab_obj is None:
-                    msg = "无法打开已登录千川的回传账号标签（请检查巨量账号千川登录态）"
-                    outs: List[dict] = []
-                    for it in items:
-                        r = {"status": "failed", "ad_id": ad_id,
-                             "video_id": it["video_id"], "message": msg}
-                        _record_upload_result(
-                            pid, adv, ad_id, it["file_path"], it["video_id"], r)
-                        outs.append(r)
-                    return outs
-                pairs: List[Tuple[dict, dict]] = []
-                with live_lock:
-                    upload_live.update({
-                        "active": True, "phase": "uploading",
-                        "product_id": pid, "advertiser_id": adv,
-                    })
-                _push_live()
-                if len(items) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
-                    try:
-                        brs = upload_plan_mod.upload_plan_batch(
-                            session, adv, ad_id, [x["file_path"] for x in items],
-                            tab=tab_obj, task_id=task_id)
-                    except Exception as e:  # noqa: BLE001
-                        _LOG.exception(
-                            "[自动批量上传异常] task=%s adv=%s ad=%s files=%d err=%s",
-                            task_id, adv, ad_id, len(items), str(e)[:300])
-                        brs = None
-                    if isinstance(brs, list) and len(brs) == len(items):
-                        pairs = list(zip(items, brs))
-                    else:
-                        _LOG.warning(
-                            "[自动批量上传结果不符回退单条] task=%s adv=%s ad=%s want=%d got=%s",
-                            task_id, adv, ad_id, len(items),
-                            (len(brs) if isinstance(brs, list) else type(brs).__name__))
-                if not pairs:
-                    plan_fail_r: dict = {}
-                    for it in items:
-                        if plan_fail_r:
-                            # 计划已判定不可用：整计划一次判定，其余视频直接复用失败结果并冻结
-                            r = _skip_plan_result(it, plan_fail_r)
-                        else:
-                            try:
-                                r = upload_plan_video(
-                                    session, adv, ad_id, it["file_path"], tab=tab_obj,
-                                    task_id=task_id)
-                            except Exception as e:  # noqa: BLE001
-                                r = {"status": "failed", "ad_id": ad_id,
-                                     "video_id": it["video_id"],
-                                     "message": f"上传异常：{type(e).__name__}: "
-                                                f"{str(e).splitlines()[0][:160]}"}
-                            if _plan_unavailable_message(r):
-                                plan_fail_r = r
-                        pairs.append((it, r))
-                outs = []
-                for it, r in pairs:
-                    rr = dict(r or {})
-                    rr["video_id"] = str(rr.get("video_id") or it["video_id"])
+        from .workers_py import upload_plan as upload_plan_mod
+        from .workers_py.upload_plan import upload_plan_video
+
+        def _batch_upload(adv: str, ad_id: str, items: List[dict]) -> List[dict]:
+            """同子账号、同计划的多视频一次批量上传，并逐条记录素材状态。
+
+            UploadQueueService 按子账号并发调用本函数：每个子账号取自己的专用标签，
+            不同子账号互不抢占页面；同子账号内仍串行。
+            """
+            tab_obj = _upload_tab(adv)
+            if tab_obj is None:
+                msg = "无法打开已登录千川的回传账号标签（请检查巨量账号千川登录态）"
+                outs: List[dict] = []
+                for it in items:
+                    r = {"status": "failed", "ad_id": ad_id,
+                         "video_id": it["video_id"], "message": msg}
                     _record_upload_result(
-                        pid, adv, ad_id, it["file_path"], it["video_id"], rr)
-                    outs.append(rr)
+                        str(it.get("product_id") or ""), adv, ad_id,
+                        it["file_path"], it["video_id"], r)
+                    outs.append(r)
                 return outs
-
+            pairs: List[Tuple[dict, dict]] = []
             with live_lock:
-                upload_live.update({"active": True, "phase": "uploading",
-                                    "product_id": pid})
+                upload_live.update({
+                    "active": True, "phase": "uploading",
+                    "product_id": str(items[0].get("product_id") or "") if items else "",
+                    "advertiser_id": adv,
+                })
             _push_live()
+            if len(items) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
+                try:
+                    brs = upload_plan_mod.upload_plan_batch(
+                        session, adv, ad_id, [x["file_path"] for x in items],
+                        tab=tab_obj, task_id=task_id)
+                except Exception as e:  # noqa: BLE001
+                    _LOG.exception(
+                        "[自动批量上传异常] task=%s adv=%s ad=%s files=%d err=%s",
+                        task_id, adv, ad_id, len(items), str(e)[:300])
+                    brs = None
+                if isinstance(brs, list) and len(brs) == len(items):
+                    pairs = list(zip(items, brs))
+                else:
+                    _LOG.warning(
+                        "[自动批量上传结果不符回退单条] task=%s adv=%s ad=%s want=%d got=%s",
+                        task_id, adv, ad_id, len(items),
+                        (len(brs) if isinstance(brs, list) else type(brs).__name__))
+            if not pairs:
+                plan_fail_r: dict = {}
+                for it in items:
+                    if plan_fail_r:
+                        # 计划已判定不可用：整计划一次判定，其余视频直接复用失败结果并冻结
+                        r = _skip_plan_result(it, plan_fail_r)
+                    else:
+                        try:
+                            r = upload_plan_video(
+                                session, adv, ad_id, it["file_path"], tab=tab_obj,
+                                task_id=task_id)
+                        except Exception as e:  # noqa: BLE001
+                            r = {"status": "failed", "ad_id": ad_id,
+                                 "video_id": it["video_id"],
+                                 "message": f"上传异常：{type(e).__name__}: "
+                                            f"{str(e).splitlines()[0][:160]}"}
+                        if _plan_unavailable_message(r):
+                            plan_fail_r = r
+                    pairs.append((it, r))
+            outs = []
+            for it, r in pairs:
+                rr = dict(r or {})
+                rr["video_id"] = str(rr.get("video_id") or it["video_id"])
+                _record_upload_result(
+                    str(it.get("product_id") or ""), adv, ad_id,
+                    it["file_path"], it["video_id"], rr)
+                outs.append(rr)
+            return outs
+
+        def _upload_scheduler_loop() -> None:
+            """单一回传调度循环：有新目标即领取并按子账号并发（各用独立标签）上传。"""
+            from .upload_queue import UploadQueueService
             svc = UploadQueueService(
-                task_id, _batch_upload, max_workers=1, max_attempts=3)
-            ust = svc.run_pending()
-            _LOG.info("持久化回传队列 task=%s pid=%s targets=%d pending=%d claimed=%d "
-                      "uploaded=%d skipped=%d rejected=%d failed=%d",
-                      task_id, pid, int(ts.get("targets") or 0),
-                      int(ts.get("pending") or 0), int(ust.get("claimed") or 0),
-                      int(ust.get("uploaded") or 0), int(ust.get("skipped") or 0),
-                      int(ust.get("rejected_spec") or 0), int(ust.get("failed") or 0))
+                task_id, _batch_upload, max_workers=_auto_upload_concurrency(), max_attempts=3)
+            last_gen = 0
+            while True:
+                upload_event.wait()
+                upload_event.clear()
+                with upload_gen_lock:
+                    cur_gen = upload_gen
+                    drained = upload_drain.is_set()
+                if cur_gen == last_gen:
+                    if drained:
+                        return
+                    continue
+                last_gen = cur_gen
+                try:
+                    ust = svc.run_pending()
+                    _LOG.info(
+                        "持久化回传队列 task=%s claimed=%d uploaded=%d skipped=%d "
+                        "rejected=%d failed=%d 并发=%d 标签数=%d",
+                        task_id, int(ust.get("claimed") or 0),
+                        int(ust.get("uploaded") or 0), int(ust.get("skipped") or 0),
+                        int(ust.get("rejected_spec") or 0), int(ust.get("failed") or 0),
+                        _auto_upload_concurrency(), len(upload_tab_box.get("tabs") or {}),
+                    )
+                except Exception as e:  # noqa: BLE001
+                    _LOG.exception("自动回传调度异常 task=%s: %s", task_id, str(e)[:300])
+                if upload_drain.is_set():
+                    with upload_gen_lock:
+                        if upload_gen == last_gen:
+                            return
 
         def _upload_worker():
-            while True:
-                item = upload_queue.get()
-                if item is None:
-                    upload_queue.task_done()
-                    return
-                if upload_stop.is_set():
-                    # 浏览器即将关闭：把未开始处理的商品放回队列（对应目标仍是 pending，
-                    # 下次一键开始/回传已下载视频时补跑），避免关掉 Chrome 后继续空跑失败。
-                    upload_queue.put(item)
-                    upload_queue.task_done()
-                    return
+            """商品准备线程：只把商品视频转为待回传目标，实际上传交给并发调度线程。"""
+            sched = threading.Thread(
+                target=_upload_scheduler_loop,
+                name=f"auto-upload-sched-{task_id[:8]}", daemon=True)
+            sched.start()
+            try:
+                while True:
+                    item = upload_queue.get()
+                    if item is None:
+                        upload_queue.task_done()
+                        break
+                    if upload_stop.is_set():
+                        # 浏览器即将关闭：把未开始处理的商品放回队列（对应目标仍是 pending，
+                        # 下次一键开始/回传已下载视频时补跑），避免关掉 Chrome 后继续空跑失败。
+                        upload_queue.put(item)
+                        upload_queue.task_done()
+                        break
+                    try:
+                        if _prepare_upload_targets(item):
+                            _wake_upload()
+                    except Exception as e:  # noqa: BLE001
+                        _LOG.exception("自动回传商品异常 task=%s pid=%s: %s",
+                                       task_id, (item or {}).get("product_id"), str(e)[:300])
+                    finally:
+                        upload_queue.task_done()
+            finally:
+                upload_drain.set()
+                upload_event.set()
                 try:
-                    _upload_one_result(item)
-                except Exception as e:  # noqa: BLE001
-                    _LOG.exception("自动回传商品异常 task=%s pid=%s: %s",
-                                   task_id, (item or {}).get("product_id"), str(e)[:300])
-                finally:
-                    upload_queue.task_done()
+                    sched.join()
+                except Exception:  # noqa: BLE001
+                    pass
+                # 关闭本次并发新建的上传标签（复用的既有千川工作标签不关）
+                for _tid in list(upload_tab_box.get("created") or []):
+                    try:
+                        _t = session.page.get_tab(str(_tid))
+                        if _t is not None:
+                            _t.close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
         def _on_product_result(res):
             try:

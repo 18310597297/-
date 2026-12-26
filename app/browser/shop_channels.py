@@ -647,10 +647,13 @@ QUOTA_API_PATH = "/compass_api/shop/common/competition/get_view_quota"
 def _probe_remaining_by_quota_api(session, tab):
     """用该标签所属用户(profile)自己的登录态直接查罗盘额度接口。
 
-    返回 (remaining, "quota_api")；接口失败/未返回剩余额度返回 (None, "")。
+    返回 (remaining, "quota_api")；接口失败/未返回剩余额度/只给了占位值返回 (None, "")。
     这是每个 Chrome 用户独立账号（即使同名/同 shop_id）自己的真实剩余额度，
     不依赖任何视频 ref，不会串用其它账号的 ref，也不会消耗视频预览额度。
+    注意：只认 remaining_* 字段（或用 total-used 推算），不把含义不明的 quota/view_quota
+    当剩余额度；9999 等占位/哨兵值按未知处理，避免额度池显示 9999。
     """
+    from .compass_accounts import sanitize_preview_remaining
     try:
         j = session.fetch_json(QUOTA_API_PATH, method="GET", timeout=12000, tab=tab)
     except Exception as e:  # noqa: BLE001
@@ -660,14 +663,32 @@ def _probe_remaining_by_quota_api(session, tab):
         return None, ""
     data = j.get("data")
     if isinstance(data, dict):
-        for k in ("remaining_cnt", "remaining_count", "remaining", "view_quota", "quota"):
-            v = data.get(k)
-            if isinstance(v, bool):
+        for k in ("remaining_cnt", "remaining_count", "remaining", "remain_cnt", "left_cnt"):
+            if k not in data:
                 continue
-            if isinstance(v, (int, float)):
-                return int(v), "quota_api"
-            if isinstance(v, str) and v.strip().isdigit():
-                return int(v.strip()), "quota_api"
+            raw = data.get(k)
+            v = sanitize_preview_remaining(raw)
+            if v is not None:
+                return v, "quota_api"
+            if raw is not None:
+                _LOG.info("额度 API 返回异常占位值 key=%s raw=%s，按未知处理", k, raw)
+        # 兜底：接口只给总量/已用量时自行相减
+        total = None
+        used = None
+        for k in ("total_cnt", "total_count", "total_quota", "total"):
+            v = sanitize_preview_remaining(data.get(k))
+            if v is not None:
+                total = v
+                break
+        for k in ("used_cnt", "used_count", "used", "consume_cnt"):
+            v = sanitize_preview_remaining(data.get(k))
+            if v is not None:
+                used = v
+                break
+        if total is not None and used is not None:
+            v = sanitize_preview_remaining(max(0, total - used))
+            if v is not None:
+                return v, "quota_api"
     _LOG.info("额度 API 未返回剩余额度 st=%s msg=%s",
               j.get("st"), str(j.get("msg") or "")[:100])
     return None, ""
@@ -726,9 +747,14 @@ def _probe_remaining_by_cached_ref(session, tab, shop_id):
                 _LOG.info("额度接口探测异常 shop=%s source=%s err=%s",
                           shop_id, source, str(e).splitlines()[0][:120])
                 continue
-            rem = j.get("remaining_cnt") if isinstance(j, dict) else None
-            if isinstance(rem, (int, float)):
-                return int(rem), source
+            rem_raw = j.get("remaining_cnt") if isinstance(j, dict) else None
+            from .compass_accounts import sanitize_preview_remaining
+            rem = sanitize_preview_remaining(rem_raw)
+            if rem is not None:
+                return rem, source
+            if isinstance(rem_raw, (int, float)):
+                _LOG.info("额度接口返回异常占位值 shop=%s source=%s raw=%s，按未知处理",
+                          shop_id, source, rem_raw)
             status = j.get("status") if isinstance(j, dict) else None
             _LOG.info("额度接口探测无 remaining shop=%s source=%s status=%s",
                       shop_id, source, status)

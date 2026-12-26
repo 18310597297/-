@@ -390,6 +390,35 @@ class AuthExpiredSkipTest(ClosureTestBase):
         self.assertEqual(payload["non_success_count"], 0)
         self.assertEqual(payload["issue_type_counts"], {})
 
+    def test_quota_ledger_sentinel_9999_ignored(self) -> None:
+        storage.record_quota("profile:P1", 199, kind="preview", note="source=api")
+        storage.record_quota("profile:P1", 9999, kind="preview", note="live refresh account=P1")
+        # 模拟旧版本已入库的 9999 记录：读取时也要被过滤，不能覆盖 199
+        with storage.conn() as c:
+            c.execute(
+                "INSERT INTO quota_ledger(login_name,kind,remaining,observed_at,note) "
+                "VALUES(?,?,?,?,?)",
+                ("profile:P1", "preview", 9999, int(storage._now()) + 5, "旧占位"),
+            )
+        self.assertEqual(storage.latest_quota("profile:P1", kind="preview"), 199)
+        got = storage.latest_quota_many(["profile:P1"], kind="preview")
+        self.assertEqual(got["profile:P1"]["remaining"], 199)
+        self.assertEqual(
+            storage.quota_history("profile:P1", kind="preview")[0]["remaining"], 199)
+
+    def test_auto_upload_concurrency_reads_runtime_setting(self) -> None:
+        orig = self.main.config.UPLOAD_CONCURRENCY
+        try:
+            self.main.config.UPLOAD_CONCURRENCY = 4
+            self.assertEqual(self.main._auto_upload_concurrency(), 4)
+            self.main.config.UPLOAD_CONCURRENCY = 1
+            self.assertEqual(self.main._auto_upload_concurrency(), 1)
+            self.main.config.UPLOAD_CONCURRENCY = 99
+            self.assertEqual(self.main._auto_upload_concurrency(),
+                             int(self.main.config.UPLOAD_CONCURRENCY_MAX))
+        finally:
+            self.main.config.UPLOAD_CONCURRENCY = orig
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

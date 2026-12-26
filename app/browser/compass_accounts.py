@@ -151,9 +151,18 @@ def _extract_key(obj) -> Optional[str]:
 def _quota_source(note: str) -> str:
     """从台账 note 推断额度来源：page（页面读取）/ api（接口返回）/ ledger（历史台账）。"""
     n = (note or "").lower()
-    if "source=page" in n or "page" in n:
+    # 页面读取
+    if "source=page" in n:
         return "page"
-    if "source=api" in n or "entity" in n or "接口" in n:
+    # 接口/实测（download_shards、quota_api、entity_ref、实时刷新等）都归 api，不显示成 ledger
+    if ("source=api" in n or "source=quota_api" in n or "source=entity" in n
+            or "entity_ref" in n or "source=shards" in n or "live refresh" in n
+            or "接口" in n):
+        return "api"
+    if "页面" in n:
+        return "page"
+    # 扫描记录但 note 未写明 source：至少不是历史台账
+    if "trigger=scan" in n:
         return "api"
     return "ledger"
 
@@ -228,6 +237,8 @@ def build_profile_views(profile_rows: Optional[List[dict]] = None,
         # 最近一次观测时间/来源
         last_at = q.get("preview_observed_at")
         source = _quota_source(q.get("preview_note", "")) if last_at is not None else ""
+        # 9999 等平台占位/哨兵值不是真实余量（旧台账也可能已写入），一律按未知处理
+        remaining = sanitize_preview_remaining(q.get("preview_remaining"))
 
         block = ""
         switchable = True
@@ -237,7 +248,7 @@ def build_profile_views(profile_rows: Optional[List[dict]] = None,
         elif not qk:
             block = "未识别店铺（无法归属额度）"
             switchable = False
-        elif q.get("preview_remaining") is not None and int(q.get("preview_remaining")) <= 0:
+        elif remaining is not None and remaining <= 0:
             block = "页面显示剩余额度为 0"
             switchable = False
         elif switch_current and name == switch_current:
@@ -251,7 +262,7 @@ def build_profile_views(profile_rows: Optional[List[dict]] = None,
             shop_id=(str(ident.get("shop_id")) if ident.get("shop_id") not in (None, "") else None),
             shop_name=(str(ident.get("shop_name")) if ident.get("shop_name") not in (None, "") else None),
             quota_key=qk,
-            preview_remaining=q.get("preview_remaining"),
+            preview_remaining=remaining,
             quota_source=source,
             last_observed_at=last_at,
             switchable=switchable,
@@ -325,8 +336,35 @@ _PREVIEW_PATTERNS = [
 ]
 
 
+# 罗盘视频地址日额度实际约 200；9999 是平台常见的占位/哨兵值（也出现在接口返回里），
+# 不能当真实余量展示或参与自动切换，否则额度池所有账号都显示 9999。
+QUOTA_SENTINEL_MIN = 9999
+
+
+def sanitize_preview_remaining(value) -> Optional[int]:
+    """规范化视频地址余量：仅接受 0..9998 的整数，9999 等哨兵/异常值按未知（None）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            v = int(value)
+        elif isinstance(value, str):
+            s = value.strip().replace(",", "").translate(
+                str.maketrans("０１２３４５６７８９", "0123456789"))
+            if not s.isdigit():
+                return None
+            v = int(s)
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if v < 0 or v >= QUOTA_SENTINEL_MIN:
+        return None
+    return v
+
+
 def parse_preview_remaining(text: str) -> Optional[int]:
-    """从页面文本解析「今日剩余可预览视频数量」；解析失败返回 None（未知）。"""
+    """从页面文本解析「今日剩余可预览视频数量」；解析失败/占位值返回 None（未知）。"""
     if not text:
         return None
     # 全角数字 → 半角
@@ -334,10 +372,11 @@ def parse_preview_remaining(text: str) -> Optional[int]:
     for pat in _PREVIEW_PATTERNS:
         m = pat.search(norm)
         if m:
-            try:
-                return int(m.group(1))
-            except (TypeError, ValueError):
-                continue
+            v = sanitize_preview_remaining(m.group(1))
+            if v is not None:
+                return v
+            # 命中了但值异常（如 9999 占位）：继续尝试其它文案模式，仍无则按未知
+            continue
     return None
 
 

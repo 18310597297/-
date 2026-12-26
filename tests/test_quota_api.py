@@ -14,6 +14,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.browser import shop_channels  # noqa: E402
+from app.browser.compass_accounts import (  # noqa: E402
+    _quota_source, build_profile_views, parse_preview_remaining, sanitize_preview_remaining,
+)
 
 
 class _FakeTab:
@@ -69,6 +72,65 @@ class QuotaApiProbeTest(unittest.TestCase):
                     s, _FakeTab("Profile 1", 0), "309413730")
         self.assertIsNone(rem)
         self.assertEqual(src, "")
+
+
+class QuotaSentinelAndSourceTest(unittest.TestCase):
+    """9999 占位值不能当真实额度；来源不能把接口/实测误标成 ledger。"""
+
+    def test_sanitize_rejects_sentinel_and_abnormal(self) -> None:
+        self.assertEqual(sanitize_preview_remaining(198), 198)
+        self.assertEqual(sanitize_preview_remaining(" 88 "), 88)
+        self.assertEqual(sanitize_preview_remaining(0), 0)
+        self.assertIsNone(sanitize_preview_remaining(9999))
+        self.assertIsNone(sanitize_preview_remaining("9999"))
+        self.assertIsNone(sanitize_preview_remaining(-1))
+        self.assertIsNone(sanitize_preview_remaining(True))
+        self.assertIsNone(sanitize_preview_remaining("abc"))
+
+    def test_parse_page_rejects_9999(self) -> None:
+        self.assertIsNone(parse_preview_remaining("今日剩余可预览视频数量：9999"))
+        self.assertEqual(parse_preview_remaining("今日剩余可预览视频数量：198"), 198)
+
+    def test_quota_api_ignores_sentinel_and_generic_quota_keys(self) -> None:
+        class _S:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def fetch_json(self, *_a, **_kw):
+                return self.payload
+
+        # 9999 占位值 → 未知，不返回 9999
+        self.assertEqual(
+            shop_channels._probe_remaining_by_quota_api(
+                _S({"data": {"remaining_cnt": 9999}, "st": 0}), _FakeTab("x", 0)),
+            (None, ""))
+        # 只有含义不明的 quota 字段（可能是总量/占位）不能当余量
+        self.assertEqual(
+            shop_channels._probe_remaining_by_quota_api(
+                _S({"data": {"quota": 888}, "st": 0}), _FakeTab("x", 0)),
+            (None, ""))
+        self.assertEqual(
+            shop_channels._probe_remaining_by_quota_api(
+                _S({"data": {"total_cnt": 200, "used_cnt": 20}, "st": 0}), _FakeTab("x", 0)),
+            (180, "quota_api"))
+
+    def test_source_labels_not_ledger_for_live_records(self) -> None:
+        self.assertEqual(_quota_source("source=page trigger=scan profile=Profile 1"), "page")
+        self.assertEqual(_quota_source("live refresh account=Profile 1"), "api")
+        self.assertEqual(_quota_source("source=quota_api trigger=scan"), "api")
+        self.assertEqual(_quota_source("source=shards account=x task=t"), "api")
+        self.assertEqual(_quota_source("source=entity_ref_live"), "api")
+        self.assertEqual(_quota_source("legacy import"), "ledger")
+
+    def test_profile_view_ignores_ledger_9999(self) -> None:
+        ids = {"p1": {"ok": True, "shop_id": "1001", "shop_name": "店铺"}}
+        qmap = {"profile:p1": {"preview_remaining": 9999,
+                               "preview_observed_at": 1798203506,
+                               "preview_note": "live refresh account=p1"}}
+        views = build_profile_views(
+            profile_rows=[{"name": "p1"}], identities=ids, quota_by_key=qmap)
+        self.assertIsNone(views[0].preview_remaining)
+        self.assertTrue(views[0].switchable)
 
 
 if __name__ == "__main__":

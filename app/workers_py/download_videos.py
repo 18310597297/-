@@ -65,6 +65,16 @@ def _d2c(s: str) -> str:
     return f"{y}/{m}/{d} 00:00:00"
 
 
+def _valid_remaining(v):
+    """校验 remaining_cnt：9999 等平台占位/哨兵值按未知处理，不当真实额度记账。"""
+    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    iv = int(v)
+    if iv < 0 or iv >= 9999:
+        return None
+    return iv
+
+
 def _joinp(*parts: str) -> str:
     """正斜杠拼接路径（同 .mjs joinp）。落盘 file 字段与 .mjs 保持一致的斜杠风格。"""
     p = "/".join(str(x).replace("\\", "/") for x in parts)
@@ -920,13 +930,16 @@ def download_videos(
             video = (j.get("entity") or {}).get("video") or {}
             play_url = video.get("play_url") or ""
             video_id = video.get("video_id") or ""
-            remaining = j.get("remaining_cnt")
-            if isinstance(remaining, (int, float)):
+            remaining_raw = j.get("remaining_cnt")
+            remaining = _valid_remaining(remaining_raw)
+            if remaining is not None:
                 if state["first_remaining"] is None:
                     state["first_remaining"] = remaining
                 state["last_remaining"] = remaining
                 if remaining <= 0:
                     state["exhausted"] = True
+            elif isinstance(remaining_raw, (int, float)):
+                _LOG.info("entity_by_ref 返回异常占位额度 raw=%s，已忽略", remaining_raw)
             state["calls"] += 1
             res = {"play_url": play_url, "video_id": video_id, "remaining": remaining}
             state["ref_cache"][ref] = res
