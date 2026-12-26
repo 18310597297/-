@@ -1,7 +1,7 @@
 """9223 浏览器登录态「自动识别」编排层（只读）。
 
 职责（不做任何扫描细节，扫描全部复用 app/profile_scan.py）：
-  1) 服务启动后延迟一小段时间，自动发起一次全量登录态识别；
+  1) 仅在显式开启（JULIANG_AUTO_LOGIN_DETECT=1）时，服务启动后延迟一小段时间自动发起一次全量登录态识别；默认关闭；
   2) 识别前做前置检查（端口存活 / 忙锁 / 近期人工操作），不满足则**推迟**并退避重试；
   3) 暴露状态机（disabled/waiting/delayed/running/done/exhausted），供前端轮询展示「为什么还没识别」。
 
@@ -54,7 +54,7 @@ _LOCK = threading.Lock()
 
 # 进程内状态（后端重启后归零，但识别结果本身由 data/profile_scan.json 持久化）
 _STATE: dict = {
-    "enabled": bool(getattr(config, "AUTO_LOGIN_DETECT", True)),
+    "enabled": bool(getattr(config, "AUTO_LOGIN_DETECT", False)),
     "state": STATE_DISABLED,
     "reason": "",
     "attempts": 0,
@@ -79,7 +79,7 @@ def status() -> dict:
     with _LOCK:
         snap = dict(_STATE)
     # enabled 以当前配置为准（配置可在运行期间被环境变量调整后重启生效）
-    snap["enabled"] = bool(getattr(config, "AUTO_LOGIN_DETECT", True))
+    snap["enabled"] = bool(getattr(config, "AUTO_LOGIN_DETECT", False))
     return snap
 
 
@@ -102,7 +102,7 @@ def reset() -> None:
     global _THREAD
     with _LOCK:
         _THREAD = None
-        _STATE.update(enabled=bool(getattr(config, "AUTO_LOGIN_DETECT", True)),
+        _STATE.update(enabled=bool(getattr(config, "AUTO_LOGIN_DETECT", False)),
                       state=STATE_DISABLED, reason="", attempts=0, next_at=None,
                       last_run_at=None, last_result_at=None,
                       total=0, done=0, current="")
@@ -346,7 +346,7 @@ def start_auto() -> dict:
       - scheduled=False 已有线程在跑（reason=already）或功能已关闭（reason=disabled）。
     """
     global _THREAD
-    enabled = bool(getattr(config, "AUTO_LOGIN_DETECT", True))
+    enabled = bool(getattr(config, "AUTO_LOGIN_DETECT", False))
     with _LOCK:
         if _THREAD is not None and _THREAD.is_alive():
             return {"ok": True, "scheduled": False, "reason": "already"}

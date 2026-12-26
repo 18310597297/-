@@ -257,10 +257,10 @@ DEFAULT_AAVID = os.environ.get("JULIANG_DEFAULT_AAVID", "").strip()
 BASE_URL = os.environ.get("JULIANG_BASE_URL", "http://127.0.0.1:8765").rstrip("/")
 
 
-# ---------------- 登录态自动识别（启动即识别全部 profile） ----------------
-# 服务启动后自动识别 9223 专用浏览器里全部 profile 的登录态（只读，不消耗额度）。
-# 关闭后仅保留手动「扫描全部个人资料」入口。
-AUTO_LOGIN_DETECT = os.environ.get("JULIANG_AUTO_LOGIN_DETECT", "1").strip().lower() not in (
+# ---------------- 登录态自动识别（默认关闭，避免启动即后台扫描/占满浏览器） ----------------
+# 默认关闭：启动时不自动切换/打开各 profile 扫描登录态，只保留手动「扫描全部个人资料」入口；
+# 需要启动后自动识别时显式设置 JULIANG_AUTO_LOGIN_DETECT=1（会按实际 profile 逐个打开窗口）。
+AUTO_LOGIN_DETECT = os.environ.get("JULIANG_AUTO_LOGIN_DETECT", "0").strip().lower() not in (
     "0", "false", "no", "off",
 )
 # 启动后延迟多少秒再开始识别（给用户刚打开浏览器时的操作留出时间）。
