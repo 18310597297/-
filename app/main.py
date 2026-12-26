@@ -7213,12 +7213,14 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                 (dropped if j["advertiser_id"] in missing else kept).append(j)
             jobs = kept
 
-    # 按「子账号 → 计划」两层分片：同一子账号的全部计划由**同一个 worker 串行**处理
-    # （避免同户并发切户互踩），只有不同子账号之间才并发。
-    # 每个 worker 只开 1 个标签，在同一子账号内复用该标签跑完全部计划，用完即关。
-    adv_groups: Dict[str, Dict[str, List[dict]]] = {}
+    # 按「子账号 × 计划」拆分成并发任务：同一计划的多视频合并为一次批量上传（仍是一个任务），
+    # 不同计划/子账号各自独立标签并发。并发槽始终按实际任务数用满——
+    # 不会因为后续批次只剩同一子账号的计划就退化成单标签逐个串行。
+    plan_tasks_map: Dict[Tuple[str, str], List[dict]] = {}
     for j in jobs:
-        adv_groups.setdefault(j["advertiser_id"], {}).setdefault(j["ad_id"], []).append(j)
+        plan_tasks_map.setdefault(
+            (str(j.get("advertiser_id") or ""), str(j.get("ad_id") or "")), []).append(j)
+    plan_tasks: List[List[dict]] = list(plan_tasks_map.values())
 
     # 计数器 / results / 任务进度被多个上传线程共用，统一用一把锁保护，避免竞态丢结果。
     stats_lock = threading.Lock()
@@ -7301,72 +7303,66 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         _record(j, {"status": "failed", "ad_id": j["ad_id"], "video_id": j["video_id"],
                     "message": f"当前主账号下未找到子账号 {label}，该计划未执行回传"})
 
-    def _run_advertiser_group(plan_groups: Dict[str, List[dict]]) -> None:
-        """一个并发槽 = 一个子账号：开 1 个专用上传标签，复用该标签顺序跑完本户全部计划，用完即关。
+    def _run_plan_task(plan_jobs: List[dict]) -> None:
+        """一个并发槽 = 一个「子账号×计划」任务：开 1 个专用上传标签，用完即关。
 
-        同户内串行（避免同一广告户并发切户/切页互相打断），不同户之间才并发；
-        标签按子账号复用，不为每个计划重开标签（减少导航/新开标签开销）。
-        上传只操作自己的标签、不调用 session.fetch_json，因此**不套 _BROWSER_BUSY 全局锁**，
-        否则并发会退化为串行。
+        - 同一计划内的多个视频仍优先一次批量提交（单次打开上传抽屉，多文件一起上传确认）；
+        - 不同计划/子账号各自独立标签并发，保证设置并发为 3 时后续批次也能开满 3 个标签，
+          不会因为只剩同一子账号而退化成单标签逐个上传；
+        - 上传只操作自己的标签、不调用 session.fetch_json，因此**不套 _BROWSER_BUSY 全局锁**，
+          否则并发会退化为串行。
         """
         my_tab = None
         try:
             try:
-                # 必须建在目标 profile 的 browserContext 内，避免落进其它未登录千川的 profile
-                my_tab = session.new_tab() if hasattr(session, "new_tab") else session.page.new_tab()
-            except Exception:  # noqa: BLE001
-                my_tab = None  # 取不到时退回会话工作标签（与旧版一致）
-            for plan_jobs in plan_groups.values():  # 本户内的各个计划（顺序）
-                # 同一计划多个视频时优先一次性批量提交（单次打开上传抽屉，多文件一起上传确认）；
-                # 单视频或测试替换了单条上传函数时仍走原路径，保持兼容。
-                batch_fn = getattr(upload_plan_mod, "upload_plan_batch", None)
-                if len(plan_jobs) > 1 and callable(batch_fn) and \
-                        getattr(upload_plan_video, "__module__", "") == "app.workers_py.upload_plan":
-                    batch_ok = False
+                # 必须建在目标 profile 的 browserContext 内，避免落进其它未登录千川的 profile；
+                # 并发建标签偶发失败时重试一次，避免静默退回共享工作标签导致串行/互踩。
+                for _try in (1, 2):
                     try:
-                        brs = batch_fn(session, plan_jobs[0]["advertiser_id"],
-                                       plan_jobs[0]["ad_id"],
-                                       [j["video_file"] for j in plan_jobs], tab=my_tab,
-                                       task_id=task_id)
-                    except Exception as e:  # noqa: BLE001
-                        _LOG.exception(
-                            "[手动批量上传异常] task=%s adv=%s ad=%s files=%d err=%s",
-                            task_id, plan_jobs[0].get("advertiser_id"),
-                            plan_jobs[0].get("ad_id"), len(plan_jobs), str(e)[:300])
-                        brs = None
-                    if isinstance(brs, list) and len(brs) == len(plan_jobs):
-                        batch_ok = True
-                        for j, r in zip(plan_jobs, brs):
-                            _record(j, r)
-                    if batch_ok:
-                        continue
-                    _LOG.warning(
-                        "[手动批量上传结果不符回退单条] task=%s adv=%s ad=%s want=%d got=%s",
+                        my_tab = (session.new_tab() if hasattr(session, "new_tab")
+                                  else session.page.new_tab())
+                    except Exception:  # noqa: BLE001
+                        my_tab = None
+                    if my_tab is not None:
+                        break
+                    time.sleep(0.5)
+                if my_tab is None:
+                    _LOG.warning("手动回传新建上传标签失败，退回共享工作标签 task=%s adv=%s ad=%s",
+                                 task_id, plan_jobs[0].get("advertiser_id") if plan_jobs else "",
+                                 plan_jobs[0].get("ad_id") if plan_jobs else "")
+            except Exception:  # noqa: BLE001
+                my_tab = None
+            # 同一计划多个视频时优先一次性批量提交（单次打开上传抽屉，多文件一起上传确认）；
+            # 单视频或测试替换了单条上传函数时仍走原路径，保持兼容。
+            batch_fn = getattr(upload_plan_mod, "upload_plan_batch", None)
+            if len(plan_jobs) > 1 and callable(batch_fn) and \
+                    getattr(upload_plan_video, "__module__", "") == "app.workers_py.upload_plan":
+                batch_ok = False
+                try:
+                    brs = batch_fn(session, plan_jobs[0]["advertiser_id"],
+                                   plan_jobs[0]["ad_id"],
+                                   [j["video_file"] for j in plan_jobs], tab=my_tab,
+                                   task_id=task_id)
+                except Exception as e:  # noqa: BLE001
+                    _LOG.exception(
+                        "[手动批量上传异常] task=%s adv=%s ad=%s files=%d err=%s",
                         task_id, plan_jobs[0].get("advertiser_id"),
-                        plan_jobs[0].get("ad_id"), len(plan_jobs),
-                        (len(brs) if isinstance(brs, list) else type(brs).__name__))
-                    # 批量异常/结果数量不符：逐视频回退单条上传
-                    plan_fail_r: dict = {}
-                    for j in plan_jobs:
-                        if plan_fail_r:
-                            # 计划已判定不可用：同计划其余视频直接复用失败结果并冻结，不重复尝试
-                            r = _skip_plan_result(j, plan_fail_r)
-                        else:
-                            try:
-                                r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
-                                                      j["video_file"], tab=my_tab,
-                                                      task_id=task_id)
-                            except Exception as e:  # noqa: BLE001
-                                r = {"status": "failed", "ad_id": j["ad_id"],
-                                     "video_id": j["video_id"],
-                                     "message": f"上传异常：{type(e).__name__}: "
-                                                f"{str(e).splitlines()[0][:160]}"}
-                            if _plan_unavailable_message(r):
-                                plan_fail_r = r
+                        plan_jobs[0].get("ad_id"), len(plan_jobs), str(e)[:300])
+                    brs = None
+                if isinstance(brs, list) and len(brs) == len(plan_jobs):
+                    batch_ok = True
+                    for j, r in zip(plan_jobs, brs):
                         _record(j, r)
-                    continue
-                plan_fail_r = {}
-                for j in plan_jobs:  # 计划内的各个视频（顺序）
+                if batch_ok:
+                    return
+                _LOG.warning(
+                    "[手动批量上传结果不符回退单条] task=%s adv=%s ad=%s want=%d got=%s",
+                    task_id, plan_jobs[0].get("advertiser_id"),
+                    plan_jobs[0].get("ad_id"), len(plan_jobs),
+                    (len(brs) if isinstance(brs, list) else type(brs).__name__))
+                # 批量异常/结果数量不符：逐视频回退单条上传
+                plan_fail_r: dict = {}
+                for j in plan_jobs:
                     if plan_fail_r:
                         # 计划已判定不可用：同计划其余视频直接复用失败结果并冻结，不重复尝试
                         r = _skip_plan_result(j, plan_fail_r)
@@ -7376,7 +7372,6 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                                                   j["video_file"], tab=my_tab,
                                                   task_id=task_id)
                         except Exception as e:  # noqa: BLE001
-                            # 单个视频异常不能吞掉结果：转成 failed 记录，该计划剩余视频继续。
                             r = {"status": "failed", "ad_id": j["ad_id"],
                                  "video_id": j["video_id"],
                                  "message": f"上传异常：{type(e).__name__}: "
@@ -7384,6 +7379,26 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                         if _plan_unavailable_message(r):
                             plan_fail_r = r
                     _record(j, r)
+                return
+            plan_fail_r = {}
+            for j in plan_jobs:  # 计划内的各个视频（顺序）
+                if plan_fail_r:
+                    # 计划已判定不可用：同计划其余视频直接复用失败结果并冻结，不重复尝试
+                    r = _skip_plan_result(j, plan_fail_r)
+                else:
+                    try:
+                        r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
+                                              j["video_file"], tab=my_tab,
+                                              task_id=task_id)
+                    except Exception as e:  # noqa: BLE001
+                        # 单个视频异常不能吞掉结果：转成 failed 记录，该计划剩余视频继续。
+                        r = {"status": "failed", "ad_id": j["ad_id"],
+                             "video_id": j["video_id"],
+                             "message": f"上传异常：{type(e).__name__}: "
+                                        f"{str(e).splitlines()[0][:160]}"}
+                    if _plan_unavailable_message(r):
+                        plan_fail_r = r
+                _record(j, r)
         finally:
             # 并发槽结束（正常或异常）都关闭自己的标签，不在 9223 里留后台标签占资源。
             if my_tab is not None:
@@ -7392,13 +7407,13 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                 except Exception:  # noqa: BLE001
                     pass
 
-    if adv_groups:
-        # 并发度取运行期配置（/api/settings 可即时修改），且不超过实际**子账号**数
-        # （并发槽按子账号算，不按计划数）；并发度 1 时线程池等价于串行。
-        workers = max(1, min(int(getattr(config, "UPLOAD_CONCURRENCY", 2)), len(adv_groups)))
+    if plan_tasks:
+        # 并发度取运行期配置（/api/settings 可即时修改），且不超过本批实际计划任务数；
+        # 并发度 1 时线程池等价于串行。
+        workers = max(1, min(int(getattr(config, "UPLOAD_CONCURRENCY", 2)), len(plan_tasks)))
         with ThreadPoolExecutor(max_workers=workers,
                                 thread_name_prefix="upload-plan") as pool:
-            futures = [pool.submit(_run_advertiser_group, grp) for grp in adv_groups.values()]
+            futures = [pool.submit(_run_plan_task, task) for task in plan_tasks]
             # result() 让 worker 内未捕获异常不被静默吞掉。
             for f in futures:
                 f.result()
