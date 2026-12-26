@@ -1187,6 +1187,59 @@ def material_exists_for_plan_in_task(task_id: str, ad_id: str, video_id: str) ->
         return row is not None
 
 
+def _material_target_match(task_id: str, product_id: str, advertiser_id: str,
+                           ad_id: str, statuses: tuple,
+                           video_id: str = "", file_path: str = "") -> bool:
+    """当前任务内按「商品 × 子账号 × 计划」精确匹配视频的素材记录。
+
+    视频按 video_id 或文件名（basename）任一命中即算同一视频，与前端商品全流程口径一致；
+    不允许其它商品/子账号下的同名同计划记录被误判为本组合已完成。
+    """
+    if not task_id:
+        return False
+    vid = str(video_id or "").strip()
+    base = os.path.basename(str(file_path or ""))
+    if not vid and base:
+        vid = os.path.splitext(base)[0]
+    if not vid and not base:
+        return False
+    ph = ",".join("?" for _ in statuses)
+    sql = (
+        f"SELECT video_id, file_path FROM materials WHERE task_id=? AND product_id=? "
+        f"AND advertiser_id=? AND ad_id=? AND status IN ({ph})"
+    )
+    args = [str(task_id), str(product_id or ""), str(advertiser_id or ""),
+            str(ad_id or ""), *[str(s) for s in statuses]]
+    with conn() as c:
+        rows = c.execute(sql, tuple(args)).fetchall()
+    for r in rows:
+        if vid and str(r["video_id"] or "") == vid:
+            return True
+        if base and os.path.basename(str(r["file_path"] or "")) == base:
+            return True
+    return False
+
+
+def material_ok_for_target(task_id: str, product_id: str, advertiser_id: str,
+                           ad_id: str, video_id: str = "", file_path: str = "") -> bool:
+    """当前任务内该「子账号 × 商品 × 计划 × 视频」是否已有成功素材记录。"""
+    return _material_target_match(
+        task_id, product_id, advertiser_id, ad_id,
+        ("uploaded", "verified", "skipped_already_present"),
+        video_id=video_id, file_path=file_path,
+    )
+
+
+def material_no_plan_recorded(task_id: str, product_id: str, advertiser_id: str,
+                              video_id: str = "", file_path: str = "") -> bool:
+    """当前任务内该「子账号 × 商品 × 视频」是否已记录过无有单计划的失败原因（ad_id 为空）。"""
+    return _material_target_match(
+        task_id, product_id, advertiser_id, "",
+        ("failed", "rejected_spec", "no_plan"),
+        video_id=video_id, file_path=file_path,
+    )
+
+
 def list_materials(task_id: str) -> list[dict]:
     with conn() as c:
         rows = c.execute(

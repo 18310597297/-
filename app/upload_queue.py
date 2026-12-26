@@ -118,7 +118,16 @@ def build_product_upload_targets(task_id: str, product_id: str, videos: Iterable
             if not ad_id:
                 continue
             for v in vids:
-                exists = storage.material_exists_for_plan(ad_id, v["video_id"])
+                # 同计划已有该视频（跨任务去重）且本任务也已记账时才算跳过；
+                # 否则仍需处理一次，把 skipped_already_present 写进当前任务的素材记录，
+                # 保证前端按本任务统计的待回传口径一致（避免跨任务/跨商品同名视频被误判已完成）。
+                exists = (
+                    storage.material_exists_for_plan(ad_id, v["video_id"])
+                    and storage.material_ok_for_target(
+                        task_id, pid, adv, ad_id,
+                        v["video_id"], v["file_path"],
+                    )
+                )
                 status = STATUS_SKIPPED if exists else STATUS_PENDING
                 if exists:
                     stats["skipped"] += 1

@@ -2499,6 +2499,8 @@ def _build_product_flows(task_id: str) -> dict:
                               f"{os.path.basename(fp) or vid}")
                 if old_msg:
                     upload_msg += f"（原状态说明：{old_msg}）"
+                # 本地文件缺失无法回传：归入需处理（失败），不再无限留在「待回传」里
+                ustate = "failed"
             rec_id = int(v.get("id") or 0)
             video_item = {
                 "id": rec_id,
@@ -6268,6 +6270,10 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         # 商品级下载的视频（advertiser_id 为空）：子账号归属取 products.orders>0（无有单子账号时
         # 才退回该商品全部归属子账号），分别上传到各自有单计划；不再按“多归属不猜”跳过。
         cand = product_adv_ordered.get(pid) or product_adv.get(pid) or set()
+        if not cand:
+            # 商品没有取数归属子账号：保留占位组合，回传时明确记录失败原因，避免静默滞留待回传
+            videos_by_key.setdefault(("", pid), []).append(v)
+            continue
         for one_adv in sorted(cand):
             videos_by_key.setdefault((one_adv, pid), []).append(v)
 
@@ -6294,34 +6300,61 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         fp = str(v.get("file_path") or "")
         return str(v.get("video_id") or Path(fp).stem)
 
+    def _video_keys(v: dict) -> List[str]:
+        """视频匹配键：videos.video_id 与文件去后缀名（任一命中即同一视频）。"""
+        fp = str(v.get("file_path") or "")
+        keys = [str(v.get("video_id") or "").strip(), (Path(fp).stem if fp else "")]
+        return [k for i, k in enumerate(keys) if k and k not in keys[:i]]
+
     def _key_pending(key: Tuple[str, str]) -> bool:
         """该（子账号×商品）下是否还有未成功回传的（计划×视频）。"""
+        adv, pid = key
+        vids = videos_by_key.get(key, [])
         plist = _plans_for_key(key)
         if not plist:
-            return True  # 无计划会记 failed，保留一次让用户看到原因
-        vids = videos_by_key.get(key, [])
+            # 无有单计划：已在本任务记录过失败原因则本轮不再重复处理，避免补跑空转
+            if not vids:
+                return False
+            for v in vids:
+                if not any(
+                    storage.material_no_plan_recorded(
+                        task_id, pid, adv, k, str(v.get("file_path") or ""))
+                    for k in _video_keys(v)
+                ):
+                    return True
+            return False
         for p in plist:
             ad_id = str(p.get("ad_id") or "")
             for v in vids:
-                local_id = _video_local_id(v)
-                if not storage.material_exists_for_plan(ad_id, local_id):
+                fp = str(v.get("file_path") or "")
+                keys = _video_keys(v)
+                # 其它任务/商品已上传过但本任务还没记账时，仍需处理一次写入本任务的
+                # skipped_already_present，避免前端一直显示待回传。
+                if not any(storage.material_exists_for_plan(ad_id, k) for k in keys):
                     return True
-                # 其它任务已上传过（跨任务去重）但本任务还没有成功素材记录时，
-                # 仍需处理一次以写入本任务的 skipped_already_present，避免前端一直显示待回传。
-                if not storage.material_exists_for_plan_in_task(task_id, ad_id, local_id):
+                # 本任务内必须是本「子账号×商品×计划」自己的成功素材记录，
+                # 不能拿其它商品/子账号下同名同计划视频的成功记录当成已完成。
+                if not any(
+                    storage.material_ok_for_target(task_id, pid, adv, ad_id, k, fp)
+                    for k in keys
+                ):
                     return True
         return False
 
     def _key_existing_pairs(key: Tuple[str, str]) -> int:
         """该组合下已存在的（计划×视频）成功回传条数（用于全量完成时的幂等跳过计数）。"""
+        adv, pid = key
         plist = _plans_for_key(key)
         vids = videos_by_key.get(key, [])
         n = 0
         for p in plist:
             ad_id = str(p.get("ad_id") or "")
             for v in vids:
-                local_id = _video_local_id(v)
-                if storage.material_exists_for_plan_in_task(task_id, ad_id, local_id):
+                fp = str(v.get("file_path") or "")
+                if any(
+                    storage.material_ok_for_target(task_id, pid, adv, ad_id, k, fp)
+                    for k in _video_keys(v)
+                ):
                     n += 1
         return n
 
@@ -6343,8 +6376,15 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
     )
 
     # 真实回传时跳过「全部视频都已存在」的组合，便于前端自动分批推进下一批
-    pending_keys = list(keys_all) if body.dry_run else [k for k in keys_all if _key_pending(k)]
-    if not pending_keys:
+    if body.dry_run:
+        pending_keys = list(keys_all)
+        no_plan_keys: List[Tuple[str, str]] = []
+    else:
+        pending_keys = [k for k in keys_all if _key_pending(k)]
+        # 无有单计划的组合一次性记录原因后就不再算待回传，不占分批额度、不阻塞后续重试
+        no_plan_keys = [k for k in pending_keys if not _plans_for_key(k)]
+        pending_keys = [k for k in pending_keys if _plans_for_key(k)]
+    if not pending_keys and not no_plan_keys:
         existing = sum(_key_existing_pairs(k) for k in keys_all)
         return {
             "ok": True, "dry_run": False, "page_recognized": True,
@@ -6388,6 +6428,42 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
     skipped = 0
     rejected = 0
     skipped_ambiguous = len(ambiguous)
+
+    # 无有单计划/无归属子账号的组合：逐个视频记录失败原因并计数（不进入浏览器上传）
+    for key in no_plan_keys:
+        adv, pid = key
+        vids = videos_by_key.get(key, [])
+        msg_no_plan = ("未找到该商品在该子账号下的有单计划（0 单计划默认不回传）"
+                       if adv else "未找到该商品的取数归属子账号，无法确定回传账号")
+        _LOG.warning(
+            "[回传无计划] task=%s adv=%s pid=%s videos=%d msg=%s",
+            task_id, adv, pid, len(vids), msg_no_plan,
+        )
+        for v in vids:
+            fp_v = str(v.get("file_path") or "")
+            vid_v = str(v.get("video_id") or Path(fp_v).stem)
+            results.append({"product_id": pid, "ad_id": "", "advertiser_id": adv,
+                            "advertiser_name": adv_names.get(adv, ""),
+                            "file": os.path.basename(fp_v), "video_id": vid_v,
+                            "status": "failed", "message": msg_no_plan})
+            failed += 1
+            try:
+                storage.record_uploaded_material(
+                    task_id, pid, fp_v, name=os.path.basename(fp_v),
+                    video_id=vid_v, advertiser_id=adv, status="failed",
+                    message=msg_no_plan, ad_id="", target_kind="plan_creative",
+                    profile=account)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                storage.upsert_upload_targets([{
+                    "task_id": task_id, "product_id": pid, "advertiser_id": adv,
+                    "advertiser_name": adv_names.get(adv, ""), "ad_id": "",
+                    "video_id": vid_v, "file_path": fp_v,
+                    "status": "no_plan", "error": msg_no_plan,
+                }])
+            except Exception:  # noqa: BLE001
+                pass
 
     for key, plan in targets:
         adv, pid = key
@@ -6441,7 +6517,7 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                                 "file": os.path.basename(fp), "status": "planned",
                                 "message": "dry-run：未提交计划素材"})
                 continue
-            if storage.material_exists_for_plan(ad_id, local_id):
+            if any(storage.material_exists_for_plan(ad_id, k) for k in _video_keys(v)):
                 skipped += 1
                 r = {"product_id": pid, "ad_id": ad_id, "advertiser_id": advertiser_id,
                      "file": os.path.basename(fp), "video_id": local_id,

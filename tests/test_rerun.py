@@ -197,5 +197,141 @@ class RerunStorageTest(unittest.TestCase):
             self.assertEqual(rows[f"/tmp/{st}.mp4"], "empty")
 
 
+class UploadProgressConsistencyTest(unittest.TestCase):
+    """前端待回传口径与服务端回传判定一致：不因跨商品同名素材/缺文件/无计划而永久滞留。"""
+
+    def setUp(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            p = _DB_FILE + suffix
+            if os.path.exists(p):
+                os.remove(p)
+        storage.DB_PATH = _DB_FILE
+        storage.init_db()
+        self._vid_dir = os.path.join(_TMP_DIR, "vids")
+        os.makedirs(self._vid_dir, exist_ok=True)
+        os.environ["JULIANG_DB"] = _DB_FILE
+        from app import main as main_mod
+        self.main = main_mod
+        self._orig_session = main_mod._get_session
+        main_mod._get_session = lambda account=None: object()
+
+    def tearDown(self) -> None:
+        self.main._get_session = self._orig_session
+
+    def _mkv(self, name: str, sub: str = "") -> str:
+        d = os.path.join(self._vid_dir, sub)
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name)
+        Path(p).write_bytes(b"\x00" * 2048)
+        return p
+
+    def _pending_count(self, tid: str) -> int:
+        flows = self.main._build_product_flows(tid)
+        sts = {"pending", "planned", "failed", "rejected_spec"}
+        return sum(1 for f in flows["products"] for v in f["videos"]
+                   if v["upload_status"] in sts)
+
+    def _mock_upload_ok(self):
+        from app.workers_py import upload_plan as up_mod
+        calls = []
+
+        def fake_batch(session, advertiser_id, plan_id, video_paths, tab=None, task_id=""):
+            out = []
+            for p in video_paths:
+                stem = Path(p).stem
+                calls.append((advertiser_id, plan_id, stem))
+                out.append({"status": "uploaded", "ad_id": str(plan_id), "video_id": stem,
+                            "material_id": "m_" + stem, "message": "ok"})
+            return out
+
+        def fake_single(session, advertiser_id, plan_id, video_path, tab=None, task_id=""):
+            stem = Path(video_path).stem
+            calls.append((advertiser_id, plan_id, stem))
+            return {"status": "uploaded", "ad_id": str(plan_id), "video_id": stem,
+                    "material_id": "m_" + stem, "message": "ok"}
+
+        orig_b, orig_s = up_mod.upload_plan_batch, up_mod.upload_plan_video
+        up_mod.upload_plan_batch, up_mod.upload_plan_video = fake_batch, fake_single
+        return calls, (up_mod, orig_b, orig_s)
+
+    def _restore_upload(self, saved) -> None:
+        up_mod, orig_b, orig_s = saved
+        up_mod.upload_plan_batch, up_mod.upload_plan_video = orig_b, orig_s
+
+    def test_cross_product_same_video_same_plan_not_masked(self) -> None:
+        # 两个商品共用同一多商品计划，且短视频榜单返回了同一 video_id（文件名相同）
+        tid = "t_cross"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "orders": 5},
+            {"product_id": "P1", "advertiser_id": "A2", "orders": 3},
+            {"product_id": "P2", "advertiser_id": "A1", "orders": 2},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 5},
+            {"ad_id": "AD2", "advertiser_id": "A2", "product_id": "P1", "orders": 3},
+            {"ad_id": "AD_SHARED", "advertiser_id": "A1", "product_id": "P1", "orders": 4},
+            {"ad_id": "AD_SHARED", "advertiser_id": "A1", "product_id": "P2", "orders": 2},
+        ])
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v_same", "file": self._mkv("v_same.mp4", "P1")},
+            {"product_id": "P1", "video_id": "v_p1", "file": self._mkv("v_p1.mp4", "P1")},
+            {"product_id": "P2", "video_id": "v_same", "file": self._mkv("v_same.mp4", "P2")},
+        ])
+        for pid in ("P1", "P2"):
+            storage.upsert_download(tid, pid, status="done", download_status="complete")
+        calls, saved = self._mock_upload_ok()
+        try:
+            body = self.main.UploadBody(confirmed=True, dry_run=False, limit=1, account="acc")
+            for _ in range(4):
+                res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
+                if not res.get("remaining_keys") and not res.get("pending_keys_total"):
+                    break
+            # P2 的同名视频必须在本任务记一次 skipped_already_present，而不是被 P1 的素材掩盖
+            self.assertTrue(storage.material_ok_for_target(
+                tid, "P2", "A1", "AD_SHARED", "v_same",
+                os.path.join(self._vid_dir, "P2", "v_same.mp4")))
+        finally:
+            self._restore_upload(saved)
+        self.assertEqual(self._pending_count(tid), 0)
+        flows = {f["product_id"]: f for f in self.main._build_product_flows(tid)["products"]}
+        self.assertEqual(flows["P2"]["videos"][0]["upload_status"], "skipped_already_present")
+
+    def test_missing_file_and_no_plan_do_not_stay_pending(self) -> None:
+        tid = "t_miss"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "orders": 3},
+            {"product_id": "P2", "advertiser_id": "A1", "orders": 2},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 3},
+            {"ad_id": "AD2", "advertiser_id": "A1", "product_id": "P2", "orders": 0},
+        ])
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "ok", "file": self._mkv("ok.mp4")},
+            {"product_id": "P1", "video_id": "gone", "file": os.path.join(self._vid_dir, "missing.mp4")},
+            {"product_id": "P2", "video_id": "noplan", "file": self._mkv("noplan.mp4")},
+        ])
+        calls, saved = self._mock_upload_ok()
+        try:
+            body = self.main.UploadBody(confirmed=True, dry_run=False, limit=1, account="acc")
+            res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
+            # 无有单计划项一次性记录原因后剩余待处理归零，不再空转
+            self.assertEqual(res.get("remaining_keys"), 0)
+            self.assertGreaterEqual(res.get("failed"), 1)
+        finally:
+            self._restore_upload(saved)
+        flows = {f["product_id"]: f for f in self.main._build_product_flows(tid)["products"]}
+        v_map = {v["video_id"]: v for f in flows.values() for v in f["videos"]}
+        self.assertEqual(v_map["ok"]["upload_status"], "uploaded")
+        self.assertEqual(v_map["gone"]["upload_status"], "failed")
+        self.assertIn("补跑下载", v_map["gone"]["upload_message"])
+        self.assertEqual(v_map["noplan"]["upload_status"], "failed")
+        # 待回传视频数归零（异常项进入需处理）
+        pend = {"pending", "planned"}
+        self.assertEqual(sum(1 for v in v_map.values() if v["upload_status"] in pend), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

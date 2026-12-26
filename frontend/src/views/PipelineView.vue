@@ -899,7 +899,14 @@ function markUploadIncomplete(pendingCount, prefix = '回传未全部完成') {
   if (stat.value.failed > 0) parts.push(`失败 ${stat.value.failed}`)
   if (stat.value.rejected > 0) parts.push(`规格不符 ${stat.value.rejected}`)
   const detail = parts.length ? `（${parts.join('，')}）` : ''
-  pipeline.message = `${prefix}：仍有 ${pendingCount} 条待回传/处理${detail}；可点「重置异常回传项」或「补跑回传」继续`
+  const missingFiles = flows.value.reduce((n, f) => n + (Array.isArray(f.videos)
+    ? f.videos.filter((v) => !v.file_exists
+      && !['uploaded', 'verified', 'skipped_already_present'].includes(String(v.upload_status || ''))).length
+    : 0), 0)
+  const missingTip = missingFiles > 0
+    ? `；其中 ${missingFiles} 条本地视频文件缺失，请点「补跑下载」重新下载后再回传`
+    : ''
+  pipeline.message = `${prefix}：仍有 ${pendingCount} 条待回传/处理${detail}${missingTip}；可点「重置异常回传项」或「补跑回传」继续`
   msg.value = pipeline.message
   return pipeline.message
 }
