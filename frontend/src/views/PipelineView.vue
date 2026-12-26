@@ -1809,10 +1809,10 @@ onBeforeUnmount(() => {
               <div class="simple-stat-hint">按子账号×计划×视频实际计（真实上传 {{ stat.uploaded_only }} · 计划不可用跳过 {{ stat.skipped }}）</div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.pending + missingTargets > 0 }">
-              <div class="simple-stat-label">待回传</div>
+              <div class="simple-stat-label">待回传（目标条次）</div>
               <div class="simple-stat-value">{{ stat.pending }}</div>
               <div class="simple-stat-hint">
-                按商品见下方列表<template v-if="missingTargets > 0">（另有 {{ missingTargets }} 个视频缺少回传目标，需补跑）</template>
+                按子账号×计划×视频计，同视频多计划/多子账号分别计<template v-if="missingTargets > 0">（另有 {{ missingTargets }} 个视频缺少回传目标，需补跑）</template>
               </div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.rejected + stat.failed > 0 }">
