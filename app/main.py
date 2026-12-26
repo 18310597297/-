@@ -2642,6 +2642,8 @@ def _build_product_flows(task_id: str) -> dict:
     商品范围取 products / plans / downloads / compass_cards / videos / materials 的并集，
     保证取数里每一个商品 ID 都会出现在前端，即使它还没有视频或回传记录。
     """
+    # 目标状态与素材成功记录校准：避免历史 pending 目标明明已传成功却一直显示待传
+    storage.reconcile_upload_targets_from_materials(task_id)
     adv_rows = storage.list_product_advertisers(task_id)
     prod_rows = storage.list_products(task_id)
     plans = storage.list_plans(task_id)

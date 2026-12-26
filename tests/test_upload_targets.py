@@ -801,6 +801,22 @@ class LegacySkipMigrationTest(UploadTargetsTestBase):
         self.assertIn("视为已存在上传", mats["v1"]["message"])
         self.assertEqual(mats["v2"]["status"], "skipped_already_present")
 
+    def test_reconcile_pending_target_with_success_material(self) -> None:
+        """历史 pending 目标若已有成功素材记录，应自动校准为已上传，不再显示待传。"""
+        self.seed("t_rec")
+        storage.upsert_upload_targets([{
+            "task_id": "t_rec", "product_id": "P1", "advertiser_id": "A1",
+            "ad_id": "AD1", "video_id": "v1", "file_path": "/tmp/v1.mp4",
+            "status": "pending",
+        }])
+        storage.record_uploaded_material(
+            "t_rec", "P1", "/tmp/v1.mp4", name="v1.mp4", video_id="v1",
+            advertiser_id="A1", status="uploaded", message="ok", ad_id="AD1")
+        n = storage.reconcile_upload_targets_from_materials("t_rec")
+        self.assertEqual(n, 1)
+        row = storage.list_upload_targets("t_rec")[0]
+        self.assertEqual(row["status"], "uploaded")
+
     def test_repair_previous_migration_pending_targets(self) -> None:
         """上一版迁移误重置为 pending 的历史目标修复为 uploaded，不增加待回传。"""
         self.seed("t_fix")

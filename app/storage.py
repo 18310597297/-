@@ -336,6 +336,7 @@ def init_db() -> None:
             if name not in utcols:
                 c.execute(f"ALTER TABLE upload_targets ADD COLUMN {name} {decl}")
         _migrate_legacy_existing_skip_records(c)
+    reconcile_upload_targets_from_materials()
 
 
 def _migrate_legacy_existing_skip_records(c: sqlite3.Connection) -> None:
@@ -1370,6 +1371,52 @@ def record_uploaded_material(task_id: str, product_id: str, file_path: str, *,
              name, video_id, advertiser_id, status, message,
              ad_id, target_kind, profile, creative_id, item_id),
         )
+
+
+def reconcile_upload_targets_from_materials(task_id: str = "") -> int:
+    """把仍为 pending、但已有成功素材记录的回传目标同步为已上传/已跳过。
+
+    历史版本可能只写入了 materials 成功记录而未同步 upload_targets，或迁移重置过目标状态；
+    若不校准，前端会一直显示“待传”但回传任务又因素材已成功而不会重复提交。
+    返回修复的目标条数。
+    """
+    fixed = 0
+    try:
+        with conn() as c:
+            sql = ("SELECT id, task_id, product_id, advertiser_id, ad_id, video_id, file_path "
+                   "FROM upload_targets WHERE status='pending' "
+                   "AND COALESCE(ignored_at,0)<=0 AND COALESCE(frozen_at,0)<=0")
+            args: list[Any] = []
+            if task_id:
+                sql += " AND task_id=?"
+                args.append(str(task_id))
+            rows = [dict(r) for r in c.execute(sql, tuple(args)).fetchall()]
+            now = _now()
+            for r in rows:
+                tid = str(r["task_id"] or "")
+                pid = str(r["product_id"] or "")
+                adv = str(r["advertiser_id"] or "")
+                ad_id = str(r["ad_id"] or "")
+                vid = str(r["video_id"] or "")
+                fp = str(r["file_path"] or "")
+                new_st = ""
+                if _material_target_match(tid, pid, adv, ad_id, ("uploaded", "verified"),
+                                          video_id=vid, file_path=fp):
+                    new_st = "uploaded"
+                elif _material_target_match(tid, pid, adv, ad_id, ("skipped_already_present",),
+                                            video_id=vid, file_path=fp):
+                    new_st = "skipped_already_present"
+                if not new_st:
+                    continue
+                c.execute(
+                    "UPDATE upload_targets SET status=?, attempts=CASE WHEN attempts=0 THEN 1 "
+                    "ELSE attempts END, error='', updated_at=? WHERE id=? AND status='pending'",
+                    (new_st, now, int(r["id"])),
+                )
+                fixed += 1
+    except Exception:
+        return fixed
+    return fixed
 
 
 def material_exists_for_plan(ad_id: str, video_id: str) -> bool:
