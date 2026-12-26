@@ -181,7 +181,11 @@ async function refreshQuota(name) {
   msg.value = ''
   try {
     const r = await jpost('/api/quota/refresh', { account: name })
-    msg.value = `${name}：视频地址剩余 ${quotaText(r.preview_remaining)}（${r.shop_name || r.quota_key}）`
+    if (r.compass_logged_in === false) {
+      msg.value = `${name}：未登录罗盘`
+    } else {
+      msg.value = `${name}：视频地址剩余 ${quotaText(r.preview_remaining)}（${r.shop_name || r.quota_key}）`
+    }
     await load()
   } catch (e) {
     err.value = e.message

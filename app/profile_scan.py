@@ -198,26 +198,33 @@ def _scan_one(name: str, capture: bool) -> dict:
     except Exception:
         res["quota_key"] = None
 
-    # ---- 今日剩余可预览视频数量（只读页面文案，不消耗额度） ----
+    # ---- 今日剩余可预览视频数量（已登录则以实际接口探测返回值为准；未登录不探测） ----
     _check_stop()
-    if res["compass"]["ok"] and getattr(config, "LOGIN_DETECT_READ_QUOTA", True):
+    if not res["compass"]["ok"]:
+        res["quota"] = {"preview_remaining": None, "source": "not_logged_in",
+                        "observed_at": None}
+    elif getattr(config, "LOGIN_DETECT_READ_QUOTA", True):
         try:
             from app.browser.compass_accounts import read_preview_remaining
-            remaining = read_preview_remaining(session)
-            source = "page" if remaining is not None else "unknown"
+            remaining = None
+            source = "unknown"
+            # 先用该账号自己的登录态调接口实测一次（接口返回实际多少就记多少，占位值按未知）。
+            try:
+                from app.browser.shop_channels import _probe_remaining_by_cached_ref
+                shop_id = (shop or {}).get("shop_id") if isinstance(shop, dict) else None
+                rem2, _src2 = _probe_remaining_by_cached_ref(
+                    session, getattr(session, "tab", None), shop_id)
+                if rem2 is not None:
+                    remaining = int(rem2)
+                    source = "api"
+            except Exception as e:  # noqa: BLE001
+                res["error"] += f"quota_probe:{str(e)[:100]};"
             if remaining is None:
-                # 页面不再展示额度时，按该用户自己的登录态调接口实测；
-                # 同名/同店铺的不同用户也逐个实测，不跳过。
-                try:
-                    from app.browser.shop_channels import _probe_remaining_by_cached_ref
-                    shop_id = (shop or {}).get("shop_id") if isinstance(shop, dict) else None
-                    rem2, _src2 = _probe_remaining_by_cached_ref(
-                        session, getattr(session, "tab", None), shop_id)
-                    if rem2 is not None:
-                        remaining = int(rem2)
-                        source = "api"
-                except Exception as e:  # noqa: BLE001
-                    res["error"] += f"quota_probe:{str(e)[:100]};"
+                # 接口未取到真实值时再用页面实际数值兜底（占位值/空值不会返回数字）。
+                page_rem = read_preview_remaining(session)
+                if page_rem is not None:
+                    remaining = int(page_rem)
+                    source = "page"
             if remaining is not None:
                 res["quota"] = {"preview_remaining": int(remaining), "source": source,
                                 "observed_at": int(time.time())}
@@ -231,7 +238,7 @@ def _scan_one(name: str, capture: bool) -> dict:
                         )
                     except Exception as e:  # noqa: BLE001
                         res["error"] += f"record_quota:{str(e)[:120]};"
-            # 读不到：保持 source=unknown（未知，不虚构 200）
+            # 读不到：保持 source=unknown（不虚构数值；前端按空值规则展示）
         except Exception as e:  # noqa: BLE001 失败隔离：额度读取异常不影响其余字段
             res["quota"]["source"] = "unknown"
             res["error"] += f"quota:{str(e)[:120]};"

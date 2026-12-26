@@ -1687,42 +1687,41 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
             ident = compass_identity.resolve_compass_identity(session, force=True)
         except Exception:
             ident = {}
-        remaining = compass_accounts.read_preview_remaining(session)
-        source = "page" if remaining is not None else "unavailable"
-        # 页面不再展示额度时，用“今天已换过的 ref”零消耗读取 remaining_cnt（同 ref 不重复扣）。
-        # 优先按真实店铺ID查（videos.account 存的是千川账号，不一定等于 profile 名）。
+        remaining = None
+        source = "unavailable"
+        api_msg = ""
+        if not ident.get("ok"):
+            # 未登录罗盘：直接返回未登录，不做任何额度探测/数字展示
+            return {
+                "ok": False,
+                "compass_logged_in": False,
+                "account": account,
+                "quota_key": None,
+                "shop_id": None,
+                "shop_name": None,
+                "preview_remaining": None,
+                "observed_at": int(time.time()),
+                "source": "not_logged_in",
+                "message": "未登录罗盘，无需探测额度",
+            }
+        # 已登录：实际调用接口探测一次，以接口返回的实际值为准（占位值按未知）。
+        try:
+            from .browser.shop_channels import _probe_remaining_by_cached_ref
+            rem2, src2 = _probe_remaining_by_cached_ref(
+                session, getattr(session, "tab", None), ident.get("shop_id"))
+            if rem2 is not None:
+                remaining = int(rem2)
+                source = "entity_ref" if src2 in ("entity_ref", "quota_api") else src2
+                if src2 == "entity_ref":
+                    api_msg = "已实际调用接口探测额度（返回实际剩余次数）"
+        except Exception:
+            pass
         if remaining is None:
-            try:
-                since = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-                ref = None
-                if ident.get("ok") and ident.get("shop_id"):
-                    ref = storage.latest_video_ref_by_shop(str(ident["shop_id"]), since)
-                if not ref:
-                    ref = storage.latest_video_ref(account, since)
-                live_probe = False
-                if not ref:
-                    # 该账号当天还没有用自己的 ref：用户主动点“刷新额度”时，
-                    # 借当天/历史任意已下载 ref 做一次真实接口探测（若此店今日未查过它可能消耗 1 次）。
-                    ref = storage.latest_video_ref_any(since) or storage.latest_video_ref_any(0)
-                    live_probe = bool(ref)
-                if ref:
-                    jj = session.fetch_json(
-                        "https://compass.jinritemai.com/compass_api/shop/common/market/entity_by_ref",
-                        method="POST", body={"ref": ref, "access_type": 1},
-                        headers={"content-type": "application/json",
-                                 "Accept": "application/json, text/plain, */*",
-                                 "x-e2e-platform": "compass"}, timeout=20000,
-                    )
-                    r2 = jj.get("remaining_cnt") if isinstance(jj, dict) else None
-                    from .browser.compass_accounts import sanitize_preview_remaining
-                    r2_val = sanitize_preview_remaining(r2)
-                    if r2_val is not None:
-                        remaining = int(r2_val)
-                        source = "entity_ref_live" if live_probe else "entity_ref"
-                        if live_probe:
-                            msg = "已用今日视频 ref 实时探测额度（该店铺若今日未用过此 ref 可能消耗 1 次预览额度）"
-            except Exception:
-                pass
+            # 接口没有返回实际值时，页面真实文案（非占位）可作兜底
+            page_rem = compass_accounts.read_preview_remaining(session)
+            if page_rem is not None:
+                remaining = int(page_rem)
+                source = "page"
         key = None
         if ident.get("ok"):
             key = "profile:" + str(account)
@@ -1735,7 +1734,7 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
             storage.record_quota(key, int(remaining), kind="preview",
                                  note=f"live refresh source={note_src} account={account}")
         observed_at = int(time.time())
-        msg = "" if remaining is not None else (
+        msg = api_msg if remaining is not None else (
             "罗盘页面已不展示额度；该账号今日尚无已缓存视频 ref，无法零消耗读取实时额度"
             "（首次下载成功后会自动记录真实剩余次数）"
         )
@@ -1750,6 +1749,7 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
                 msg = "罗盘页面已不展示额度，返回今日最近一次观测值"
         return {
             "ok": remaining is not None,
+            "compass_logged_in": True,
             "account": account,
             "quota_key": key,
             "shop_id": ident.get("shop_id"),
