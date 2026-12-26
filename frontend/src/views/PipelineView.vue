@@ -774,7 +774,7 @@ function incompleteParts() {
   const parts = []
   if (f > 0) parts.push(`失败 ${f}`)
   if (r > 0) parts.push(`规格不符 ${r}`)
-  if (issues > 0) parts.push(`可自愈 ${stat.value.selfHeal}`, `待人工冻结 ${stat.value.frozen}`)
+  if (issues > 0) parts.push(`规格不符 ${r}`, `失败 ${f}`)
   if (missing > 0) parts.push(`缺少回传目标视频 ${missing} 个`)
   const detail = parts.length ? `（${parts.join('，')}）` : ''
   const missingFiles = flows.value.reduce((n, f0) => n + (Array.isArray(f0.videos)
@@ -1818,7 +1818,9 @@ onBeforeUnmount(() => {
             <div class="simple-stat" :class="{ warn: stat.rejected + stat.failed > 0 }">
               <div class="simple-stat-label">需要处理</div>
               <div class="simple-stat-value">{{ stat.rejected + stat.failed }}</div>
-              <div class="simple-stat-hint">可自愈 {{ stat.selfHeal }} · 待人工冻结 {{ stat.frozen }}（规格不符 {{ stat.rejected }} · 失败 {{ stat.failed }}）</div>
+              <div class="simple-stat-hint">
+                规格不符 {{ stat.rejected }} · 失败 {{ stat.failed }}<template v-if="stat.rejected + stat.failed > 0">（可点「一键补跑」自动处理）</template>
+              </div>
             </div>
           </div>
 
