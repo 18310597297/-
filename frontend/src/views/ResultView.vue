@@ -64,33 +64,270 @@ function flowPill(s) {
 }
 
 const taskInfo = computed(() => tasks.value.find((t) => t.id === current.value) || {})
-const stat = computed(() => {
-  let downloaded = 0
+
+// 回传统计口径与工作台一致：按「子账号 × 计划 × 视频」目标条次汇总，不做视频去重；
+// 跳过（计划已暂停/已删除/已停止全域投放/授权失效）单独统计，不计入已回传/失败。
+function finalUploadState(u) {
+  const up = Number(u?.uploaded) || 0
+  const sk = Number(u?.skipped) || 0
+  const bad = (Number(u?.failed) || 0) + (Number(u?.rejected_spec) || 0)
+  const pend = (Number(u?.pending) || 0) + (Number(u?.planned) || 0)
+  const missing = Number(u?.missing_videos) || 0
+  const total = Number(u?.target_total || 0) || Number(u?.video_total) || 0
+  if (!total && !missing) return { code: 'empty', label: '未开始', cls: 'muted' }
+  if (bad > 0) {
+    return { code: 'failed', label: up + sk > 0 ? '部分完成，有失败' : '上传未完成', cls: 'danger' }
+  }
+  if (pend > 0) {
+    return { code: 'pending', label: up + sk > 0 ? '部分完成，仍有待传' : '待回传', cls: 'warn' }
+  }
+  if (missing > 0) {
+    return { code: 'incomplete', label: `目标不完整（缺 ${missing} 个视频）`, cls: 'danger' }
+  }
+  if (sk > 0 && up === 0) return { code: 'skipped', label: '全部跳过（未上传）', cls: 'info' }
+  if (sk > 0) return { code: 'partial_skipped', label: '上传完成（部分跳过）', cls: 'info' }
+  if (up >= total) return { code: 'done', label: '全部上传完成', cls: 'ok' }
+  return { code: 'pending', label: '待回传', cls: 'warn' }
+}
+function accountRowVideos(f, adv) {
+  const vs = Array.isArray(f?.videos) ? f.videos : []
+  const mapped = []
+  for (const v of vs) {
+    if (!adv) {
+      mapped.push({ ...v })
+      continue
+    }
+    const map = v.account_upload && typeof v.account_upload === 'object' ? v.account_upload : null
+    const au = map && Object.prototype.hasOwnProperty.call(map, adv) ? map[adv] : null
+    if (!au) {
+      const targetAdvs = Array.isArray(v.advertiser_ids) ? v.advertiser_ids.map(String) : []
+      const own = String(v.advertiser_id || '')
+      if (own && own !== adv) continue
+      if (targetAdvs.length && !targetAdvs.includes(adv)) continue
+      mapped.push({ ...v })
+      continue
+    }
+    let st = String(au.status || v.upload_status || '')
+    let msg = String(au.message || v.upload_message || '')
+    if (!v.file_exists && !['uploaded', 'verified', 'skipped_already_present', 'ignored'].includes(st)) {
+      st = 'failed'
+      msg = msg || `本地视频文件不存在，需点击「补跑下载」重新下载：${v.file_path || v.video_id || ''}`
+    }
+    mapped.push({ ...v, upload_status: st, upload_message: msg })
+  }
+  const uniq = new Map()
+  const out = []
+  for (const v of mapped) {
+    const key = String(v.video_id || v.id || '')
+    if (!key) {
+      out.push(v)
+      continue
+    }
+    if (!uniq.has(key)) {
+      uniq.set(key, v)
+      out.push(v)
+      continue
+    }
+    const cur = uniq.get(key)
+    if (!cur.file_exists && v.file_exists) {
+      const keep = { ...cur, ...v }
+      const idx = out.indexOf(cur)
+      if (idx >= 0) out[idx] = keep
+      uniq.set(key, keep)
+    }
+  }
+  return out
+}
+function accountUploadSummary(f, a, videos) {
+  if (!a) {
+    const u = f.upload || {}
+    const issues = Array.isArray(u.issues) ? u.issues : []
+    const summary = {
+      ...u,
+      target_total: Number(u.video_total) || 0,
+      self_heal: issues.filter((it) => !it.issue_frozen).length,
+      frozen: issues.filter((it) => it.issue_frozen).length,
+    }
+    summary.final = finalUploadState(summary)
+    return summary
+  }
+  const adv = String(a.advertiser_id || '')
+  const issues = (Array.isArray(f?.upload?.issues) ? f.upload.issues : [])
+    .filter((it) => !it.advertiser_id || String(it.advertiser_id) === adv)
+  const ts = a.upload_targets && Number(a.upload_targets.total) > 0 ? a.upload_targets : null
   let uploaded = 0
+  let skipped = 0
+  let rejected = 0
+  let failed = 0
+  let planned = 0
+  let pending = 0
+  let ignored = 0
+  if (ts) {
+    uploaded = Number(ts.uploaded) || 0
+    skipped = Number(ts.skipped) || 0
+    rejected = Number(ts.rejected_spec) || 0
+    failed = Number(ts.failed) || 0
+    pending = Number(ts.pending) || 0
+  } else {
+    for (const v of videos) {
+      const st = String(v.upload_status || '')
+      if (st === 'uploaded' || st === 'verified') uploaded += 1
+      else if (st === 'skipped_already_present' || st === 'skipped') skipped += 1
+      else if (st === 'rejected_spec') rejected += 1
+      else if (st === 'failed') failed += 1
+      else if (st === 'planned') planned += 1
+      else if (st === 'ignored') ignored += 1
+      else pending += 1
+    }
+  }
+  const targetTotal = ts ? Number(ts.total) || 0 : videos.length
+  const bad = rejected + failed
+  const settled = uploaded + skipped
+  let status = 'waiting'
+  if (targetTotal > 0) {
+    if (settled >= targetTotal && bad === 0) status = 'done'
+    else if (settled > 0) status = 'partial'
+    else if (bad > 0) status = 'failed'
+    else if (planned > 0) status = 'planned'
+    else if (ignored > 0 && ignored >= targetTotal) status = 'ignored'
+    else status = 'pending'
+  }
+  const issueSelfHeal = issues.filter((it) => !it.issue_frozen).length
+  const issueFrozen = issues.filter((it) => it.issue_frozen).length
+  const summary = {
+    status,
+    target_total: targetTotal,
+    uploaded,
+    skipped,
+    rejected_spec: rejected,
+    failed,
+    planned,
+    pending,
+    self_heal: ts && ts.self_heal !== undefined ? Number(ts.self_heal) || 0 : issueSelfHeal,
+    frozen: ts && ts.frozen !== undefined ? Number(ts.frozen) || 0 : issueFrozen,
+    missing_videos: ts ? Number(ts.missing_videos) || 0 : 0,
+    issues,
+    message: f.upload?.message || '',
+  }
+  summary.final = finalUploadState(summary)
+  return summary
+}
+// 商品行回传统计：汇总该商品所有有数据子账号的目标级状态（与工作台逐行相加完全一致）
+function productUpload(f) {
+  const allAccts = (f.accounts || []).filter(
+    (a) => a && (a.advertiser_id || a.advertiser_name || a.account))
+  const activeAccts = allAccts.filter((a) => Number(a.orders) > 0
+    || Number(a.upload_targets?.total || 0) > 0
+    || Number(a.video_count || 0) > 0
+    || Number(a.uploaded_video_count || 0) > 0
+    || Number(a.failed_video_count || 0) > 0)
+  const accts = activeAccts.length ? activeAccts : allAccts
+  const issues = Array.isArray(f?.upload?.issues) ? f.upload.issues : []
+  if (!accts.length) return accountUploadSummary(f, null, accountRowVideos(f, ''))
+  let uploaded = 0
+  let skipped = 0
+  let rejected = 0
+  let failed = 0
+  let planned = 0
+  let pending = 0
+  let ignored = 0
+  let targetTotal = 0
+  let selfHeal = 0
+  let frozen = 0
+  let missing = 0
+  for (const a of accts) {
+    const u = accountUploadSummary(f, a, accountRowVideos(f, String(a.advertiser_id || '')))
+    uploaded += Number(u.uploaded) || 0
+    skipped += Number(u.skipped) || 0
+    rejected += Number(u.rejected_spec) || 0
+    failed += Number(u.failed) || 0
+    planned += Number(u.planned) || 0
+    pending += Number(u.pending) || 0
+    targetTotal += Number(u.target_total) || 0
+    selfHeal += Number(u.self_heal) || 0
+    frozen += Number(u.frozen) || 0
+    missing += Number(u.missing_videos) || 0
+  }
+  const bad = rejected + failed
+  const settled = uploaded + skipped
+  let status = 'waiting'
+  if (targetTotal > 0) {
+    if (settled >= targetTotal && bad === 0) status = 'done'
+    else if (settled > 0) status = 'partial'
+    else if (bad > 0) status = 'failed'
+    else if (planned > 0) status = 'planned'
+    else if (ignored > 0 && ignored >= targetTotal) status = 'ignored'
+    else status = 'pending'
+  }
+  const summary = {
+    status,
+    target_total: targetTotal,
+    uploaded,
+    skipped,
+    rejected_spec: rejected,
+    failed,
+    planned,
+    pending,
+    self_heal: selfHeal,
+    frozen,
+    missing_videos: missing,
+    issues,
+    message: f.upload?.message || '',
+  }
+  summary.final = finalUploadState(summary)
+  return summary
+}
+const uploadByProduct = computed(() => {
+  const m = new Map()
+  for (const f of flows.value) m.set(f.product_id, productUpload(f))
+  return m
+})
+function uploadOf(f) {
+  return uploadByProduct.value.get(f.product_id) || productUpload(f)
+}
+
+const stat = computed(() => {
+  // 已下载视频（去重）：按 (商品ID, 视频ID) 统计，同商品多子账号复用只算一次；
+  // 已回传/待传/异常：按子账号×计划×视频目标条次汇总，不做视频去重，跳过单列。
+  const uniqueVideos = new Set()
+  for (const f of flows.value) {
+    for (const v of (Array.isArray(f.videos) ? f.videos : [])) {
+      uniqueVideos.add(`${f.product_id || ''}||${v.video_id || v.id || ''}`)
+    }
+  }
+  let uploaded = 0
+  let skipped = 0
   let rejected = 0
   let failed = 0
   let pending = 0
   for (const f of flows.value) {
-    downloaded += Number(f.download?.video_count) || 0
-    uploaded += Number(f.upload?.uploaded) || 0
-    rejected += Number(f.upload?.rejected_spec) || 0
-    failed += Number(f.upload?.failed) || 0
-    pending += (Number(f.upload?.pending) || 0) + (Number(f.upload?.planned) || 0)
+    const up = uploadOf(f)
+    uploaded += Number(up.uploaded) || 0
+    skipped += Number(up.skipped) || 0
+    rejected += Number(up.rejected_spec) || 0
+    failed += Number(up.failed) || 0
+    pending += (Number(up.pending) || 0) + (Number(up.planned) || 0)
   }
-  return { products: flows.value.length, downloaded, uploaded, rejected, failed, pending }
+  const downloaded = uniqueVideos.size
+    || flows.value.reduce((s, f) => s + (Number(f.download?.video_count) || 0), 0)
+  return { products: flows.value.length, downloaded, uploaded, skipped, rejected, failed, pending }
 })
 
 const filteredFlows = computed(() => {
   const q = search.value.trim().toLowerCase()
   return flows.value.filter((f) => {
-    const up = f.upload || {}
-    if (statusFilter.value === 'pending' && !((Number(up.pending) || 0) + (Number(up.planned) || 0))) return false
-    if (statusFilter.value === 'problem' && !((Number(up.failed) || 0) + (Number(up.rejected_spec) || 0))) return false
-    if (statusFilter.value === 'done' && !((Number(up.uploaded) || 0) > 0 && !((Number(up.pending) || 0) + (Number(up.planned) || 0)))) return false
+    const up = uploadOf(f)
+    const pend = (Number(up.pending) || 0) + (Number(up.planned) || 0)
+    const bad = (Number(up.failed) || 0) + (Number(up.rejected_spec) || 0)
+    if (statusFilter.value === 'pending' && !pend) return false
+    if (statusFilter.value === 'problem' && !bad) return false
+    if (statusFilter.value === 'done' && !((Number(up.uploaded) || 0) > 0 && !pend && !bad)) return false
     if (!q) return true
     const hay = [
-      f.product_id, f.product_name,
-      ...(f.accounts || []).flatMap((a) => [a.advertiser_id, a.advertiser_name, a.account]),
+      f.product_id, f.product_name, f.main_account, up.final?.label,
+      ...(f.accounts || []).flatMap((a) => [
+        a.advertiser_id, a.advertiser_name, a.account, a.org_name, a.ebpid,
+      ]),
       // 商品级共享视频：advertiser_name 可能是「共享账号：店1 / 店2」或为空（多账号共用）
       ...(f.videos || []).flatMap((v) => [
         v.advertiser_name, v.account,
@@ -216,7 +453,7 @@ onMounted(async () => {
   <div class="page">
     <PageHeader
       title="详细结果"
-      subtitle="按商品查看取数、视频与回传状态；更多账号/计划/素材明细折叠在底部。"
+      subtitle="按商品查看取数、视频与目标级回传状态（与工作台同口径）；更多账号/计划/素材明细折叠在底部。"
       icon="chart"
     >
       <template #actions>
@@ -250,12 +487,12 @@ onMounted(async () => {
 
     <div class="stat-grid four">
       <StatCard label="商品数" :value="fmtInt(stat.products)" hint="每个商品ID一行" icon="box" tone="cyan" />
-      <StatCard label="已下载视频" :value="fmtInt(stat.downloaded)" hint="当前任务已保存的视频" icon="video" tone="violet" />
-      <StatCard label="已回传" :value="fmtInt(stat.uploaded)" hint="真实上传成功（不含计划不可用跳过）" icon="upload" tone="green" />
+      <StatCard label="已下载视频" :value="fmtInt(stat.downloaded)" hint="按商品ID×视频ID去重（同商品多子账号复用只算一次）" icon="video" tone="violet" />
+      <StatCard label="已回传" :value="fmtInt(stat.uploaded)" :hint="`按子账号×计划×视频实际计（真实上传，不含计划不可用跳过 ${stat.skipped}）`" icon="upload" tone="green" />
       <StatCard
         label="待回传 / 异常"
         :value="`${stat.pending} / ${stat.rejected + stat.failed}`"
-        hint="待回传数量 / 规格不符与失败（原因见下方商品行）"
+        hint="待回传目标条次 / 规格不符与失败（原因见下方商品行）"
         icon="alert"
         tone="amber"
       />
@@ -265,7 +502,7 @@ onMounted(async () => {
       <div class="card-head">
         <div>
           <div class="card-title"><Icon name="box" :size="16" />商品结果</div>
-          <div class="card-sub">每行一个商品：店铺、取数、下载视频、回传状态；点击重叠缩略图可直接预览</div>
+          <div class="card-sub">每行一个商品：店铺/子账号（含上级千川组织与目标统计）、取数、下载视频、回传状态；点击重叠缩略图可直接预览</div>
         </div>
         <div class="card-actions">
           <input v-model="search" class="input" style="width: 220px" placeholder="搜索商品 / 店铺" />
@@ -292,6 +529,15 @@ onMounted(async () => {
               <div v-for="a in f.accounts" :key="(a.advertiser_id || '') + '|' + f.product_id" class="result-line">
                 <div class="cell-strong">{{ a.advertiser_name || a.account || a.advertiser_id || '未归属' }}</div>
                 <div v-if="a.advertiser_id" class="cell-sub mono">{{ a.advertiser_id }}</div>
+                <div v-if="a.org_name || a.ebpid" class="cell-sub">上级：{{ a.org_name || a.ebpid }}</div>
+                <div v-if="Number(a.upload_targets?.total || 0) > 0" class="cell-sub">
+                  已传 {{ a.upload_targets?.uploaded || 0 }} / {{ a.upload_targets.total }} 条目标
+                  <template v-if="Number(a.upload_targets?.skipped || 0) > 0"> · 跳过 {{ a.upload_targets.skipped }}</template>
+                  <template v-if="Number(a.upload_targets?.pending || 0) > 0"> · 待传 {{ a.upload_targets.pending }}</template>
+                  <template v-if="(Number(a.upload_targets?.failed || 0) + Number(a.upload_targets?.rejected_spec || 0)) > 0">
+                    · 异常 {{ Number(a.upload_targets?.failed || 0) + Number(a.upload_targets?.rejected_spec || 0) }}
+                  </template>
+                </div>
               </div>
             </template>
             <span v-else class="faint small">-</span>
@@ -333,15 +579,20 @@ onMounted(async () => {
             </button>
           </div>
           <div class="col-upload">
-            <span class="pill" :class="flowPill(f.upload?.status)">{{ flowLabel(f.upload?.status) }}</span>
-            <div class="cell-sub" style="margin-top: 6px">已传 {{ f.upload?.uploaded || 0 }} · 跳过 {{ f.upload?.skipped || 0 }} · 待传 {{ (f.upload?.pending || 0) + (f.upload?.planned || 0) }}</div>
-            <div v-if="(f.upload?.failed || 0) + (f.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
-              失败 {{ f.upload?.failed || 0 }} · 规格不符 {{ f.upload?.rejected_spec || 0 }}
+            <span class="pill" :class="uploadOf(f).final.cls">{{ uploadOf(f).final.label }}</span>
+            <div class="cell-sub" style="margin-top: 6px">
+              已传 {{ uploadOf(f).uploaded }} / 应传 {{ uploadOf(f).target_total }} 条目标 · 跳过 {{ uploadOf(f).skipped }} · 待传 {{ (Number(uploadOf(f).pending) || 0) + (Number(uploadOf(f).planned) || 0) }}
             </div>
-            <div v-if="(f.upload?.issues || []).length" class="fail-explain">
-              <div class="fail-explain-title">失败说明（{{ f.upload.issues.length }} 条）</div>
+            <div v-if="(Number(uploadOf(f).failed) || 0) + (Number(uploadOf(f).rejected_spec) || 0) > 0" class="cell-sub" style="color: var(--red)">
+              失败 {{ uploadOf(f).failed || 0 }} · 规格不符 {{ uploadOf(f).rejected_spec || 0 }}
+            </div>
+            <div v-if="Number(uploadOf(f).missing_videos || 0) > 0" class="cell-sub" style="color: var(--red)">
+              目标不完整：缺 {{ uploadOf(f).missing_videos }} 个视频的回传目标
+            </div>
+            <div v-if="(uploadOf(f).issues || []).length" class="fail-explain">
+              <div class="fail-explain-title">失败说明（{{ uploadOf(f).issues.length }} 条）</div>
               <div
-                v-for="(it, ii) in f.upload.issues"
+                v-for="(it, ii) in uploadOf(f).issues"
                 :key="'fi-' + f.product_id + '-' + ii"
                 class="fail-explain-line"
               >
