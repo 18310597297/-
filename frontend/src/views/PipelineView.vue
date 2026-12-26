@@ -504,6 +504,18 @@ const FLOW_LABELS = {
 function flowLabel(s) {
   return FLOW_LABELS[String(s || '')] || String(s || '-')
 }
+// 全域投放授权失效弹窗：后端自动关闭弹窗并按正常结束（skipped_already_present）落账，
+// 不属于失败/未完成；这里只做前端可见说明，不计入异常清单。
+function authExpiredSkipped(f) {
+  const vids = Array.isArray(f?.videos) ? f.videos : []
+  return vids.filter((v) => String(v.upload_status || '') === 'skipped_already_present'
+    && String(v.upload_message || '').includes('全域投放授权失效'))
+}
+function isAuthExpiredSkipped(v) {
+  return String(v?.upload_status || '') === 'skipped_already_present'
+    && String(v?.upload_message || '').includes('全域投放授权失效')
+}
+
 // 回传失败/异常的具体说明：优先展示后端返回的原因；原因缺失时给出可读提示
 function uploadIssueText(it) {
   const st = String(it?.status || '')
@@ -1706,6 +1718,9 @@ onBeforeUnmount(() => {
               <div class="col-upload">
                 <span class="pill" :class="flowPill(f.upload?.status)">{{ flowLabel(f.upload?.status) }}</span>
                 <div class="cell-sub" style="margin-top: 6px">已传 {{ f.upload?.uploaded || 0 }} · 跳过 {{ f.upload?.skipped || 0 }} · 待传 {{ (f.upload?.pending || 0) + (f.upload?.planned || 0) }}</div>
+                <div v-if="authExpiredSkipped(f).length" class="cell-sub" style="color: var(--accent)">
+                  已跳过 {{ authExpiredSkipped(f).length }} 条：全域投放授权已失效，相关全域投放不可用（已自动关闭弹窗，按正常结束，不计失败）
+                </div>
                 <div v-if="(f.upload?.failed || 0) + (f.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
                   失败 {{ f.upload?.failed || 0 }} · 规格不符 {{ f.upload?.rejected_spec || 0 }}
                 </div>
@@ -1879,6 +1894,9 @@ onBeforeUnmount(() => {
             <button class="btn ghost sm" @click="stepPreview(-1)">上一个</button>
             <button class="btn ghost sm" @click="stepPreview(1)">下一个</button>
           </div>
+        </div>
+        <div v-if="isAuthExpiredSkipped(previewCur)" class="small" style="padding: 0 14px 10px; color: var(--accent)">
+          {{ previewCur.upload_message || '页面提示「以下全域投放授权已失效，相关全域投放不可用」：已自动跳过该计划素材上传，按正常结束处理（不计入未完成上传，无需重试）' }}
         </div>
       </div>
     </div>
