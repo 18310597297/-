@@ -612,18 +612,28 @@ def _roster_path() -> Path:
 
 
 def _roster_account_for_date(biz_date: str) -> str:
-    """从取数落盘的 account_roster.json 回填同一业务日期任务的主账号（旧任务未落库时兜底）。"""
-    if not biz_date:
-        return ""
+    """从取数落盘的 account_roster.json 回填任务主账号（旧任务未落库时兜底）。
+
+    优先同日记录；roster 只保存最近一次取数的主账号，历史任务日期与 roster 日期不一致时
+    仍以该主账号兜底，避免旧任务结果行主账号丢失显示成空。
+    """
     raw = load_account_roster()
-    if not isinstance(raw, dict):
-        return ""
+    if isinstance(raw, dict):
+        acc = str(raw.get("account") or "").strip()
+        if acc:
+            return acc
+    # roster 缺失时退回人工分类为「巨量(qianchuan)」的账号
     try:
-        if str(raw.get("date") or "") != str(biz_date):
-            return ""
-        return str(raw.get("account") or "").strip()
+        cp = (config.DATA_DIR / "account_classes.json").resolve()
+        if cp.exists():
+            classes = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(classes, dict):
+                for name, kind in classes.items():
+                    if str(kind) == "qianchuan" and str(name or "").strip():
+                        return str(name).strip()
     except Exception:  # noqa: BLE001
-        return ""
+        pass
+    return ""
 
 
 def load_account_roster() -> Optional[dict]:
@@ -2535,6 +2545,62 @@ def _flow_status_badge(status: str) -> str:
     return "pending"
 
 
+def _merge_product_video_rows(rows: List[dict]) -> List[dict]:
+    """按 (product_id, video_id) 合并重复视频记录。
+
+    业务口径：同一商品的一组视频下载一份、多子账号复用；历史数据可能按子账号/计划重复入库
+    同一 video_id，导致前台「视频行数」大于「去重视频数 / 回传目标数」。合并时保留有本地文件
+    的记录、补齐缺失字段，并把多个子账号归属合并为商品共享（advertiser_id 置空）。
+    """
+    out: List[dict] = []
+    idx: Dict[Tuple[str, str], int] = {}
+    advs: Dict[Tuple[str, str], Set[str]] = {}
+    has_blank: Dict[Tuple[str, str], bool] = {}
+    for v in rows or []:
+        pid = str(v.get("product_id") or "")
+        vid = str(v.get("video_id") or "")
+        if not pid or not vid:
+            out.append(dict(v))
+            continue
+        key = (pid, vid)
+        adv = str(v.get("advertiser_id") or "")
+        if key not in idx:
+            idx[key] = len(out)
+            out.append(dict(v))
+            advs[key] = {adv} if adv else set()
+            has_blank[key] = not adv
+            continue
+        item = out[idx[key]]
+        if adv:
+            advs[key].add(adv)
+        else:
+            has_blank[key] = True
+        old_fp = str(item.get("file_path") or "")
+        new_fp = str(v.get("file_path") or "")
+        old_ok = bool(old_fp and os.path.exists(old_fp))
+        new_ok = bool(new_fp and os.path.exists(new_fp))
+        if new_ok and not old_ok:
+            for fld in ("file_path", "file_size", "account", "shop_id", "advertiser_name"):
+                if v.get(fld):
+                    item[fld] = v.get(fld)
+        for fld in ("author", "file_path", "file_size", "duration", "watch_cnt",
+                    "account", "shop_id", "video_ref", "advertiser_name", "video_fp"):
+            if not item.get(fld) and v.get(fld):
+                item[fld] = v.get(fld)
+    for key, i in idx.items():
+        item = out[i]
+        owners = advs.get(key) or set()
+        if has_blank.get(key) or len(owners) > 1:
+            # 多子账号都有该视频记录 / 原本就是共享视频 → 视为商品共享，归属全部有单子账号
+            item["advertiser_id"] = ""
+            item["advertiser_name"] = ""
+        elif len(owners) == 1:
+            item["advertiser_id"] = next(iter(owners))
+        else:
+            item["advertiser_id"] = ""
+    return out
+
+
 def _build_product_flows(task_id: str) -> dict:
     """任务详情「商品全流程」：每个商品ID一条，覆盖 取数→商品卡→下载→回传，并带全部视频。
 
@@ -2547,7 +2613,7 @@ def _build_product_flows(task_id: str) -> dict:
     plans = storage.list_plans(task_id)
     dl_rows = {str(d.get("product_id") or ""): d for d in storage.list_downloads(task_id)}
     card_rows = {str(c.get("product_id") or ""): c for c in storage.list_compass_cards(task_id)}
-    videos = storage.list_videos(task_id)
+    videos = _merge_product_video_rows(storage.list_videos(task_id))
     materials = storage.list_materials(task_id)
     job = _get_job(task_id) or {}
     # 主账号：优先任务落库值，其次取数任务 job，再其次同日期取数落盘的 account_roster（旧任务兜底）
@@ -3166,8 +3232,16 @@ def _build_product_flows(task_id: str) -> dict:
             dl_rec_n = max(dl_rec_n, int(fixed_dl.get("video_count") or 0),
                            int(fixed_dl.get("downloaded_videos") or 0))
             dl_rec_b = max(dl_rec_b, int(fixed_dl.get("video_bytes") or fixed_dl.get("file_size") or 0))
-        dl_show_n = max(n_vid, dl_rec_n)
-        dl_show_b = max(sum(int(v.get("file_size") or 0) for v in video_items), dl_rec_b)
+        # 明细已按 (商品, 视频) 去重：有视频明细时以去重明细为准，避免 downloads 表历史重复累计
+        # 与前台「视频数 / 回传目标数」口径不一致
+        _vid_n = len({str(v.get("video_id") or v.get("id") or "") for v in video_items})
+        if n_vid > 0:
+            dl_show_n = _vid_n or n_vid
+            _vid_b = sum(int(v.get("file_size") or 0) for v in video_items)
+            dl_show_b = _vid_b if _vid_b > 0 else dl_rec_b
+        else:
+            dl_show_n = max(n_vid, dl_rec_n)
+            dl_show_b = max(0, dl_rec_b)
         out_item = {
             "product_id": pid,
             "product_name": product_name or pid,
@@ -3186,7 +3260,8 @@ def _build_product_flows(task_id: str) -> dict:
                 "video_bytes": dl_show_b,
                 "target_videos": int(dl.get("target_videos") or (fixed_dl.get("target_videos") if fixed_dl else 0) or 0),
                 "expected_videos": int(dl.get("expected_videos") or (fixed_dl.get("expected_videos") if fixed_dl else 0) or 0),
-                "downloaded_videos": max(int(dl.get("downloaded_videos") or 0), n_vid, dl_rec_n if fixed_dl else 0),
+                "downloaded_videos": (_vid_n or n_vid) if n_vid > 0 else max(
+                    int(dl.get("downloaded_videos") or 0), n_vid, dl_rec_n if fixed_dl else 0),
                 "missing_videos": int(dl.get("missing_videos") or 0),
                 "message": str(dl.get("message") or ""),
                 "rank_category": str(
@@ -8135,10 +8210,15 @@ def _reset_downloads_for_redownload(task_id: str, redownload_pids: set,
     try:
         cnt_map: Dict[str, int] = {}
         byte_map: Dict[str, int] = {}
+        seen_vids_rd: Set[Tuple[str, str]] = set()
         for v in storage.list_videos(task_id):
             pv = str(v.get("product_id") or "")
             if not pv:
                 continue
+            vk = (pv, str(v.get("video_id") or v.get("id") or ""))
+            if vk in seen_vids_rd:
+                continue
+            seen_vids_rd.add(vk)
             cnt_map[pv] = cnt_map.get(pv, 0) + 1
             byte_map[pv] = byte_map.get(pv, 0) + int(v.get("file_size") or 0)
         for pv in sorted(redownload_pids):
@@ -9131,10 +9211,15 @@ def _repair_video_paths_locked(task_id: str) -> int:
     try:
         cnt_map: Dict[str, int] = {}
         byte_map: Dict[str, int] = {}
+        seen_vids_fix: Set[Tuple[str, str]] = set()
         for v in storage.list_videos(task_id):
             pv = str(v.get("product_id") or "")
             if not pv:
                 continue
+            vk = (pv, str(v.get("video_id") or v.get("id") or ""))
+            if vk in seen_vids_fix:
+                continue
+            seen_vids_fix.add(vk)
             cnt_map[pv] = cnt_map.get(pv, 0) + 1
             byte_map[pv] = byte_map.get(pv, 0) + int(v.get("file_size") or 0)
         for pv, cnt in cnt_map.items():
@@ -9313,10 +9398,15 @@ def _recover_local_videos_locked(task_id: Optional[str] = None) -> int:
         try:
             cnt_pid: Dict[str, int] = {}
             bytes_pid: Dict[str, int] = {}
+            seen_pvids: Set[Tuple[str, str]] = set()
             for v in storage.list_videos(tid):
                 pid_v = str(v.get("product_id") or "")
                 if not pid_v:
                     continue
+                vk = (pid_v, str(v.get("video_id") or v.get("id") or ""))
+                if vk in seen_pvids:
+                    continue
+                seen_pvids.add(vk)
                 cnt_pid[pid_v] = cnt_pid.get(pid_v, 0) + 1
                 bytes_pid[pid_v] = bytes_pid.get(pid_v, 0) + int(v.get("file_size") or 0)
             for d in storage.list_downloads(tid):

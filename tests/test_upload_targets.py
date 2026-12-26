@@ -223,6 +223,99 @@ class UpsertAndStorageTest(UploadTargetsTestBase):
         self.assertEqual((t2["total"], t2["uploaded"], t2["skipped"], t2["failed"], t2["pending"]),
                          (2, 1, 0, 0, 1))
 
+    def test_duplicate_video_rows_merged_for_consistent_counts(self) -> None:
+        """同商品视频按 (product_id, video_id) 合并：视频数/下载数/回传目标数口径一致。"""
+        import json
+        from unittest import mock
+        from app import main as main_mod
+
+        tid = "t_dup"
+        storage.create_task(tid, "2026-12-24", "mainA")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "product_name": "商品1", "advertiser_id": "A1",
+             "advertiser_name": "子账号1", "orders": 5},
+            {"product_id": "P1", "product_name": "商品1", "advertiser_id": "A2",
+             "advertiser_name": "子账号2", "orders": 3},
+        ])
+        storage.replace_plans(tid, [
+            {"advertiser_id": "A1", "advertiser_name": "子账号1", "ad_id": "ad1",
+             "product_id": "P1", "orders": 4},
+            {"advertiser_id": "A2", "advertiser_name": "子账号2", "ad_id": "ad2",
+             "product_id": "P1", "orders": 2},
+        ])
+        fp = {}
+        for vid in ("v1", "v2", "v3"):
+            fp[vid] = os.path.join(_TMP_DIR, f"dup_{vid}.mp4")
+            Path(fp[vid]).write_bytes(b"\x00" * 128)
+        # 历史重复行：同一视频被多子账号/共享重复入库（5 行仅 3 个不同视频）
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v1", "file": fp["v1"], "size": 128, "advertiser_id": "A1"},
+            {"product_id": "P1", "video_id": "v1", "file": fp["v1"], "size": 128, "advertiser_id": "A2"},
+            {"product_id": "P1", "video_id": "v2", "file": fp["v2"], "size": 128, "advertiser_id": "A1"},
+            {"product_id": "P1", "video_id": "v2", "file": fp["v2"], "size": 128},
+            {"product_id": "P1", "video_id": "v3", "file": fp["v3"], "size": 128, "advertiser_id": "A1"},
+        ])
+        # downloads 表历史重复累计写大了（5），前台应显示去重后的 3
+        storage.upsert_download(tid, "P1", status="done", download_status="complete",
+                                video_count=5, downloaded_videos=5, video_bytes=640,
+                                target_videos=5)
+        build_product_upload_targets(tid, "P1", [
+            {"video_id": "v1", "file_path": fp["v1"]},
+            {"video_id": "v2", "file_path": fp["v2"]},
+            {"video_id": "v3", "file_path": fp["v3"]},
+        ])
+        changed = []
+        for r in storage.list_upload_targets(tid, "P1"):
+            rr = dict(r)
+            if r["advertiser_id"] == "A1" and r["video_id"] in ("v1", "v3"):
+                rr["status"] = "uploaded"
+            elif r["advertiser_id"] == "A1" and r["video_id"] == "v2":
+                rr["status"] = "skipped_already_present"
+            elif r["advertiser_id"] == "A2" and r["video_id"] == "v1":
+                rr["status"] = "uploaded"
+            changed.append(rr)
+        storage.upsert_upload_targets(changed)
+
+        flows = main_mod._build_product_flows(tid)
+        prod = flows["products"][0]
+        self.assertEqual(flows["main_account"], "mainA")
+        self.assertEqual(len(prod["videos"]), 3)
+        self.assertEqual(prod["upload"]["video_total"], 3)
+        self.assertEqual(prod["download"]["video_count"], 3)
+        self.assertEqual(prod["download"]["downloaded_videos"], 3)
+        self.assertEqual(prod["download"]["video_bytes"], 384)
+        vmap = {v["video_id"]: v for v in prod["videos"]}
+        # v1 同时有 A1/A2 归属、v2 含共享行 → 合并为商品共享视频；v3 仅 A1
+        self.assertEqual(vmap["v1"]["advertiser_id"], "")
+        self.assertEqual(vmap["v2"]["advertiser_id"], "")
+        self.assertEqual(vmap["v3"]["advertiser_id"], "A1")
+        accounts = {a["advertiser_id"]: a for a in prod["accounts"]}
+        t1 = accounts["A1"]["upload_targets"]
+        self.assertEqual((t1["total"], t1["uploaded"], t1["skipped"], t1["pending"], t1["missing_videos"]),
+                         (3, 2, 1, 0, 0))
+        t2 = accounts["A2"]["upload_targets"]
+        self.assertEqual((t2["total"], t2["uploaded"], t2["pending"], t2["missing_videos"]),
+                         (3, 1, 2, 0))
+
+    def test_old_task_main_account_falls_back_to_roster_other_date(self) -> None:
+        """旧任务无 account 且 roster 日期不同，仍用 roster 主账号回填，避免行首显示为空。"""
+        import json
+        from unittest import mock
+        from app import main as main_mod
+
+        tid = "t_roster"
+        storage.create_task(tid, "2026-12-24", "")
+        roster_dir = Path(_TMP_DIR) / "roster_fallback"
+        roster_dir.mkdir(parents=True, exist_ok=True)
+        (roster_dir / "account_roster.json").write_text(
+            json.dumps({"date": "2026-12-26", "account": "shopA", "accounts": []}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(main_mod.config, "DATA_DIR", roster_dir):
+            flows = main_mod._build_product_flows(tid)
+        self.assertEqual(flows["main_account"], "shopA")
+        self.assertEqual(storage.get_task(tid)["account"], "shopA")
+
     def _row(self, **kw) -> dict:
         base = {
             "task_id": "t1", "product_id": "P1", "advertiser_id": "A1",

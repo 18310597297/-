@@ -273,11 +273,13 @@ async function syncPipelineFromBackend() {
       pipeline.awaitUpload = !!snap.awaitUpload
       pipeline.steps = { fetch: 'idle', download: 'idle', upload: 'idle', ...(snap.steps || {}) }
       restoringPipeline = false
+      syncPipelineWithLiveState()
       return
     }
   }
   derivePipelineFromTask()
   persistPipeline()
+  syncPipelineWithLiveState()
 }
 
 // ③ 结果概览
@@ -506,37 +508,52 @@ const canUploadAgain = computed(() => !!pipeline.taskId
 
 const pendingShops = computed(() => pending.value?.shops || [])
 const stat = computed(() => {
-  const vs = flows.value.flatMap((f) => (Array.isArray(f.videos) ? f.videos : []))
+  // 已下载 / 已回传 / 需要处理统一按 (商品ID, 视频ID) 去重：
+  // 同一商品视频被多个子账号/多计划复用只算一次，避免历史重复视频记录把已回传算超过去重视频数。
+  const byVideo = new Map()
+  for (const f of flows.value) {
+    for (const v of (Array.isArray(f.videos) ? f.videos : [])) {
+      const key = `${f.product_id || ''}||${v.video_id || v.id || ''}`
+      if (!byVideo.has(key)) byVideo.set(key, [])
+      byVideo.get(key).push(v)
+    }
+  }
+  const rankOf = (st) => {
+    const s = String(st || '')
+    if (s === 'rejected_spec') return 5
+    if (s === 'failed') return 4
+    if (s === 'pending' || s === 'planned' || s === '') return 3
+    if (s === 'ignored') return 2
+    return 1
+  }
+  const settledStatuses = ['uploaded', 'verified', 'skipped_already_present', 'skipped']
   let uploaded = 0
   let rejected = 0
   let failed = 0
   let selfHeal = 0
   let frozen = 0
-  for (const v of vs) {
-    const st = String(v.upload_status || '')
-    // 「已回传」口径与卡片说明一致：已写入（uploaded/verified）或计划里已存在跳过
-    if (st === 'uploaded' || st === 'verified'
-      || st === 'skipped_already_present' || st === 'skipped') uploaded += 1
+  for (const list of byVideo.values()) {
+    let worst = list[0]
+    let worstRank = rankOf(worst.upload_status)
+    for (const v of list.slice(1)) {
+      const rk = rankOf(v.upload_status)
+      if (rk > worstRank) { worst = v; worstRank = rk }
+    }
+    const st = String(worst.upload_status || '')
+    // 「已回传」口径：已写入（uploaded/verified）或计划里已存在/已暂停跳过
+    if (settledStatuses.includes(st)) uploaded += 1
     else if (st === 'rejected_spec') {
       rejected += 1
-      if (v.issue_frozen || ['C', 'D'].includes(String(v.issue_type || ''))) frozen += 1
+      if (worst.issue_frozen || ['C', 'D'].includes(String(worst.issue_type || ''))) frozen += 1
       else selfHeal += 1
     } else if (st === 'failed') {
       failed += 1
-      if (v.issue_frozen || ['C', 'D'].includes(String(v.issue_type || ''))) frozen += 1
+      if (worst.issue_frozen || ['C', 'D'].includes(String(worst.issue_type || ''))) frozen += 1
       else selfHeal += 1
     }
   }
-  // 总视频量按 (商品ID, 视频ID) 去重：同一商品视频被多个子账号复用只算一次
-  const uniqueVideos = new Set()
-  for (const f of flows.value) {
-    for (const v of (Array.isArray(f.videos) ? f.videos : [])) {
-      uniqueVideos.add(`${f.product_id || ''}||${v.video_id || v.id || ''}`)
-    }
-  }
-  const downloaded = uniqueVideos.size
+  const downloaded = byVideo.size
     || flows.value.reduce((s, f) => s + (Number(f.download?.video_count) || 0), 0)
-    || vs.length
   const productCount = flows.value.length || new Set((detail.value?.products || []).map((p) => p.product_id).filter(Boolean)).size
   return {
     products: productCount,
@@ -550,6 +567,71 @@ const stat = computed(() => {
     pending: Number(pending.value?.pending_video_count) || 0,
   }
 })
+
+// 顶部提示与实时统计保持同一口径：避免历史快照里「仍有 N 条需要处理」长期残留，
+// 而统计卡/列表已是最新状态（前后文不一致）。
+const INCOMPLETE_MSG_PREFIXES = ['回传未全部完成', '补跑回传结束', '逐商品自动回传已结束但未全部完成']
+function isIncompleteMessage(text) {
+  const s = String(text || '')
+  if (!s) return false
+  if (s.includes('仍有') && (s.includes('条需要处理') || s.includes('条待回传') || s.includes('条未完成'))) return true
+  return INCOMPLETE_MSG_PREFIXES.some((p) => s.startsWith(p))
+}
+function incompleteParts() {
+  const p = Number(stat.value.pending) || 0
+  const f = Number(stat.value.failed) || 0
+  const r = Number(stat.value.rejected) || 0
+  const issues = f + r
+  const parts = []
+  if (f > 0) parts.push(`失败 ${f}`)
+  if (r > 0) parts.push(`规格不符 ${r}`)
+  if (issues > 0) parts.push(`可自愈 ${stat.value.selfHeal}`, `待人工冻结 ${stat.value.frozen}`)
+  const detail = parts.length ? `（${parts.join('，')}）` : ''
+  const missingFiles = flows.value.reduce((n, f0) => n + (Array.isArray(f0.videos)
+    ? f0.videos.filter((v) => !v.file_exists
+      && !['uploaded', 'verified', 'skipped_already_present'].includes(String(v.upload_status || ''))).length
+    : 0), 0)
+  const missingTip = missingFiles > 0
+    ? `；其中 ${missingFiles} 条本地视频文件缺失，请点「补跑下载」重新下载后再回传`
+    : ''
+  return { p, issues, detail, missingTip }
+}
+function buildIncompleteMessage(prefix = '回传未全部完成', fallbackCount = 0) {
+  const { p, issues, detail, missingTip } = incompleteParts()
+  let head = ''
+  if (p > 0 && issues > 0) head = `仍有 ${p} 条待回传，${issues} 条需要处理${detail}`
+  else if (p > 0) head = `仍有 ${p} 条待回传`
+  else if (issues > 0) head = `待回传已清空，仍有 ${issues} 条需要处理${detail}`
+  else head = `仍有 ${fallbackCount || (p + issues)} 条未完成`
+  return `${prefix}：${head}${missingTip}；可点「一键补跑」自动处理（自愈重试/复查计划/归档不可用计划/缺视频补下后回传）`
+}
+function completionMessage() {
+  const d = Number(stat.value.downloaded) || 0
+  const u = Number(stat.value.uploaded) || 0
+  return d > 0 ? `全部流程完成：已下载 ${d} 个视频，已回传 ${u} 个视频` : '全部流程完成'
+}
+const liveIssueCount = computed(() => (Number(stat.value.pending) || 0)
+  + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0))
+const pipelineBannerMessage = computed(() => {
+  const m = String(pipeline.message || '')
+  if (pipeline.running || !isIncompleteMessage(m)) return m
+  if (liveIssueCount.value <= 0) return completionMessage()
+  const prefix = m.includes('：') ? m.slice(0, m.indexOf('：')) : '回传未全部完成'
+  return buildIncompleteMessage(prefix, liveIssueCount.value)
+})
+function syncPipelineWithLiveState() {
+  if (pipeline.running) return
+  const m = String(pipeline.message || '')
+  if (!isIncompleteMessage(m)) return
+  if (liveIssueCount.value > 0) return
+  restoringPipeline = true
+  pipeline.steps = { ...pipeline.steps, upload: 'done' }
+  pipeline.stage = 'done'
+  pipeline.awaitUpload = false
+  pipeline.message = completionMessage()
+  restoringPipeline = false
+  persistPipeline()
+}
 
 // 异常明细/聚合清单已整合进后端「一键补跑」自动处理，前端不再逐条展示和分步操作。
 // 每个商品行内仍展示单条视频的回传失败原因（uploadIssueText）。
@@ -753,6 +835,8 @@ async function refreshResult(quiet = false) {
   } finally {
     if (!quiet) resultBusy.value = false
   }
+  // 数据刷新后若已无待回传/需要处理项，及时清掉历史残留的「仍有 N 条」提示
+  syncPipelineWithLiveState()
   return ok
 }
 
@@ -1044,6 +1128,7 @@ async function runPipeline(mode = 'normal') {
     markRunningFailed()
   } finally {
     pipeline.running = false
+    syncPipelineWithLiveState()
   }
 }
 
@@ -1103,31 +1188,19 @@ async function drainUploadQueue() {
 
 // 回传结束后仍有未完成项时的统一提示（不把待回传误报成完成）
 function markUploadIncomplete(pendingCount, prefix = '回传未全部完成') {
+  if (liveIssueCount.value <= 0) {
+    // 刷新后已无待处理项：不再残留「仍有 N 条」的过期提示
+    pipeline.steps.upload = 'done'
+    pipeline.stage = 'done'
+    pipeline.awaitUpload = false
+    pipeline.message = completionMessage()
+    msg.value = pipeline.message
+    return pipeline.message
+  }
   pipeline.steps.upload = 'idle'
   pipeline.stage = 'confirm'
   pipeline.awaitUpload = true
-  const p = Number(stat.value.pending) || 0
-  const f = Number(stat.value.failed) || 0
-  const r = Number(stat.value.rejected) || 0
-  const issues = f + r
-  const parts = []
-  if (f > 0) parts.push(`失败 ${f}`)
-  if (r > 0) parts.push(`规格不符 ${r}`)
-  if (issues > 0) parts.push(`可自愈 ${stat.value.selfHeal}`, `待人工冻结 ${stat.value.frozen}`)
-  const detail = parts.length ? `（${parts.join('，')}）` : ''
-  const missingFiles = flows.value.reduce((n, f0) => n + (Array.isArray(f0.videos)
-    ? f0.videos.filter((v) => !v.file_exists
-      && !['uploaded', 'verified', 'skipped_already_present'].includes(String(v.upload_status || ''))).length
-    : 0), 0)
-  const missingTip = missingFiles > 0
-    ? `；其中 ${missingFiles} 条本地视频文件缺失，请点「补跑下载」重新下载后再回传`
-    : ''
-  let head = ''
-  if (p > 0 && issues > 0) head = `仍有 ${p} 条待回传，${issues} 条需要处理${detail}`
-  else if (p > 0) head = `仍有 ${p} 条待回传`
-  else if (issues > 0) head = `待回传已清空，仍有 ${issues} 条需要处理${detail}`
-  else head = `仍有 ${pendingCount} 条未完成`
-  pipeline.message = `${prefix}：${head}${missingTip}；可点「一键补跑」自动处理（自愈重试/复查计划/归档不可用计划/缺视频补下后回传）`
+  pipeline.message = buildIncompleteMessage(prefix, pendingCount)
   msg.value = pipeline.message
   return pipeline.message
 }
@@ -1196,6 +1269,15 @@ async function rerunIssues() {
       || recovered > 0 || stat.value.pending > 0
     if (!hasRetryWork) {
       msg.value = summary || (dismissed > 0 ? `已自动归档不可用计划 ${dismissed} 项，无需补跑` : '没有需要补跑的异常项')
+      if (liveIssueCount.value <= 0) {
+        pipeline.steps = { ...pipeline.steps, upload: 'done' }
+        pipeline.stage = 'done'
+        pipeline.awaitUpload = false
+        pipeline.message = msg.value
+      } else {
+        pipeline.message = msg.value
+      }
+      persistPipeline()
       return
     }
     if (r.redownload_required) {
@@ -1440,7 +1522,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="row between">
-            <span class="small">{{ pipeline.message || '准备中…' }}</span>
+            <span class="small">{{ pipelineBannerMessage || '准备中…' }}</span>
             <span v-if="pipeline.running" class="pill info"><span class="spinner"></span>执行中</span>
           </div>
           <div v-if="pipeline.running && taskProgress > 0" class="progress"><div :style="{ width: taskProgress + '%' }"></div></div>
@@ -1497,7 +1579,7 @@ onBeforeUnmount(() => {
             <div class="simple-stat">
               <div class="simple-stat-label">已回传（视频）</div>
               <div class="simple-stat-value">{{ stat.uploaded }}</div>
-              <div class="simple-stat-hint">视频级已传或已跳过</div>
+              <div class="simple-stat-hint">按商品×视频去重，已传或已跳过</div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.pending > 0 }">
               <div class="simple-stat-label">待回传</div>
@@ -1567,12 +1649,20 @@ onBeforeUnmount(() => {
               <div class="col-upload">
                 <span class="pill" :class="row.upload?.final?.cls || flowPill(row.upload?.status)">{{ row.upload?.final?.label || flowLabel(row.upload?.status) }}</span>
                 <div class="cell-sub" style="margin-top: 6px">
-                  已传 {{ row.upload?.uploaded || 0 }} / 应传 {{ row.upload?.target_total || row.upload?.video_total || 0 }} 条
+                  已传 {{ row.upload?.uploaded || 0 }} / 应传 {{ row.upload?.target_total || row.upload?.video_total || 0 }} 条目标
                   · 跳过 {{ row.upload?.skipped || 0 }}
                   · 失败 {{ (row.upload?.failed || 0) + (row.upload?.rejected_spec || 0) }}
                   · 待传 {{ (row.upload?.pending || 0) + (row.upload?.planned || 0) }}
                 </div>
-                <div class="cell-sub faint">该子账号共 {{ row.videos.length }} 个视频（同商品多子账号复用同一组视频）</div>
+                <div class="cell-sub faint">
+                  {{ row.account ? '该子账号' : '本商品' }}共 {{ row.videos.length }} 个视频（同商品多子账号复用同一组视频）
+                </div>
+                <div
+                  v-if="(row.upload?.target_total || 0) > row.videos.length && (row.fetch?.with_orders_plan_count || 0) > 1"
+                  class="cell-sub faint"
+                >
+                  {{ row.fetch?.with_orders_plan_count || 0 }} 个有单计划 × 视频 = {{ row.upload.target_total }} 条目标（同视频多计划分别回传）
+                </div>
                 <div v-if="row.upload?.missing_videos > 0" class="cell-sub" style="color: var(--red)">
                   有 {{ row.upload.missing_videos }} 个视频未生成回传目标，请点「一键补跑」或「补跑回传」补齐
                 </div>
