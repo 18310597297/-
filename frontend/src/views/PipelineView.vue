@@ -823,12 +823,38 @@ function isAuthExpiredSkipped(v) {
 function isPlanSkipped(v) {
   const msg = String(v?.upload_message || '')
   return ['skipped_already_present', 'skipped'].includes(String(v?.upload_status || ''))
-    && (msg.includes('已停止全域投放') || msg.includes('已暂停/已删除')
+    && !isAuthExpiredSkipped(v)
+    && (msg.includes('已停止全域投放') || msg.includes('已暂停') || msg.includes('已删除')
       || (msg.includes('计划') && msg.includes('已跳过')))
 }
 function planSkipped(f) {
   const vids = Array.isArray(f?.videos) ? f.videos : []
   return vids.filter(isPlanSkipped)
+}
+function isSkippedVideo(v) {
+  return ['skipped_already_present', 'skipped'].includes(String(v?.upload_status || ''))
+}
+function rowSkipped(f) {
+  const vids = Array.isArray(f?.videos) ? f.videos : []
+  return vids.filter(isSkippedVideo)
+}
+function skipReasonTitle(msg) {
+  const m = String(msg || '')
+  if (m.includes('全域投放授权已失效')) return '全域投放授权已失效'
+  if (m.includes('已暂停/已删除')) return '计划已暂停/已删除'
+  if (m.includes('已停止全域投放')) return '计划已停止全域投放'
+  if (m.includes('已暂停')) return '计划已暂停'
+  if (m.includes('已删除')) return '计划已删除'
+  const clean = m.replace(/^计划\s*\d+\s*/, '').replace(/[，,]?\s*已跳过.*$/, '').trim()
+  return clean || '计划不可用'
+}
+function skipReasonText(list) {
+  const counts = new Map()
+  for (const v of list || []) {
+    const k = skipReasonTitle(v?.upload_message)
+    counts.set(k, (counts.get(k) || 0) + 1)
+  }
+  return [...counts.entries()].map(([k, n]) => `${k} ${n} 条`).join('、')
 }
 
 // 回传失败/异常的具体说明：优先展示后端返回的原因；原因缺失时给出可读提示
@@ -1855,11 +1881,13 @@ onBeforeUnmount(() => {
                 <div v-if="row.upload?.missing_videos > 0" class="cell-sub" style="color: var(--red)">
                   有 {{ row.upload.missing_videos }} 个视频未生成回传目标，请点「一键补跑」或「补跑回传」补齐
                 </div>
-                <div v-if="authExpiredSkipped(row).length" class="cell-sub" style="color: var(--accent)">
-                  已跳过 {{ authExpiredSkipped(row).length }} 条：全域投放授权已失效，相关全域投放不可用（已自动关闭弹窗，按正常结束，不计失败）
-                </div>
-                <div v-if="planSkipped(row).length" class="cell-sub" style="color: var(--accent)">
-                  已跳过 {{ planSkipped(row).length }} 条：计划已暂停/已删除/已停止全域投放（按正常结束，不计失败）
+                <div
+                  v-if="rowSkipped(row).length"
+                  class="cell-sub"
+                  style="color: var(--accent)"
+                  :title="rowSkipped(row).map((v) => v.upload_message).filter(Boolean).join('\\n')"
+                >
+                  已跳过 {{ rowSkipped(row).length }} 条：{{ skipReasonText(rowSkipped(row)) }}（按正常结束，不计失败）
                 </div>
                 <div v-if="(row.upload?.failed || 0) + (row.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
                   失败 {{ row.upload?.failed || 0 }} · 规格不符 {{ row.upload?.rejected_spec || 0 }}

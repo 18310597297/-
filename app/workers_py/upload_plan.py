@@ -1722,8 +1722,10 @@ def _plan_skip_kind(row_text: str) -> str:
     t = str(row_text or "")
     if not t:
         return ""
-    if "已暂停" in t or "已删除" in t:
-        return "已暂停/已删除"
+    if "已删除" in t:
+        return "已删除"
+    if "已暂停" in t:
+        return "已暂停"
     if "停止全域投放" in t and not any(
             k in t for k in ("投放中", "推广中", "进行中", "生效中")):
         return "已停止全域投放"

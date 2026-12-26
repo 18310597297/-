@@ -263,8 +263,8 @@ class RecheckAndDismissTest(ClosureTestBase):
             self.assertEqual(s["skipped"], 1)
 
     def test_plan_skip_kind_detects_stopped_label(self) -> None:
-        self.assertEqual(upload_plan._plan_skip_kind("计划已暂停 188"), "已暂停/已删除")
-        self.assertEqual(upload_plan._plan_skip_kind("计划已删除 188"), "已暂停/已删除")
+        self.assertEqual(upload_plan._plan_skip_kind("计划已暂停 188"), "已暂停")
+        self.assertEqual(upload_plan._plan_skip_kind("计划已删除 188"), "已删除")
         # 已停止全域投放标签（无投放中）：跳过
         self.assertEqual(upload_plan._plan_skip_kind("188 停止全域投放 查看素材"),
                          "已停止全域投放")
