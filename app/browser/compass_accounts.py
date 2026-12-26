@@ -236,9 +236,18 @@ def build_profile_views(profile_rows: Optional[List[dict]] = None,
         q = q or {}
         # 最近一次观测时间/来源
         last_at = q.get("preview_observed_at")
-        source = _quota_source(q.get("preview_note", "")) if last_at is not None else ""
-        # 9999 等平台占位/哨兵值不是真实余量（旧台账也可能已写入），一律按未知处理
-        remaining = sanitize_preview_remaining(q.get("preview_remaining"))
+        note_raw = str(q.get("preview_note") or "")
+        source = _quota_source(note_raw) if last_at is not None else ""
+        # 页面直接读到的余量：页面显示多少就是多少（不设 9999 上限）；接口/历史台账的
+        # 9999 等占位值仍按未知处理，避免接口字段含义不明污染额度池。
+        if "source=page" in note_raw.lower() or "页面" in note_raw:
+            try:
+                raw_rem = int(q.get("preview_remaining"))
+            except (TypeError, ValueError):
+                raw_rem = None
+            remaining = raw_rem if (raw_rem is not None and raw_rem >= 0) else None
+        else:
+            remaining = sanitize_preview_remaining(q.get("preview_remaining"))
 
         block = ""
         switchable = True
@@ -364,7 +373,7 @@ def sanitize_preview_remaining(value) -> Optional[int]:
 
 
 def parse_preview_remaining(text: str) -> Optional[int]:
-    """从页面文本解析「今日剩余可预览视频数量」；解析失败/占位值返回 None（未知）。"""
+    """从页面文本解析「今日剩余可预览视频数量」：页面实际显示多少就返回多少，解析不到返回 None。"""
     if not text:
         return None
     # 全角数字 → 半角
@@ -372,11 +381,10 @@ def parse_preview_remaining(text: str) -> Optional[int]:
     for pat in _PREVIEW_PATTERNS:
         m = pat.search(norm)
         if m:
-            v = sanitize_preview_remaining(m.group(1))
-            if v is not None:
-                return v
-            # 命中了但值异常（如 9999 占位）：继续尝试其它文案模式，仍无则按未知
-            continue
+            try:
+                return int(m.group(1))
+            except (TypeError, ValueError):
+                return None
     return None
 
 

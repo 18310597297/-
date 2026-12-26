@@ -1664,8 +1664,11 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
         if not key:
             key = compass_identity.identity_key(account) or ("profile:" + str(account))
         if remaining is not None:
+            # 记录真实来源：页面读到的值标 source=page（页面显示多少就记多少），
+            # 接口回退读取的标 source=api，避免来源列全部落成 ledger。
+            note_src = "page" if source == "page" else "api"
             storage.record_quota(key, int(remaining), kind="preview",
-                                 note=f"live refresh account={account}")
+                                 note=f"live refresh source={note_src} account={account}")
         observed_at = int(time.time())
         msg = "" if remaining is not None else (
             "罗盘页面已不展示额度；该账号今日尚无已缓存视频 ref，无法零消耗读取实时额度"

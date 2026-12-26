@@ -1985,17 +1985,22 @@ def upload_targets_summary(task_id: str, product_id: str | None = None) -> dict:
 _QUOTA_SENTINEL_MIN = 9999
 
 
-def _quota_value_valid(remaining) -> bool:
+def _quota_value_valid(remaining, allow_high: bool = False) -> bool:
     try:
         v = int(remaining)
     except (TypeError, ValueError):
         return False
-    return 0 <= v < _QUOTA_SENTINEL_MIN
+    if v < 0:
+        return False
+    # 页面直接读到的数字不设上限；接口/历史占位 9999 仍按异常值过滤
+    return allow_high or v < _QUOTA_SENTINEL_MIN
 
 
 def record_quota(login_name: str, remaining: int, kind: str = "preview", note: str = "") -> None:
-    # 9999 等占位值直接丢弃，避免额度池被写成 9999 并干扰自动切换/展示
-    if not _quota_value_valid(remaining):
+    note_s = str(note or "")
+    allow_high = ("source=page" in note_s.lower()) or ("页面" in note_s)
+    # 仅允许页面实测大数字入库；接口/历史占位 9999 等异常值丢弃，避免污染额度池
+    if not _quota_value_valid(remaining, allow_high=allow_high):
         return
     with conn() as c:
         c.execute(
@@ -2004,11 +2009,17 @@ def record_quota(login_name: str, remaining: int, kind: str = "preview", note: s
         )
 
 
+_QUOTA_VALID_SQL = (
+    "remaining>=0 AND (remaining<? OR lower(COALESCE(note,'')) LIKE '%source=page%' "
+    "OR COALESCE(note,'') LIKE '%页面%')"
+)
+
+
 def latest_quota(login_name: str, kind: str = "preview") -> int | None:
     with conn() as c:
         row = c.execute(
-            "SELECT remaining FROM quota_ledger WHERE login_name=? AND kind=? "
-            "AND remaining>=0 AND remaining<? ORDER BY observed_at DESC LIMIT 1",
+            f"SELECT remaining FROM quota_ledger WHERE login_name=? AND kind=? "
+            f"AND {_QUOTA_VALID_SQL} ORDER BY observed_at DESC LIMIT 1",
             (login_name, kind, _QUOTA_SENTINEL_MIN),
         ).fetchone()
         return row["remaining"] if row else None
@@ -2017,8 +2028,8 @@ def latest_quota(login_name: str, kind: str = "preview") -> int | None:
 def quota_history(login_name: str, kind: str = "preview", limit: int = 20) -> list[dict]:
     with conn() as c:
         rows = c.execute(
-            "SELECT * FROM quota_ledger WHERE login_name=? AND kind=? "
-            "AND remaining>=0 AND remaining<? ORDER BY observed_at DESC LIMIT ?",
+            f"SELECT * FROM quota_ledger WHERE login_name=? AND kind=? "
+            f"AND {_QUOTA_VALID_SQL} ORDER BY observed_at DESC LIMIT ?",
             (login_name, kind, _QUOTA_SENTINEL_MIN, limit),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -2028,9 +2039,9 @@ def latest_quota_meta(login_name: str, kind: str = "preview") -> dict | None:
     """最近一条有效额度记录（含 remaining/observed_at/note）；无记录返回 None。"""
     with conn() as c:
         row = c.execute(
-            "SELECT remaining, observed_at, note FROM quota_ledger "
-            "WHERE login_name=? AND kind=? AND remaining>=0 AND remaining<? "
-            "ORDER BY observed_at DESC LIMIT 1",
+            f"SELECT remaining, observed_at, note FROM quota_ledger "
+            f"WHERE login_name=? AND kind=? AND {_QUOTA_VALID_SQL} "
+            f"ORDER BY observed_at DESC LIMIT 1",
             (login_name, kind, _QUOTA_SENTINEL_MIN),
         ).fetchone()
         return dict(row) if row else None
@@ -2050,7 +2061,7 @@ def latest_quota_many(keys: Iterable[str], kind: str = "preview") -> dict[str, d
         placeholders = ",".join("?" for _ in wanted)
         rows = c.execute(
             f"SELECT login_name, remaining, observed_at, note FROM quota_ledger "
-            f"WHERE kind=? AND remaining>=0 AND remaining<? AND login_name IN ({placeholders}) "
+            f"WHERE kind=? AND {_QUOTA_VALID_SQL} AND login_name IN ({placeholders}) "
             f"ORDER BY observed_at ASC",
             (kind, _QUOTA_SENTINEL_MIN, *wanted),
         ).fetchall()

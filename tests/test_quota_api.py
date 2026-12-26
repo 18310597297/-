@@ -87,9 +87,12 @@ class QuotaSentinelAndSourceTest(unittest.TestCase):
         self.assertIsNone(sanitize_preview_remaining(True))
         self.assertIsNone(sanitize_preview_remaining("abc"))
 
-    def test_parse_page_rejects_9999(self) -> None:
-        self.assertIsNone(parse_preview_remaining("今日剩余可预览视频数量：9999"))
+    def test_parse_page_returns_actual_number(self) -> None:
+        # 页面解析不设阈值：页面显示多少就返回多少，拿不到才是 None
+        self.assertEqual(parse_preview_remaining("今日剩余可预览视频数量：9999"), 9999)
         self.assertEqual(parse_preview_remaining("今日剩余可预览视频数量：198"), 198)
+        self.assertIsNone(parse_preview_remaining("页面没有额度文案"))
+        self.assertIsNone(parse_preview_remaining(""))
 
     def test_quota_api_ignores_sentinel_and_generic_quota_keys(self) -> None:
         class _S:
@@ -131,6 +134,17 @@ class QuotaSentinelAndSourceTest(unittest.TestCase):
             profile_rows=[{"name": "p1"}], identities=ids, quota_by_key=qmap)
         self.assertIsNone(views[0].preview_remaining)
         self.assertTrue(views[0].switchable)
+
+    def test_profile_view_keeps_page_value_as_is(self) -> None:
+        # 页面直接读到的数值不设阈值：页面显示 9999 就展示 9999
+        ids = {"p1": {"ok": True, "shop_id": "1001", "shop_name": "店铺"}}
+        qmap = {"profile:p1": {"preview_remaining": 9999,
+                               "preview_observed_at": 1798203506,
+                               "preview_note": "source=page trigger=scan profile=p1"}}
+        views = build_profile_views(
+            profile_rows=[{"name": "p1"}], identities=ids, quota_by_key=qmap)
+        self.assertEqual(views[0].preview_remaining, 9999)
+        self.assertEqual(views[0].quota_source, "page")
 
 
 if __name__ == "__main__":
