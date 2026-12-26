@@ -155,7 +155,20 @@ def _qianchuan_cached(account: str) -> dict:
         import json
         j = json.loads(p.read_text(encoding="utf-8"))
         qc = j.get("qianchuan") or {}
+        orgs = []
+        for o in (qc.get("orgs") or []):
+            if not isinstance(o, dict):
+                continue
+            rid = str(o.get("ebpid") or o.get("rootId") or "").strip()
+            if not rid:
+                continue
+            orgs.append({"ebpid": rid,
+                         "org_name": str(o.get("org_name") or o.get("rootName") or ""),
+                         "role": str(o.get("role") or o.get("roleName") or "")})
         return {"ok": bool(qc.get("ok")), "user": str(qc.get("user") or ""),
+                "orgs": orgs,
+                "ebpid": str(qc.get("ebpid") or ""),
+                "org_name": str(qc.get("org_name") or (orgs[0]["org_name"] if orgs else "")),
                 "checked_at": str(j.get("checkedAt") or "")}
     except Exception:
         return {}
@@ -939,6 +952,28 @@ def api_accounts():
         from .browser.session_factory import get_login_state
     except Exception:  # noqa: BLE001
         get_login_state = None  # type: ignore[assignment]
+    # 主体账号（组织）兜底来源：最近一次 profile 扫描结果（登录检测缓存没写主体时补全）
+    scan_orgs: Dict[str, List[dict]] = {}
+    try:
+        from . import profile_scan
+        rep = profile_scan.load_report() or {}
+        for r in (rep.get("profiles") or []):
+            pn = str(r.get("profile") or "")
+            if not pn:
+                continue
+            orgs = []
+            for o in (r.get("orgs") or []):
+                if not isinstance(o, dict):
+                    continue
+                rid = str(o.get("rootId") or o.get("ebpid") or "").strip()
+                if rid:
+                    orgs.append({"ebpid": rid,
+                                 "org_name": str(o.get("rootName") or o.get("org_name") or ""),
+                                 "role": str(o.get("roleName") or o.get("role") or "")})
+            if orgs:
+                scan_orgs[pn] = orgs
+    except Exception:  # noqa: BLE001
+        scan_orgs = {}
     for a in acc:
         name = str(a.get("account") or "")
         v = views.get(name)
@@ -966,22 +1001,41 @@ def api_accounts():
                     a["compass_logged_in"] = True
             except Exception:  # noqa: BLE001
                 pass
+        qc_orgs = list(qc.get("orgs") or [])
+        if not qc_orgs and scan_orgs.get(name):
+            qc_orgs = scan_orgs[name]
+        qc_org_name = str(qc.get("org_name") or "")
+        qc_ebpid = str(qc.get("ebpid") or "")
+        if qc_orgs and not qc_org_name:
+            qc_org_name = str(qc_orgs[0].get("org_name") or "")
+        if qc_orgs and not qc_ebpid:
+            qc_ebpid = str(qc_orgs[0].get("ebpid") or "")
         a["qianchuan_logged_in"] = qc_ok
         a["qianchuan_user"] = qc_user
         a["qianchuan_checked_at"] = qc_checked
+        a["qianchuan_orgs"] = qc_orgs
+        a["qianchuan_org_name"] = qc_org_name
+        a["qianchuan_ebpid"] = qc_ebpid
+        # 主体账号展示文本：千川同名用户可能对应不同主体，必须把主体一并识别展示
+        org_txt = "、".join(
+            str(o.get("org_name") or o.get("ebpid") or "")
+            for o in qc_orgs if (o.get("org_name") or o.get("ebpid"))
+        )
+        org_part = f"（主体 {org_txt}）" if org_txt else ""
         # 智能识别（只作为建议，不自动生效）：严格按真实登录态判断，不使用 has_login 猜测
         qc_on = bool(a["qianchuan_logged_in"])
         cp_on = bool(a.get("compass_logged_in"))
         if qc_on and cp_on:
             auto_kind, auto_label = "both", "千川+罗盘"
             suggest_cls, suggest_label = "qianchuan", "巨量"
-            suggest_reason = (f"千川用户 {a.get('qianchuan_user') or '-'}；"
+            suggest_reason = (f"千川用户 {a.get('qianchuan_user') or '-'}{org_part}；"
                               f"罗盘店铺 {a.get('shop_name') or a.get('shop_id') or '-'}；"
                               "同时登录，建议优先设为巨量")
         elif qc_on:
             auto_kind, auto_label = "qianchuan", "巨量"
             suggest_cls, suggest_label = "qianchuan", "巨量"
-            suggest_reason = f"检测到千川用户 {a.get('qianchuan_user') or '-'}，建议设为巨量"
+            suggest_reason = (f"检测到千川用户 {a.get('qianchuan_user') or '-'}{org_part}，"
+                              "建议设为巨量")
         elif cp_on:
             auto_kind, auto_label = "compass", "罗盘"
             suggest_cls, suggest_label = "compass", "罗盘"
@@ -1609,11 +1663,12 @@ def api_login_check(account: Optional[str] = None):
         # API 校验失败但 cookie 明确检测到登录时兜底（避免接口/页面改版导致误报未登录）
         qc = detail.get("qianchuan") or {}
         if not qc.get("ok") and bool(probe.get("qianchuan")):
-            detail["qianchuan"] = {"ok": True, "user": str(qc.get("user") or ""),
+            detail["qianchuan"] = {**qc, "ok": True,
+                                   "user": str(qc.get("user") or ""),
                                    "source": "cookie"}
         cp = detail.get("compass") or {}
         if not cp.get("ok") and bool(probe.get("compass")):
-            detail["compass"] = {"ok": True, "source": "cookie"}
+            detail["compass"] = {**cp, "ok": True, "source": "cookie"}
         # 动态识别罗盘登录主体（店铺），供额度归属与下载使用
         try:
             from .browser.compass_identity import resolve_compass_identity, save_identity
@@ -1719,17 +1774,29 @@ def api_env_verify(account: Optional[str] = None):
             detail = {"error": str(e)[:200]}
         qc = (detail.get("qianchuan") or {})
         cp = (detail.get("compass") or {})
+        _orgs = []
+        for o in (qc.get("orgs") or []):
+            if not isinstance(o, dict):
+                continue
+            rid = str(o.get("ebpid") or o.get("rootId") or "").strip()
+            if rid:
+                _orgs.append({"ebpid": rid,
+                              "org_name": str(o.get("org_name") or o.get("rootName") or ""),
+                              "role": str(o.get("role") or o.get("roleName") or "")})
         qianchuan = {
             "ok": bool(qc.get("ok") or probe.get("qianchuan")),
             "user": str(qc.get("user") or ""),
             "source": ("api" if qc.get("ok")
                        else ("cookie" if probe.get("qianchuan") else "")),
+            "orgs": _orgs,
+            "ebpid": str(qc.get("ebpid") or ebpid or ""),
+            "org_name": str(qc.get("org_name") or (_orgs[0]["org_name"] if _orgs else "")),
         }
         compass["ok"] = bool(cp.get("ok") or probe.get("compass"))
         # 合并兜底后的真实结论回写缓存文件，保证账号卡片与实际检测一致
         try:
-            detail["qianchuan"] = {"ok": bool(qianchuan["ok"]), "user": qianchuan["user"]}
-            detail["compass"] = {"ok": bool(compass["ok"])}
+            detail["qianchuan"] = {**qc, **qianchuan}
+            detail["compass"] = {**cp, "ok": bool(compass["ok"])}
             Path(out_json).write_text(json.dumps(detail, ensure_ascii=False), encoding="utf-8")
         except Exception:  # noqa: BLE001
             pass
@@ -1762,6 +1829,31 @@ def api_env_verify(account: Optional[str] = None):
             except Exception:  # noqa: BLE001
                 pass
 
+    # 千川主体账号自动识别：登录后必须同时读到主体（组织）；若当前所选 profile 未登录千川，
+    # 自动从最近登录检测缓存里找出其它已登录千川的 profile，给出明确提示（不静默误用）。
+    qianchuan_candidates: List[dict] = []
+    if not (qianchuan.get("ok") and qianchuan.get("orgs")):
+        try:
+            for r in rows:
+                nm = str(r.get("name") or "")
+                if not nm or nm == chosen:
+                    continue
+                qc2 = _qianchuan_cached(nm)
+                if not qc2.get("ok"):
+                    continue
+                orgs2 = qc2.get("orgs") or []
+                qianchuan_candidates.append({
+                    "profile": nm,
+                    "user": str(qc2.get("user") or ""),
+                    "orgs": orgs2,
+                    "org_name": str(qc2.get("org_name") or
+                                    (orgs2[0].get("org_name") if orgs2 else "")),
+                    "ebpid": str(qc2.get("ebpid") or
+                                 (orgs2[0].get("ebpid") if orgs2 else "")),
+                })
+        except Exception:  # noqa: BLE001
+            qianchuan_candidates = []
+
     # 罗盘与千川账号隔离：若当前巨量账号没有罗盘登录态，从人工分类为「罗盘」的账号里找可用店铺。
     if not (compass.get("ok") and (compass.get("shop_id") or compass.get("shop_name"))):
         try:
@@ -1790,7 +1882,26 @@ def api_env_verify(account: Optional[str] = None):
         if not port_was_alive:
             qc_detail += "；当前未检测到 9223 专用 Chrome 在运行，若你是在普通 Chrome 登录的，程序无法读取该登录态"
         qc_detail += "）"
+        if qianchuan_candidates:
+            _c0 = qianchuan_candidates[0]
+            _orgs0 = _c0.get("orgs") or []
+            _org0 = "、".join(str(o.get("org_name") or o.get("ebpid") or "")
+                              for o in _orgs0 if (o.get("org_name") or o.get("ebpid")))
+            _org0_txt = f" · 主体 {_org0}" if _org0 else ""
+            qc_detail += (f"；检测到其它 profile 已登录千川：{_c0.get('profile')}"
+                          f"（{_c0.get('user') or '-'}{_org0_txt}），请确认「巨量主账号」是否选错")
     _chk("千川登录", bool(qianchuan.get("ok")), qc_detail)
+    if qianchuan.get("ok"):
+        _orgs = qianchuan.get("orgs") or []
+        if _orgs:
+            _orgs_txt = "、".join(
+                (f"{o.get('org_name') or o.get('ebpid')}（{o.get('ebpid')}）"
+                 if o.get("org_name") else str(o.get("ebpid") or ""))
+                for o in _orgs if (o.get("org_name") or o.get("ebpid"))
+            )
+            _chk("千川主体", True, f"{len(_orgs)} 个：{_orgs_txt}")
+        else:
+            _chk("千川主体", False, "已登录但未自动识别到主体账号（组织/ebpid），无法确定取数主体")
     if compass.get("ok"):
         cp_name = compass.get("profile") or chosen
         cp_shop = compass.get("shop_name") or compass.get("shop_id") or ""
@@ -1808,7 +1919,8 @@ def api_env_verify(account: Optional[str] = None):
                        "detail": "页面未展示或未读取到，未知（不虚构）"})
 
     ok = bool(qianchuan.get("ok") and compass.get("ok")
-              and (compass.get("shop_id") or compass.get("shop_name")))
+              and (compass.get("shop_id") or compass.get("shop_name"))
+              and (qianchuan.get("orgs") or []))
     return {
         "ok": ok,
         "account": chosen,
@@ -1817,6 +1929,7 @@ def api_env_verify(account: Optional[str] = None):
         "profiles": [{"name": r.get("name"), "display_name": r.get("display_name"),
                       "last_used": bool(r.get("last_used"))} for r in rows],
         "qianchuan": qianchuan,
+        "qianchuan_candidates": qianchuan_candidates,
         "compass": compass,
         "quota": quota,
         "checks": checks,

@@ -302,6 +302,14 @@ const unassignedAccounts = computed(() => accounts.value.filter((a) => kindOf(a)
 const mainAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'qianchuan'))
 const compassAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'compass'))
 const selectedInfo = computed(() => mainAccounts.value.find((a) => accName(a) === runAccount.value) || null)
+// 千川主体账号（组织）展示：同名千川用户可能对应不同主体，必须同时显示主体名称
+const qcOrgText = (a) => {
+  const orgs = (a?.qianchuan_orgs || []).filter((o) => o && (o.org_name || o.ebpid))
+  const names = orgs.map((o) => String(o.org_name || o.ebpid))
+  if (!names.length) return a?.qianchuan_org_name || ''
+  if (names.length <= 2) return names.join('、')
+  return `${names.slice(0, 2).join('、')} 等 ${names.length} 个主体`
+}
 // 罗盘与千川账号隔离：取罗盘商品卡时使用人工分类为「罗盘」且已登录的账号
 const compassAccount = computed(() => {
   const list = compassAccounts.value
@@ -1001,6 +1009,8 @@ onBeforeUnmount(() => {
         <div v-if="selectedInfo" class="hint-row">
           <span class="pill" :class="selectedInfo.qianchuan_logged_in ? 'ok' : 'warn'">千川 {{ selectedInfo.qianchuan_logged_in ? '已登录' : '未登录' }}</span>
           <span v-if="selectedInfo.qianchuan_user" class="small muted">千川用户 {{ selectedInfo.qianchuan_user }}</span>
+          <span v-if="qcOrgText(selectedInfo)" class="pill info">主体 {{ qcOrgText(selectedInfo) }}</span>
+          <span v-else-if="selectedInfo.qianchuan_logged_in" class="pill warn">未识别到主体</span>
           <span class="small muted">罗盘账号与千川登录相互隔离，请在「账号分配」中单独设置</span>
         </div>
 

@@ -13,6 +13,8 @@ import os
 import time
 from datetime import datetime, timezone
 
+from app import config
+
 COMPASS_URL = "https://compass.jinritemai.com/shop/merchandise-traffic"
 
 # 罗盘登录判定文案（同 .mjs）
@@ -46,22 +48,47 @@ def check_login(session, ebpid: str, out_json: str) -> dict:
         raise ValueError("out_json 必填")
 
     # ---- 千川 ----
-    qianchuan = {"ok": False, "user": ""}
+    qianchuan = {"ok": False, "user": "", "orgs": [], "ebpid": "", "org_name": ""}
     root_ok = False
     fallback_user = ""
+    orgs: list[dict] = []
+    primary_org_name = ""
     try:
-        # 没有组织 ID 时先到组织选择页解析：能拿到组织列表即说明已登录
-        if not ebpid:
+        # 先自动识别当前登录用户名下的全部主体账号（组织/ebpid）。
+        # 同名千川用户可能对应不同主体，不能只看用户名或固定组织号。
+        try:
             session.goto("https://business.oceanengine.com/org-select", timeout=45000)
-            time.sleep(2)
+            time.sleep(1.8)
             rj = session.fetch_json("/api/ebp/ebp_info/get_root_ebp", timeout=15000)
             if isinstance(rj, dict) and rj.get("code") == 0:
                 arr = rj.get("data") or []
-                if isinstance(arr, list) and arr:
-                    root_ok = True
-                    first = arr[0] or {}
-                    ebpid = str(first.get("rootId") or "")
-                    fallback_user = str(first.get("rootName") or first.get("userName") or "")
+                if isinstance(arr, list):
+                    for x in arr:
+                        if not isinstance(x, dict):
+                            continue
+                        rid = str(x.get("rootId") or "").strip()
+                        if not rid:
+                            continue
+                        orgs.append({
+                            "ebpid": rid,
+                            "org_name": str(x.get("rootName") or x.get("name") or ""),
+                            "role": str(x.get("roleName") or x.get("role") or ""),
+                        })
+        except Exception:  # noqa: BLE001
+            orgs = []
+        if orgs:
+            root_ok = True
+            want = str(getattr(config, "EBP_ROOT_NAME", "") or "").strip()
+            match = next((o for o in orgs if want and o["org_name"] == want), None)
+            ids = {o["ebpid"] for o in orgs}
+            if match is not None:
+                ebpid = match["ebpid"]
+            elif not ebpid or ebpid not in ids:
+                # 传入的 ebpid 不属于当前登录主体（可能是上一个账号遗留）→ 按真实主体重选
+                ebpid = orgs[0]["ebpid"]
+            primary_org_name = next(
+                (o["org_name"] for o in orgs if o["ebpid"] == ebpid), "") or ""
+            fallback_user = fallback_user or primary_org_name
         if ebpid:
             session.goto(_qc_url(ebpid), timeout=45000)
         else:
@@ -90,6 +117,10 @@ def check_login(session, ebpid: str, out_json: str) -> dict:
                 pass
     except Exception as e:  # noqa: BLE001
         qianchuan["error"] = str(e)[:160]
+    # 主体账号信息随登录结果一并返回/落盘（即使未登录也记录识别到的组织，便于判断）
+    qianchuan["orgs"] = orgs
+    qianchuan["ebpid"] = ebpid
+    qianchuan["org_name"] = primary_org_name or (orgs[0]["org_name"] if orgs else "")
 
     # ---- 罗盘 ----
     compass = {"ok": False}

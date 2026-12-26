@@ -21,6 +21,14 @@ let timer = null
 const accName = (a) => a?.account || a?.name || ''
 // 展示名：优先 Chrome 里改过的用户名（display_name），目录名仅作内部唯一键
 const accLabel = (a) => a?.display_name || a?.account || a?.name || ''
+// 千川主体账号（组织）：同名千川用户可能对应不同主体，需要一并显示
+const qcOrgText = (a) => {
+  const orgs = (a?.qianchuan_orgs || []).filter((o) => o && (o.org_name || o.ebpid))
+  const names = orgs.map((o) => String(o.org_name || o.ebpid))
+  if (!names.length) return a?.qianchuan_org_name || ''
+  if (names.length <= 2) return names.join('、')
+  return `${names.slice(0, 2).join('、')} 等 ${names.length} 个主体`
+}
 const kindOf = (a) => a.account_class || 'unassigned'
 const unassignedAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'unassigned'))
 const mainAccounts = computed(() => accounts.value.filter((a) => kindOf(a) === 'qianchuan'))
@@ -73,7 +81,8 @@ function suggestOf(a) {
   const label = a.suggested_label || (cls === 'qianchuan' ? '巨量' : (cls === 'compass' ? '罗盘' : ''))
   let reason = a.suggested_reason || ''
   if (!reason) {
-    if (cls === 'qianchuan') reason = `检测到千川用户 ${a.qianchuan_user || '-'}，建议设为巨量`
+    const orgTxt = qcOrgText(a)
+    if (cls === 'qianchuan') reason = `检测到千川用户 ${a.qianchuan_user || '-'}${orgTxt ? `（主体 ${orgTxt}）` : ''}，建议设为巨量`
     else if (cls === 'compass') reason = `检测到罗盘店铺 ${shopLabel(a)}，建议设为罗盘`
     else reason = '未检测到千川或罗盘登录，请先启动登录并完成授权'
   }
@@ -242,7 +251,11 @@ async function loginStatus(name) {
     const shop = r.identity?.shop_name || r.identity?.shop_id || ''
     const a = accounts.value.find((x) => accName(x) === name)
     const label = accLabel(a || { account: name })
-    msg.value = `${label}：千川 ${r.qianchuan?.ok ? `已登录（${r.qianchuan.user || '-'}）` : '未登录'}；罗盘 ${r.compass?.ok ? `已登录${shop ? `（${shop}）` : ''}` : '未登录'}`
+    const orgs = (r.qianchuan?.orgs || []).map((o) => o.org_name || o.ebpid).filter(Boolean)
+    const qcTxt = r.qianchuan?.ok
+      ? `已登录（${r.qianchuan.user || '-'}${orgs.length ? ` · 主体 ${orgs.join('、')}` : ' · 未识别主体'}）`
+      : '未登录'
+    msg.value = `${label}：千川 ${qcTxt}；罗盘 ${r.compass?.ok ? `已登录${shop ? `（${shop}）` : ''}` : '未登录'}`
     await load()
   } catch (e) {
     err.value = e.message
@@ -400,7 +413,7 @@ onBeforeUnmount(() => {
               <div class="detect-row">
                 <span class="small muted">千川</span>
                 <span class="pill" :class="a.qianchuan_logged_in ? 'ok' : 'muted'">{{ a.qianchuan_logged_in ? '已登录' : '未登录' }}</span>
-                <span class="small muted ellipsis">{{ a.qianchuan_logged_in ? (a.qianchuan_user || '已读取用户') : '未检测到用户' }}</span>
+                <span class="small muted ellipsis">{{ a.qianchuan_logged_in ? `${a.qianchuan_user || '已读取用户'}${qcOrgText(a) ? ` · 主体 ${qcOrgText(a)}` : ''}` : '未检测到用户' }}</span>
               </div>
               <div class="detect-row">
                 <span class="small muted">罗盘</span>
@@ -449,7 +462,7 @@ onBeforeUnmount(() => {
             <div class="row between" style="align-items: flex-start">
               <div>
                 <div class="cell-strong">{{ accLabel(a) }}</div>
-                <div class="cell-sub">{{ accLabel(a) !== accName(a) ? `目录：${accName(a)} · ` : '' }}千川用户：{{ a.qianchuan_user || '-' }}</div>
+                <div class="cell-sub">{{ accLabel(a) !== accName(a) ? `目录：${accName(a)} · ` : '' }}千川用户：{{ a.qianchuan_user || '-' }}{{ qcOrgText(a) ? ` · 主体：${qcOrgText(a)}` : '' }}</div>
               </div>
               <span class="pill info">巨量</span>
             </div>
