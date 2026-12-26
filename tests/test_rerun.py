@@ -376,6 +376,35 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         path = self.main.write_upload_diagnostics(tid, "test")
         self.assertTrue(path and os.path.exists(path))
 
+    def test_reset_issue_materials_not_shown_as_issues(self) -> None:
+        # 「重置异常回传项」写回的 empty 占位记录不能再被当成失败说明展示
+        tid = "t_issue_reset"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "orders": 3},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 3},
+        ])
+        f_ok = self._mkv("v_issue.mp4")
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v_issue", "file": f_ok},
+        ])
+        storage.upsert_download(tid, "P1", status="done", download_status="complete")
+        storage.record_uploaded_material(
+            tid, "P1", f_ok, name=os.path.basename(f_ok), video_id="v_issue",
+            advertiser_id="A1", status="failed", message="计划已暂停", ad_id="AD1",
+        )
+        flows1 = self.main._build_product_flows(tid)
+        f1 = flows1["products"][0]
+        self.assertEqual(len(f1["upload"]["issues"]), 1)
+        self.assertEqual(f1["videos"][0]["upload_status"], "failed")
+        storage.reset_upload_issue_materials(tid)
+        flows2 = self.main._build_product_flows(tid)
+        f2 = flows2["products"][0]
+        self.assertEqual(len(f2["upload"]["issues"]), 0)
+        self.assertEqual(f2["videos"][0]["upload_status"], "pending")
+
 
 if __name__ == "__main__":
     unittest.main()

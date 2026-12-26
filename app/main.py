@@ -2629,8 +2629,11 @@ def _build_product_flows(task_id: str) -> dict:
         def _add_issue(adv_id: str, adv_name: str, ad_id: str, video_id: str,
                        file_name: str, status: str, message: str) -> None:
             st = str(status or "")
-            if not st or st in ("uploaded", "verified", "planned",
+            # empty 为「重置异常回传项」写回的历史占位记录，不属于当前失败，不能继续展示为失败说明
+            if not st or st in ("uploaded", "verified", "planned", "empty",
                                 "skipped_already_present", "skipped"):
+                return
+            if "已重置异常状态" in str(message or ""):
                 return
             vid = str(video_id or "") or os.path.splitext(os.path.basename(str(file_name or "")))[0]
             ikey = (str(adv_id or ""), str(ad_id or ""), vid, st, str(message or ""))
