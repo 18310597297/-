@@ -329,11 +329,7 @@ const compassAccount = computed(() => {
   return dual ? accName(dual) : ''
 })
 const uploadMax = computed(() => Math.max(1, Number(status.value?.upload_max) || 20))
-const resettingIssues = ref(false)
 const rerunningIssues = ref(false)
-const unfreezing = ref(false)
-const recheckingPlans = ref(false)
-const dismissingPlans = ref(false)
 
 // 步骤条：只展示 3 个用户关心的阶段
 const stepItems = computed(() => [
@@ -389,102 +385,8 @@ const stat = computed(() => {
   }
 })
 
-// 上传异常明细（精确到商品ID/子账号/计划ID/视频ID/分类/动作），拆「可自愈」与「待人工(冻结)」
-const uploadIssues = computed(() => {
-  const out = []
-  const seen = new Set()
-  for (const f of flows.value) {
-    const arr = Array.isArray(f.upload?.issues) ? f.upload.issues : []
-    for (const it of arr) {
-      const key = [f.product_id, it.advertiser_id || '', it.ad_id || '', it.video_id || '', it.status || ''].join('|')
-      if (seen.has(key)) continue
-      seen.add(key)
-      const frozen = !!it.issue_frozen || ['C', 'D'].includes(String(it.issue_type || ''))
-      out.push({
-        ...it,
-        product_id: f.product_id,
-        product_name: f.product_name || f.product_id,
-        issue_frozen: frozen,
-        issue_type: it.issue_type || (frozen ? 'D' : 'B'),
-        issue_action_text: it.issue_action_text || (frozen ? '需人工处理后解除冻结再重试' : '自动重试/补跑'),
-      })
-    }
-    // 已判失败但无任何素材说明的视频也纳入清单，避免遗漏
-    const vids = Array.isArray(f.videos) ? f.videos : []
-    for (const v of vids) {
-      const st = String(v.upload_status || '')
-      if (st !== 'failed' && st !== 'rejected_spec') continue
-      const vid = String(v.video_id || '')
-      if (out.some((x) => x.product_id === f.product_id && String(x.video_id || '') === vid)) continue
-      const frozen = !!v.issue_frozen || ['C', 'D'].includes(String(v.issue_type || ''))
-      out.push({
-        product_id: f.product_id,
-        product_name: f.product_name || f.product_id,
-        advertiser_id: v.advertiser_id || '',
-        advertiser_name: v.advertiser_name || '',
-        ad_id: '',
-        video_id: vid,
-        status: st,
-        message: v.upload_message || '',
-        issue_type: v.issue_type || (frozen ? 'D' : 'B'),
-        issue_code: v.issue_code || '',
-        issue_action_text: v.issue_action_text || (frozen ? '需人工处理后解除冻结再重试' : '自动重试/补跑'),
-        issue_frozen: frozen,
-        frozen_reason: v.frozen_reason || '',
-      })
-    }
-  }
-  return out
-})
-const selfHealIssues = computed(() => uploadIssues.value.filter((x) => !x.issue_frozen))
-const frozenIssues = computed(() => uploadIssues.value.filter((x) => x.issue_frozen))
-const PLAN_FROZEN_CODES_LIST = ['C_PLAN_UNAVAILABLE', 'C_PLAN_NOT_FOUND', 'C_NO_PERMISSION']
-// 可复查的计划冻结项（需整计划复查可用性）
-const frozenPlanIssues = computed(() => frozenIssues.value.filter(
-  (x) => PLAN_FROZEN_CODES_LIST.includes(String(x.issue_code || '')) && String(x.ad_id || '')))
-// 可忽略/归档的已删除/不可用计划冻结项
-const dismissibleFrozenIssues = computed(() => frozenIssues.value.filter(
-  (x) => ['C_PLAN_UNAVAILABLE', 'C_PLAN_NOT_FOUND'].includes(String(x.issue_code || ''))))
-const frozenPlanCount = computed(() => new Set(
-  frozenPlanIssues.value.map((x) => `${x.advertiser_id || ''}|${x.ad_id || ''}`)).size)
-// 冻结清单按「动作 + 计划(或视频) + 商品」聚合展示，避免同一计划几十支视频刷屏
-const frozenGroups = computed(() => {
-  const map = new Map()
-  for (const it of frozenIssues.value) {
-    const adId = String(it.ad_id || '')
-    const advId = String(it.advertiser_id || '')
-    const groupKey = adId
-      ? `${it.issue_action || ''}|${adId}|${advId}|${it.product_id || ''}`
-      : `${it.issue_action || ''}|v|${it.product_id || ''}|${advId}|${it.video_id || ''}`
-    let g = map.get(groupKey)
-    if (!g) {
-      g = {
-        key: groupKey,
-        action: it.issue_action || '',
-        action_text: it.issue_action_text || '处理后解除冻结再试',
-        issue_type: it.issue_type || 'D',
-        issue_code: it.issue_code || '',
-        product_id: it.product_id || '',
-        product_name: it.product_name || it.product_id || '',
-        advertiser_id: advId,
-        advertiser_name: it.advertiser_name || '',
-        ad_id: adId,
-        ad_name: it.ad_name || '',
-        frozen_reason: it.frozen_reason || it.message || '',
-        videos: [],
-        items: [],
-      }
-      map.set(groupKey, g)
-    }
-    const vid = String(it.video_id || it.file || '')
-    if (vid && !g.videos.includes(vid)) g.videos.push(vid)
-    g.items.push(it)
-    if (!g.frozen_reason && (it.frozen_reason || it.message)) {
-      g.frozen_reason = it.frozen_reason || it.message
-    }
-  }
-  return [...map.values()].sort((a, b) => b.videos.length - a.videos.length)
-})
+// 异常明细/聚合清单已整合进后端「一键补跑」自动处理，前端不再逐条展示和分步操作。
+// 每个商品行内仍展示单条视频的回传失败原因（uploadIssueText）。
 
 function remClass(v) {
   if (v === null || v === undefined) return 'muted'
@@ -1046,7 +948,7 @@ function markUploadIncomplete(pendingCount, prefix = '回传未全部完成') {
   else if (p > 0) head = `仍有 ${p} 条待回传`
   else if (issues > 0) head = `待回传已清空，仍有 ${issues} 条需要处理${detail}`
   else head = `仍有 ${pendingCount} 条未完成`
-  pipeline.message = `${prefix}：${head}${missingTip}；可点「异常自愈重跑」自动处理可自愈项（冻结项不重复重试）`
+  pipeline.message = `${prefix}：${head}${missingTip}；可点「一键补跑」自动处理（自愈重试/复查计划/归档不可用计划/缺视频补下后回传）`
   msg.value = pipeline.message
   return pipeline.message
 }
@@ -1083,38 +985,17 @@ async function confirmUpload() {
   }
 }
 
-// 人工重置异常回传项（失败/规格不符/无计划）为待回传，修好环境后可重新补跑
-async function resetUploadIssues() {
-  if (pipeline.running || resettingIssues.value || !pipeline.taskId) return
-  resettingIssues.value = true
-  err.value = ''
-  try {
-    const r = await jpost(`/api/tasks/${pipeline.taskId}/upload-targets/reset`, { include_failed: true })
-    const groups = Array.isArray(r.issue_products) ? r.issue_products : []
-    const detail = groups.slice(0, 6).map((g) => {
-      const bits = []
-      if (g.failed) bits.push(`失败${g.failed}`)
-      if (g.rejected_spec) bits.push(`规格不符${g.rejected_spec}`)
-      return `商品 ${g.product_id}（子账号 ${g.advertiser_id || '无'}，${bits.join('/')}）`
-    }).join('；')
-    const more = groups.length > 6 ? ` 等 ${groups.length} 个商品` : ''
-    msg.value = `已重置异常回传项：目标 ${r.reset_targets || 0} 条、旧异常记录 ${r.reset_materials || 0} 条`
-      + (detail ? `；涉及商品：${detail}${more}` : '')
-      + '；可点击「回传已下载的视频」或「一键开始」重新补跑'
-    await refreshResult()
-  } catch (e) {
-    err.value = e.message || String(e)
-  } finally {
-    resettingIssues.value = false
-  }
-}
-
-// 异常项一键重跑：重置回传异常；损坏源视频标记为需重下并联动补跑下载，随后自动补跑回传
+// 一键补跑（全自动整合）：一次点击完成后端全部异常处理（A/B 自愈、C 计划复查+归档不可用、
+// D 解冻重试、坏片补下载准备），随后自动串联补跑下载（如需）→ 补跑回传，不再分步操作。
 async function rerunIssues() {
-  if (pipeline.running || resettingIssues.value || rerunningIssues.value) return
+  if (pipeline.running || rerunningIssues.value) return
   const tid = String(currentTask.value || pipeline.taskId || '')
   if (!tid) {
     err.value = '请先在下方结果区选择一个任务'
+    return
+  }
+  if (!runAccount.value) {
+    err.value = '还没有巨量账号：请先在上方把要跑的主账号设为「巨量」'
     return
   }
   err.value = ''
@@ -1123,183 +1004,46 @@ async function rerunIssues() {
   const tdate = String(detail.value?.task?.date || '')
   if (tdate) runDate.value = tdate
   try {
-    const r = await jpost(`/api/tasks/${tid}/rerun-issues`, {})
+    const r = await jpost(`/api/tasks/${tid}/auto-rerun`, {})
     await refreshResult(true)
     const removed = Number(r.corrupt_videos_removed) || 0
     const reset = Number(r.reset_uploads) || 0
-    const frozen = Number(r.frozen_count) || 0
-    const issueGroups = Array.isArray(r.issue_products) ? r.issue_products : []
-    const corruptProducts = Array.isArray(r.corrupt_products) ? r.corrupt_products : []
-    const issueDetail = issueGroups.slice(0, 6).map((g) => {
-      const bits = []
-      if (g.failed) bits.push(`失败${g.failed}`)
-      if (g.rejected_spec) bits.push(`规格不符${g.rejected_spec}`)
-      return `商品 ${g.product_id}（子账号 ${g.advertiser_id || '无'}，${bits.join('/')}）`
-    }).join('；') + (issueGroups.length > 6 ? ` 等 ${issueGroups.length} 个商品` : '')
-    // 损坏视频明细精确到 商品ID + 子账号 + 视频ID + 待补下载数量
-    const corruptDetail = corruptProducts.map((c) => {
-      const vids = (c.removed_video_ids || []).join('、')
-      const advs = (c.advertiser_ids || []).join('、') || '无'
-      return `商品 ${c.product_id}（子账号 ${advs}）移除 ${(c.removed_video_ids || []).length} 支损坏/缺失视频（${vids}），需补下 ${c.missing_videos} 支`
-    }).join('；')
-    if (!removed && !reset) {
-      msg.value = r.summary || '没有发现可重跑的异常项'
+    const unfrozen = Number(r.unfrozen_targets) || 0
+    const dismissed = Number(r.dismissed_targets) || 0
+    const recheck = r.recheck_plans || {}
+    const recovered = Number(recheck.recovered_targets) || 0
+    const summary = String(r.summary || '')
+    // 仅归档不可用计划时无需再跑回传；其余（自愈/解冻/恢复/缺视频/待回传）继续自动补跑
+    const hasRetryWork = removed > 0 || reset > 0 || unfrozen > 0
+      || recovered > 0 || stat.value.pending > 0
+    if (!hasRetryWork) {
+      msg.value = summary || (dismissed > 0 ? `已自动归档不可用计划 ${dismissed} 项，无需补跑` : '没有需要补跑的异常项')
       return
     }
-    const frozenTip = frozen > 0 ? `；另有待人工冻结 ${frozen} 项（不重复重试，见待人工清单）` : ''
-    const resetPart = reset > 0
-      ? `已重置异常回传 ${reset} 项${issueDetail ? `：${issueDetail}` : ''}`
-      : ''
-    if (removed > 0) {
-      msg.value = `${resetPart ? resetPart + '；' : ''}移除损坏/缺失源视频 ${removed} 支：${corruptDetail}。开始补跑下载缺失视频…${frozenTip}`
+    if (r.redownload_required) {
       if (!compassAccount.value) {
-        msg.value += '；未配置罗盘账号，请到「账号分配」设置罗盘账号后手动点「补跑下载」'
+        msg.value = `${summary}；未配置罗盘账号，请到「账号分配」设置罗盘账号后重试`
         return
       }
-      if (!runAccount.value) {
-        msg.value += '；未选择巨量主账号，请先选择后手动点「补跑下载」'
-        return
-      }
+      msg.value = `${summary}；正在自动补跑下载缺失视频…`
       rerunningIssues.value = false
       await runPipeline('download')
       await refreshResult(true)
       if (err.value) return
       // 补跑下载结束后尚未自动回传（停在确认阶段）时，继续自动补跑回传
       if (pipeline.awaitUpload || pipeline.stage === 'confirm') {
-        msg.value = `损坏/缺失视频已补跑下载（${corruptDetail}），继续补跑回传…${frozenTip}`
+        msg.value = `${summary}；缺失视频已补下，继续自动补跑回传…`
         await runPipeline('upload')
       }
       return
     }
     rerunningIssues.value = false
-    msg.value = `${resetPart}，开始补跑回传…${frozenTip}`
+    msg.value = `${summary}；正在自动补跑回传…`
     await runPipeline('upload')
   } catch (e) {
     err.value = e.message || String(e)
   } finally {
     rerunningIssues.value = false
-  }
-}
-
-// 解除冻结并重试：人工确认平台/页面/源视频已处理，解除 C/D 冻结项并恢复补跑
-async function unfreezeIssues() {
-  if (pipeline.running || unfreezing.value || rerunningIssues.value || resettingIssues.value) return
-  const tid = String(currentTask.value || pipeline.taskId || '')
-  if (!tid) {
-    err.value = '请先在下方结果区选择一个任务'
-    return
-  }
-  err.value = ''
-  msg.value = ''
-  unfreezing.value = true
-  const tdate = String(detail.value?.task?.date || '')
-  if (tdate) runDate.value = tdate
-  try {
-    const r = await jpost(`/api/tasks/${tid}/upload-issues/unfreeze`, {})
-    await refreshResult(true)
-    const cnt = Number(r.unfrozen_targets) || 0
-    const removed = Number(r.corrupt_videos_removed) || 0
-    if (!cnt) {
-      msg.value = r.summary || '没有需要解除冻结的异常项'
-      return
-    }
-    const base = `已解除冻结 ${cnt} 项并重置为待处理`
-    if (r.redownload_required) {
-      msg.value = `${base}${removed ? `；移除损坏/缺失源视频 ${removed} 支` : ''}，开始补跑下载…`
-      if (!compassAccount.value) {
-        msg.value += '；未配置罗盘账号，请到「账号分配」设置罗盘账号后手动点「补跑下载」'
-        return
-      }
-      if (!runAccount.value) {
-        msg.value += '；未选择巨量主账号，请先选择后手动点「补跑下载」'
-        return
-      }
-      unfreezing.value = false
-      await runPipeline('download')
-      await refreshResult(true)
-      if (err.value) return
-      if (pipeline.awaitUpload || pipeline.stage === 'confirm') {
-        msg.value = `${base}，损坏/缺失视频已补跑下载，继续补跑回传…`
-        await runPipeline('upload')
-      }
-      return
-    }
-    unfreezing.value = false
-    msg.value = `${base}，开始补跑回传…`
-    await runPipeline('upload')
-  } catch (e) {
-    err.value = e.message || String(e)
-  } finally {
-    unfreezing.value = false
-  }
-}
-
-// 复查计划状态：整计划批量检测冻结计划是否恢复可用，恢复的计划解冻并自动补跑回传
-async function recheckPlanIssues() {
-  if (pipeline.running || recheckingPlans.value || unfreezing.value
-    || rerunningIssues.value || resettingIssues.value) return
-  const tid = String(currentTask.value || pipeline.taskId || '')
-  if (!tid) {
-    err.value = '请先在下方结果区选择一个任务'
-    return
-  }
-  err.value = ''
-  msg.value = ''
-  recheckingPlans.value = true
-  const tdate = String(detail.value?.task?.date || '')
-  if (tdate) runDate.value = tdate
-  try {
-    const r = await jpost(`/api/tasks/${tid}/upload-issues/recheck-plans`, {})
-    await refreshResult(true)
-    if (!r.ok) {
-      msg.value = r.summary || '复查计划状态失败，冻结项保留'
-      return
-    }
-    const recovered = Number(r.recovered_targets) || 0
-    if (!recovered) {
-      msg.value = r.summary || '计划仍不可用，冻结项保留'
-      return
-    }
-    msg.value = `${r.summary}；开始补跑回传…`
-    recheckingPlans.value = false
-    await runPipeline('upload')
-  } catch (e) {
-    err.value = e.message || String(e)
-  } finally {
-    recheckingPlans.value = false
-  }
-}
-
-// 忽略/归档已删除计划等不可用计划的冻结项：不再出现在异常清单与待处理提示
-async function dismissFrozenIssues() {
-  if (pipeline.running || dismissingPlans.value || unfreezing.value
-    || rerunningIssues.value || resettingIssues.value) return
-  const tid = String(currentTask.value || pipeline.taskId || '')
-  if (!tid) {
-    err.value = '请先在下方结果区选择一个任务'
-    return
-  }
-  const items = dismissibleFrozenIssues.value.map((x) => ({
-    product_id: x.product_id || '',
-    advertiser_id: x.advertiser_id || '',
-    ad_id: x.ad_id || '',
-    video_id: x.video_id || '',
-  }))
-  if (!items.length) {
-    msg.value = '没有可忽略/归档的已删除计划异常项'
-    return
-  }
-  err.value = ''
-  msg.value = ''
-  dismissingPlans.value = true
-  try {
-    const r = await jpost(`/api/tasks/${tid}/upload-issues/dismiss`, { items })
-    await refreshResult(true)
-    msg.value = r.summary || `已忽略/归档 ${Number(r.dismissed_targets) || 0} 条`
-  } catch (e) {
-    err.value = e.message || String(e)
-  } finally {
-    dismissingPlans.value = false
   }
 }
 
@@ -1540,13 +1284,10 @@ onBeforeUnmount(() => {
           <span class="small muted">仅回传当前任务已下载、尚未上传的视频</span>
         </div>
         <div v-if="(stat.failed + stat.rejected + stat.pending) > 0 && !pipeline.running" class="row tight" style="margin-top: 8px">
-          <button class="btn" :disabled="resettingIssues || rerunningIssues || unfreezing || recheckingPlans || dismissingPlans" @click="resetUploadIssues">
-            <Icon name="refresh" :size="14" />{{ resettingIssues ? '重置中…' : `重置异常回传项（${stat.failed + stat.rejected}）` }}
+          <button class="btn primary" :disabled="rerunningIssues || pipeline.running" @click="rerunIssues">
+            <Icon name="refresh" :size="14" />{{ rerunningIssues ? '自动处理中…' : `一键补跑（待处理 ${stat.failed + stat.rejected + stat.pending}）` }}
           </button>
-          <button class="btn primary" :disabled="resettingIssues || rerunningIssues || unfreezing || recheckingPlans || dismissingPlans" @click="rerunIssues">
-            <Icon name="refresh" :size="14" />{{ rerunningIssues ? '重跑中…' : `异常自愈重跑（可自愈 ${stat.selfHeal} / 冻结 ${stat.frozen}）` }}
-          </button>
-          <span class="small muted">自动分类：可自愈项补下/重试（损坏视频最多自动重下 1 次、临时失败最多重试 3 次）；冻结项不重复重试、不阻塞，输出待人工清单；已成功项跳过</span>
+          <span class="small muted">自动处理全部异常：可自愈项重试/坏片补下载、复查并重试冻结计划、自动归档不可用计划、解除其它冻结重试；缺视频自动补下并回传，无需分步操作</span>
         </div>
       </div>
     </section>
@@ -1599,65 +1340,6 @@ onBeforeUnmount(() => {
               <div class="simple-stat-label">需要处理</div>
               <div class="simple-stat-value">{{ stat.rejected + stat.failed }}</div>
               <div class="simple-stat-hint">可自愈 {{ stat.selfHeal }} · 待人工冻结 {{ stat.frozen }}（规格不符 {{ stat.rejected }} · 失败 {{ stat.failed }}）</div>
-            </div>
-          </div>
-
-          <div v-if="uploadIssues.length" class="stack" style="gap: 8px">
-            <div class="row between">
-              <div class="cell-strong">
-                异常清单（{{ uploadIssues.length }}）：可自愈 {{ selfHealIssues.length }} · 待人工处理（冻结）{{ frozenIssues.length }}
-              </div>
-              <div class="row tight">
-                <button
-                  v-if="frozenPlanIssues.length"
-                  class="btn sm"
-                  :disabled="recheckingPlans || unfreezing || dismissingPlans || rerunningIssues || resettingIssues || pipeline.running"
-                  @click="recheckPlanIssues"
-                >
-                  <Icon name="refresh" :size="14" />{{ recheckingPlans ? '复查中…' : `复查计划状态（${frozenPlanCount} 个计划）` }}
-                </button>
-                <button
-                  v-if="dismissibleFrozenIssues.length"
-                  class="btn sm"
-                  :disabled="dismissingPlans || recheckingPlans || unfreezing || rerunningIssues || resettingIssues || pipeline.running"
-                  @click="dismissFrozenIssues"
-                >
-                  <Icon name="trash" :size="14" />{{ dismissingPlans ? '归档中…' : `忽略/归档已删除计划（${dismissibleFrozenIssues.length}）` }}
-                </button>
-                <button
-                  v-if="frozenIssues.length"
-                  class="btn sm"
-                  :disabled="unfreezing || recheckingPlans || dismissingPlans || rerunningIssues || resettingIssues || pipeline.running"
-                  @click="unfreezeIssues"
-                >
-                  <Icon name="refresh" :size="14" />{{ unfreezing ? '解除中…' : `解除冻结并重试（${frozenIssues.length}）` }}
-                </button>
-              </div>
-            </div>
-            <div v-if="selfHealIssues.length" class="fail-explain">
-              <div class="fail-explain-title">可自愈（{{ selfHealIssues.length }}）：点「异常自愈重跑」自动补下/重试</div>
-              <div v-for="(it, ii) in selfHealIssues.slice(0, 8)" :key="'sh-' + ii" class="fail-explain-line">
-                <span class="mono">{{ it.issue_type || 'B' }} {{ it.issue_code || '' }}</span> ·
-                商品 {{ it.product_id }} / 子账号 {{ it.advertiser_id || '-' }} / 计划 {{ it.ad_id || '-' }} /
-                视频 <span class="mono">{{ it.video_id || it.file || '-' }}</span>
-                · 建议：{{ it.issue_action_text || '自动重试/补跑' }} · 原因：{{ uploadIssueText(it) }}
-              </div>
-              <div v-if="selfHealIssues.length > 8" class="cell-sub">
-                另有 {{ selfHealIssues.length - 8 }} 条可自愈项，重跑时会自动处理
-              </div>
-            </div>
-            <div v-if="frozenIssues.length" class="fail-explain">
-              <div class="fail-explain-title">待人工处理（冻结，不重复重试）{{ frozenIssues.length }} 条 / {{ frozenGroups.length }} 组（按动作 + 计划/视频聚合）</div>
-              <div v-for="(g, gi) in frozenGroups.slice(0, 8)" :key="'fz-' + gi" class="fail-explain-line">
-                <span class="mono">{{ g.issue_type || 'D' }} {{ g.issue_code || '' }}</span> ·
-                动作：{{ g.action_text || '处理后解除冻结再试' }} ·
-                商品 {{ g.product_id }} / 子账号 {{ g.advertiser_id || '-' }} / 计划 {{ g.ad_id || '-' }}<template v-if="g.ad_name">（{{ g.ad_name }}）</template> ·
-                视频 {{ g.videos.length }} 支<template v-if="g.videos.length <= 3">（<span class="mono">{{ g.videos.join('、') }}</span>）</template><template v-else>（<span class="mono">{{ g.videos.slice(0, 3).join('、') }}</span> 等）</template>
-                · 原因：{{ g.frozen_reason || '见失败原因' }}
-              </div>
-              <div v-if="frozenGroups.length > 8" class="cell-sub">
-                另有 {{ frozenGroups.length - 8 }} 组待人工项，见下方商品行或「详细结果」
-              </div>
             </div>
           </div>
 

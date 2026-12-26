@@ -8292,6 +8292,12 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
             "reset_materials": 0,
             "summary": "没有需要复查的计划冻结项",
         }
+    was_running = False
+    try:
+        from .browser.session_factory import port_alive
+        was_running = bool(port_alive())
+    except Exception:  # noqa: BLE001
+        was_running = False
     acct = ""
     try:
         acct, _note = _resolve_upload_account(None)
@@ -8346,6 +8352,9 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
                 tab.close()
             except Exception:  # noqa: BLE001
                 pass
+    # 计划探测完成：若本次复查拉起了 Chrome，探测后关闭避免残留窗口
+    if not was_running:
+        _close_chrome_after_probe("recheck_plans")
     unfrozen: List[dict] = []
     reset_materials = 0
     if recovered_plan_rows:
@@ -8479,6 +8488,134 @@ def api_dismiss_upload_issues(task_id: str, body: Optional[DismissIssuesBody] = 
         "dismissed_targets": len(rows),
         "dismissed_items": dismissed_items,
         "reset_materials": reset_materials,
+        "summary": summary,
+    }
+
+
+@app.post("/api/tasks/{task_id}/auto-rerun")
+def api_auto_rerun_issues(task_id: str):
+    """一键补跑（全自动整合）：A/B 自愈 + 自动复查/归档冻结计划 + D 类自动解冻重试。
+
+    前端只需点一次：本接口完成全部库内准备，返回是否需要补下载；
+    随后前端自动串联「补跑下载（如需）→ 补跑回传」，不再需要逐项人工操作。
+      - A 文件类/B 临时失败：同 rerun-issues（坏片移出补下、临时失败重置重试）；
+      - C 计划冻结：按（子账号×计划）自动复查一次，恢复可用的解冻重试，
+        仍不可用/已删除的自动归档，不再堆在界面上等人工处理；
+      - D 其它冻结（页面入口/重试超限/坏片重下超限等）：自动解除冻结再重试一次；
+      - 已成功/已忽略项保持不动。
+    """
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    running_job = _get_job(task_id)
+    if running_job and running_job.get("running"):
+        raise HTTPException(409, "任务进行中，请等待当前任务完成后再一键补跑")
+    # 1) A/B 自愈 + 损坏视频补下准备（C/D 在此先被标记冻结）
+    base = api_rerun_issues(task_id)
+
+    # 2) C 计划冻结：整计划自动复查，恢复的由 recheck 解冻；仍不可用自动归档
+    recheck: Optional[dict] = None
+    dismissed_targets = 0
+    try:
+        rows_now = storage.list_upload_targets(task_id)
+        has_plan_frozen = any(
+            int(r.get("frozen_at") or 0) > 0
+            and int(r.get("ignored_at") or 0) <= 0
+            and str(r.get("issue_code") or "") in issue_rules.PLAN_FROZEN_CODES
+            for r in rows_now
+        )
+        if has_plan_frozen:
+            recheck = api_recheck_plan_issues(task_id, RecheckPlansBody())
+            if recheck.get("ok"):
+                # 复查后仍冻结的计划项=仍不可用/已删除，自动归档，避免反复出现在需要处理里
+                dr = api_dismiss_upload_issues(
+                    task_id, DismissIssuesBody(issue_codes=list(issue_rules.PLAN_FROZEN_CODES)))
+                dismissed_targets = int(dr.get("dismissed_targets") or 0)
+    except Exception as e:  # noqa: BLE001
+        recheck = {"ok": False, "summary": f"自动复查计划失败：{str(e).splitlines()[0][:160]}"}
+        _LOG.warning("[一键补跑] 自动复查计划失败 task=%s: %s", task_id, str(e)[:200])
+
+    # 3) D 类（非计划不可用）冻结项：自动解除冻结并重试一次（坏片重下超限会重新走补下载准备）
+    unfreeze_res: Optional[dict] = None
+    try:
+        d_rows = []
+        for r in storage.list_upload_targets(task_id):
+            if int(r.get("frozen_at") or 0) <= 0 or int(r.get("ignored_at") or 0) > 0:
+                continue
+            code = str(r.get("issue_code") or "")
+            if code in issue_rules.PLAN_FROZEN_CODES:
+                continue
+            d_rows.append(r)
+        if d_rows:
+            items = [{
+                "product_id": str(r.get("product_id") or ""),
+                "advertiser_id": str(r.get("advertiser_id") or ""),
+                "ad_id": str(r.get("ad_id") or ""),
+                "video_id": str(r.get("video_id") or ""),
+            } for r in d_rows]
+            unfreeze_res = api_unfreeze_upload_issues(
+                task_id, UnfreezeIssuesBody(items=items))
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("[一键补跑] 自动解除 D 类冻结失败 task=%s: %s", task_id, str(e)[:200])
+
+    reset_uploads = int(base.get("reset_uploads") or 0)
+    unfrozen_targets = int((unfreeze_res or {}).get("unfrozen_targets") or 0)
+    removed_base = int(base.get("corrupt_videos_removed") or 0)
+    removed_unf = int((unfreeze_res or {}).get("corrupt_videos_removed") or 0)
+    removed = removed_base + removed_unf
+    redownload_pids = sorted(set(base.get("redownload_pids") or [])
+                             | set((unfreeze_res or {}).get("redownload_pids") or []))
+    redownload_required = bool(redownload_pids)
+    corrupt_products = list(base.get("corrupt_products") or []) + list(
+        (unfreeze_res or {}).get("corrupt_products") or [])
+
+    parts: List[str] = []
+    if reset_uploads:
+        parts.append(f"自愈重置回传 {reset_uploads} 项")
+    if removed:
+        parts.append(f"移除损坏/缺失源视频 {removed} 支并补下载")
+    if recheck is not None:
+        if recheck.get("ok"):
+            rec_plans = len(recheck.get("recovered_plans") or [])
+            rec_targets = int(recheck.get("recovered_targets") or 0)
+            seg = (f"复查 {int(recheck.get('checked_plans') or 0)} 个冻结计划："
+                   f"恢复 {rec_plans} 个、解冻重试 {rec_targets} 项")
+            if dismissed_targets:
+                seg += f"、自动归档不可用计划 {dismissed_targets} 项"
+            parts.append(seg)
+        else:
+            parts.append(str(recheck.get("summary") or "计划复查未完成"))
+    if unfrozen_targets:
+        parts.append(f"解除冻结并重试 {unfrozen_targets} 项")
+    summary = "一键补跑已自动准备：" + "；".join(parts) if parts else "没有发现需要补跑的异常项"
+    try:
+        storage.update_task(task_id, status="partial", message=summary)
+    except Exception:  # noqa: BLE001
+        pass
+    _LOG.info(
+        "[一键补跑] task=%s reset_uploads=%d unfrozen=%d dismissed=%d removed=%d "
+        "redownload_pids=%s recheck=%s unfreeze_summary=%s summary=%s",
+        task_id, reset_uploads, unfrozen_targets, dismissed_targets, removed,
+        redownload_pids,
+        json.dumps({k: v for k, v in (recheck or {}).items() if k in (
+            "ok", "checked_plans", "recovered_targets", "summary")}, ensure_ascii=False),
+        str((unfreeze_res or {}).get("summary") or "")[:200],
+        summary,
+    )
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "reset_uploads": reset_uploads,
+        "reset_materials": int(base.get("reset_materials") or 0)
+        + int((unfreeze_res or {}).get("reset_materials") or 0),
+        "corrupt_videos_removed": removed,
+        "corrupt_products": corrupt_products,
+        "redownload_pids": redownload_pids,
+        "redownload_required": redownload_required,
+        "recheck_plans": recheck or {},
+        "dismissed_targets": dismissed_targets,
+        "unfrozen_targets": unfrozen_targets,
+        "frozen_count": int(base.get("frozen_count") or 0),
+        "self_heal_count": int(base.get("self_heal_count") or 0),
         "summary": summary,
     }
 

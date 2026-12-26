@@ -420,5 +420,46 @@ class AuthExpiredSkipTest(ClosureTestBase):
             self.main.config.UPLOAD_CONCURRENCY = orig
 
 
+class AutoRerunAllTest(ClosureTestBase):
+    def test_auto_rerun_self_heal_recheck_archive_and_unfreeze(self) -> None:
+        tid = "t_auto_rerun"
+        f1 = self._mkv("a1.mp4")
+        f2 = self._mkv("a2.mp4")
+        f3 = self._mkv("a3.mp4")
+        self._seed(tid, [
+            {"product_id": "P1", "video_id": "V1", "file": f1},
+            {"product_id": "P1", "video_id": "V2", "file": f2},
+            {"product_id": "P1", "video_id": "V3", "file": f3},
+        ])
+        # B 临时失败
+        self._tgt(tid, "V1", f1, "failed", "切换超时，请重试")
+        # C 计划不可用
+        self._tgt(tid, "V2", f2, "failed",
+                  "计划 AD1 当前为已暂停/已删除，请先启用计划再上传素材", adv="A1", ad_id="AD1")
+        # D 页面结构异常
+        self._tgt(tid, "V3", f3, "failed", "未找到『添加视频』按钮", adv="A1", ad_id="AD2")
+        recheck_ret = {
+            "ok": True, "checked_plans": 1, "recovered_plans": [],
+            "recovered_targets": 0, "recovered_items": [], "still_frozen": [
+                {"advertiser_id": "A1", "ad_id": "AD1", "status": "unavailable"}],
+            "summary": "已复查 1 个计划：仍不可用",
+        }
+        with mock.patch.object(self.main, "api_recheck_plan_issues",
+                               return_value=recheck_ret) as m_recheck:
+            r = self.main.api_auto_rerun_issues(tid)
+        m_recheck.assert_called_once()
+        self.assertTrue(r["ok"])
+        self.assertGreaterEqual(r["reset_uploads"], 1)      # B 自愈
+        self.assertGreaterEqual(r["dismissed_targets"], 1)  # C 不可用计划自动归档
+        self.assertGreaterEqual(r["unfrozen_targets"], 1)   # D 自动解除冻结重试
+        rows = {x["video_id"]: x for x in storage.list_upload_targets(tid)}
+        self.assertEqual(rows["V1"]["status"], "pending")               # B 已重置待重试
+        self.assertGreater(int(rows["V2"].get("ignored_at") or 0), 0)   # C 已归档
+        self.assertEqual(rows["V3"]["status"], "pending")               # D 已解冻待重试
+        self.assertEqual(int(rows["V3"].get("frozen_at") or 0), 0)
+        self.assertIn("自动归档不可用计划", r["summary"])
+        self.assertIn("解除冻结并重试", r["summary"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
