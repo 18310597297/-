@@ -313,7 +313,7 @@ def _normalized_copy(src: Path, *, width: int | None = None, height: int | None 
     return out, ""
 
 
-def _prepare_upload_source(path: Path):
+def _prepare_upload_source(path: Path, task_id: str = ""):
     """上传前统一本地兼容处理：
 
     - 分辨率/比例不符 → 按竖版 9:16 / 横版 16:9 与分辨率范围转码；
@@ -324,6 +324,8 @@ def _prepare_upload_source(path: Path):
     """
     path = Path(path)
     if not path.exists():
+        _LOG.warning("[素材预处理] task=%s file=%s action=error err=本地视频不存在",
+                     task_id, path)
         return None, "", f"本地视频不存在：{path}"
     notes: list[str] = []
     size = _mp4_frame_size(str(path)) or (0, 0)
@@ -332,6 +334,8 @@ def _prepare_upload_source(path: Path):
     problem = _spec_problem(width, height)
     if problem:
         if not UPSCALE_ENABLED:
+            _LOG.warning("[素材预处理] task=%s file=%s action=reject res=%dx%d problem=%s",
+                         task_id, path.name, width, height, problem)
             return None, "", f"本地素材不合规，未上传：{path.name}（{problem}）"
         if width >= height:  # 横版
             tw, th = SPEC_HORIZONTAL[0], SPEC_HORIZONTAL[1]
@@ -373,25 +377,45 @@ def _prepare_upload_source(path: Path):
     if oversize:
         notes.append(f"大小 {file_bytes / 1048576:.0f}MB 超过 1000MB→重编码")
 
+    brief = (f"size={file_bytes / 1048576:.1f}MB dur={dur:.1f}s res={width}x{height} "
+             f"video_kbps={video_kbps if video_kbps is not None else '未知'} "
+             f"overall_kbps={overall_kbps:.0f}")
     if not (tw or th or max_secs or pad_to or low_bitrate or oversize):
+        _LOG.info("[素材预处理] task=%s file=%s %s action=keep（无需处理，原片上传）",
+                  task_id, path.name, brief)
         return path, "", ""
 
     out, err = _normalized_copy(path, width=tw, height=th, pad_to=pad_to, max_secs=max_secs)
     if out is None:
+        _LOG.warning("[素材预处理] task=%s file=%s %s action=transcode_failed notes=%s err=%s",
+                     task_id, path.name, brief, "；".join(notes), err)
         return None, "", f"本地素材处理失败：{path.name}（{'；'.join(notes)}；{err}）"
     out_size = _mp4_frame_size(str(out)) or (0, 0)
     if _spec_problem(out_size[0], out_size[1]):
+        _LOG.warning("[素材预处理] task=%s file=%s %s action=still_invalid out_res=%dx%d notes=%s",
+                     task_id, path.name, brief, out_size[0], out_size[1], "；".join(notes))
         return None, "", f"处理后仍不合规：{path.name}（{out_size[0]}x{out_size[1]}）"
     out_meta = _probe_media_meta(out)
     out_dur = float(out_meta.get("duration") or 0) or _mp4_duration(str(out))
     if out_dur and out_dur < SPEC_MIN_SECONDS - 0.05:
+        _LOG.warning("[素材预处理] task=%s file=%s %s action=still_invalid out_dur=%.2fs notes=%s",
+                     task_id, path.name, brief, out_dur, "；".join(notes))
         return None, "", f"处理后时长仍不足 {int(SPEC_MIN_SECONDS)}s：{path.name}（{out_dur:.1f}s）"
     if out_dur and out_dur > SPEC_MAX_SECONDS + 0.05:
+        _LOG.warning("[素材预处理] task=%s file=%s %s action=still_invalid out_dur=%.2fs notes=%s",
+                     task_id, path.name, brief, out_dur, "；".join(notes))
         return None, "", f"处理后时长仍超限：{path.name}（{out_dur:.1f}s）"
     out_vk = out_meta.get("video_kbps")
     if not out_vk or float(out_vk) < SPEC_SAFE_MIN_KBPS:
+        _LOG.warning("[素材预处理] task=%s file=%s %s action=still_invalid out_kbps=%s notes=%s",
+                     task_id, path.name, brief, out_vk, "；".join(notes))
         return None, "", (f"处理后码率仍偏低：{path.name}"
                           f"（{(out_vk or 0)}kbps < 安全阈值 {SPEC_SAFE_MIN_KBPS}kbps）")
+    _LOG.info("[素材预处理] task=%s file=%s %s action=transcode notes=%s output=%s "
+              "out_size=%.1fMB out_dur=%.1fs out_kbps=%s out_res=%dx%d",
+              task_id, path.name, brief, "；".join(notes), out,
+              (out.stat().st_size / 1048576.0 if out.exists() else 0.0),
+              out_dur or 0.0, out_vk, out_size[0], out_size[1])
     return out, f"（{'；'.join(notes)} 后上传）", ""
 
 
@@ -1722,7 +1746,7 @@ def _ensure_target_advertiser(tab, advertiser_id: str, url: str) -> dict:
 
 
 def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str,
-                      tab=None) -> dict:
+                      tab=None, task_id: str = "") -> dict:
     """上传一个视频到指定计划素材。返回 {status, ad_id, video_id, message}。
 
     tab：调用方分配的**专用上传标签**（由 main 创建并在整轮回传后关闭）；
@@ -1730,13 +1754,19 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
     """
     vid_id = Path(video_path).stem
     if not Path(video_path).exists():
+        _LOG.warning("[单条上传] task=%s adv=%s ad=%s file=%s status=failed err=本地视频不存在",
+                     task_id, advertiser_id, plan_id, video_path)
         return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                 "message": f"本地视频不存在：{video_path}"}
-    path, _upscaled_note, _prep_err = _prepare_upload_source(Path(video_path))
+    path, _upscaled_note, _prep_err = _prepare_upload_source(Path(video_path), task_id=task_id)
     if path is None:
+        _LOG.warning("[单条上传] task=%s adv=%s ad=%s file=%s status=rejected_spec err=%s",
+                     task_id, advertiser_id, plan_id, Path(video_path).name, _prep_err)
         return {"status": "rejected_spec", "ad_id": str(plan_id),
                 "video_id": vid_id, "material_id": None,
                 "message": f"本地预处理失败，未上传：{_prep_err}"}
+    _LOG.info("[单条上传开始] task=%s adv=%s ad=%s file=%s prepared=%s note=%s",
+              task_id, advertiser_id, plan_id, Path(video_path).name, path, _upscaled_note)
     name = path.name
     _adv_note = ""  # 子账号校验的降级说明（读不到当前子账号时记录，随结果消息透出）
     # 必须使用 BrowserSession 在目标 profile/context 中分配的工作标签；
@@ -2115,7 +2145,8 @@ def _batch_reject_rows(tab) -> list:
     return [str(x) for x in rows if str(x).strip()]
 
 
-def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, tab=None) -> list:
+def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths,
+                      tab=None, task_id: str = "") -> list:
     """一次打开上传抽屉，把同一计划下多个视频批量提交（减少反复跳转/开关抽屉）。
 
     返回与 video_paths 等长、同顺序的结果列表；每个元素结构同 upload_plan_video。
@@ -2128,16 +2159,24 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, ta
     # 平台「添加视频」一次最多同时选 10 个文件，超过会被弹窗截断只传前 10 个；
     # 这里拆成 ≤10 个一组依次上传，结果按原顺序合并。
     if n > MAX_FILES_PER_BATCH:
+        _LOG.info("[批量上传分批] task=%s adv=%s ad=%s total=%d chunk_size=%d",
+                  task_id, advertiser_id, plan_id, n, MAX_FILES_PER_BATCH)
         merged: list = []
         for start in range(0, n, MAX_FILES_PER_BATCH):
             chunk = paths[start:start + MAX_FILES_PER_BATCH]
             merged.extend(upload_plan_batch(
-                session, advertiser_id, plan_id, [str(x) for x in chunk], tab=tab))
+                session, advertiser_id, plan_id, [str(x) for x in chunk],
+                tab=tab, task_id=task_id))
         return merged
+    _LOG.info("[批量上传开始] task=%s adv=%s ad=%s files=%d names=%s",
+              task_id, advertiser_id, plan_id, n,
+              ",".join(p.name for p in paths)[:500])
     out: list = [None] * n
     adv_note = ""
 
     def _err_rest(status: str, msg: str) -> list:
+        _LOG.warning("[批量上传失败] task=%s adv=%s ad=%s files=%d status=%s msg=%s",
+                     task_id, advertiser_id, plan_id, n, status, msg[:500])
         for i in range(n):
             if out[i] is None:
                 out[i] = {"status": status, "ad_id": str(plan_id),
@@ -2147,11 +2186,15 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths, ta
     prepared = []  # (idx, 真实上传路径, 原始video_id, 处理说明)
     for i, p in enumerate(paths):
         if not p.exists():
+            _LOG.warning("[批量上传预处理] task=%s adv=%s ad=%s file=%s status=failed err=本地视频不存在",
+                         task_id, advertiser_id, plan_id, p.name)
             out[i] = {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                       "material_id": None, "message": f"本地视频不存在：{p}"}
             continue
-        up, note, err = _prepare_upload_source(p)
+        up, note, err = _prepare_upload_source(p, task_id=task_id)
         if up is None:
+            _LOG.warning("[批量上传预处理] task=%s adv=%s ad=%s file=%s status=rejected_spec err=%s",
+                         task_id, advertiser_id, plan_id, p.name, err)
             out[i] = {"status": "rejected_spec", "ad_id": str(plan_id),
                       "video_id": p.stem, "material_id": None,
                       "message": f"本地预处理失败，未上传：{err}"}
@@ -2310,6 +2353,10 @@ return (function(pid){
         clicked_upload, click_err = _click_upload_entry(
             tab, [str(p) for _, p, _, _ in to_upload])
         if not clicked_upload:
+            _LOG.warning("[批量上传点击失败] task=%s adv=%s ad=%s files=%s err=%s",
+                         task_id, advertiser_id, plan_id,
+                         ",".join(p.name for _, p, _, _ in to_upload)[:300],
+                         click_err or "点击未触发上传")
             return _err_rest("failed", f"点击上传失败：{click_err or '点击未触发上传'}")
 
         names = [p.name for _, p, _, _ in to_upload]
@@ -2321,9 +2368,14 @@ return (function(pid){
         seen = False
         reject_msg = ""
         reject_rows: list = []
+        last_body = ""
+        _LOG.info("[批量上传等待] task=%s adv=%s ad=%s need=%d wait=%.0fs names=%s",
+                  task_id, advertiser_id, plan_id, need, wait_secs,
+                  ",".join(names)[:400])
         while time.time() < end:
             try:
                 body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                last_body = body
             except Exception:
                 body = ""
             if "最多同时可选" in body:
@@ -2381,6 +2433,14 @@ return (function(pid){
             }
             if not rejected_set and need == 1:
                 rejected_set = {to_upload[0][0]}
+            _LOG.warning(
+                "[批量上传平台拒收] task=%s adv=%s ad=%s keyword=%s "
+                "reject_rows=%s rejected_files=%s all_files=%s",
+                task_id, advertiser_id, plan_id, reject_msg,
+                json.dumps(reject_rows[:4], ensure_ascii=False)[:800],
+                ",".join(p.name for idx, p, vid, note in to_upload if idx in rejected_set)[:400],
+                ",".join(names)[:400],
+            )
             if rejected_set:
                 for idx, p, vid, note in to_upload:
                     if idx in rejected_set:
@@ -2393,22 +2453,38 @@ return (function(pid){
                 remain = [(idx, p) for idx, p, vid, note in to_upload
                           if idx not in rejected_set]
                 if remain:
+                    _LOG.info(
+                        "[批量上传拒收后重试其它文件] task=%s adv=%s ad=%s remain=%s",
+                        task_id, advertiser_id, plan_id,
+                        ",".join(p.name for _, p in remain)[:400],
+                    )
                     rr = upload_plan_batch(
                         session, advertiser_id, plan_id,
-                        [str(p) for _, p in remain], tab=tab)
+                        [str(p) for _, p in remain], tab=tab, task_id=task_id)
                     for (_idx, _p), _r in zip(remain, rr or []):
                         out[_idx] = _r
                 return out
             # 页面只给报错文案、定位不到具体文件：逐个上传隔离坏文件，避免整批失败
+            _LOG.warning(
+                "[批量上传拒收无法定位文件] task=%s adv=%s ad=%s 改为逐个上传隔离 files=%s",
+                task_id, advertiser_id, plan_id, ",".join(names)[:400],
+            )
             for idx, p, vid, note in to_upload:
                 if out[idx] is not None:
                     continue
-                rr = upload_plan_batch(session, advertiser_id, plan_id, [str(p)], tab=tab)
+                rr = upload_plan_batch(
+                    session, advertiser_id, plan_id, [str(p)], tab=tab, task_id=task_id)
                 out[idx] = (rr[0] if rr else {
                     "status": "failed", "ad_id": str(plan_id), "video_id": vid,
                     "material_id": None, "message": f"平台拒绝素材（{reject_msg}）：{p.name}"})
             return out
         if not seen:
+            _LOG.warning(
+                "[批量上传等待超时/未完成勾选] task=%s adv=%s ad=%s need=%d wait=%.0fs "
+                "last_body=%s",
+                task_id, advertiser_id, plan_id, need, wait_secs,
+                last_body[:600].replace("\n", " | "),
+            )
             return _err_rest("failed", "批量上传后文件未全部出现在列表或未完成勾选")
 
         time.sleep(1)
@@ -2513,6 +2589,13 @@ return (function(pid){
             for idx, p, vid, note in to_upload:
                 if not (p.name in material_body or vid in material_body):
                     missing_set.add(idx)
+        _LOG.info(
+            "[批量上传结果汇总] task=%s adv=%s ad=%s need=%d before=%s after=%s added=%d "
+            "new_ids=%d success_toast=%s name_seen=%s material_id=%s missing=%s",
+            task_id, advertiser_id, plan_id, need, before_count, after_count, added,
+            len(new_ids), success_toast, name_seen, material_id,
+            ",".join(p.name for idx, p, vid, note in to_upload if idx in missing_set)[:400],
+        )
         for idx, p, vid, note in to_upload:
             if idx in missing_set:
                 out[idx] = {
@@ -2538,5 +2621,8 @@ return (function(pid){
                         "message": msg}
         return out
     except Exception as e:  # noqa: BLE001
+        _LOG.exception("[批量上传异常] task=%s adv=%s ad=%s files=%s err=%s",
+                       task_id, advertiser_id, plan_id,
+                       ",".join(p.name for p in paths)[:400], str(e)[:300])
         return _err_rest("failed", f"计划素材批量上传异常：{str(e).splitlines()[0][:200]}")
 

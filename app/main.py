@@ -54,8 +54,9 @@ def _setup_file_logging() -> None:
             ):
                 _LOG.setLevel(logging.INFO)
                 return
+        # 详细诊断日志量较大：20MB × 5 轮转，保留最近约 100MB 日志
         fh = RotatingFileHandler(
-            log_path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+            log_path, maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8")
         fh.setFormatter(logging.Formatter(
             "%(asctime)s %(levelname)s %(name)s %(message)s"))
         for name in names:
@@ -81,6 +82,88 @@ _JOBS_LOCK = threading.Lock()
 # DrissionPage 单例 session 的创建锁：同一时刻只允许一个后台任务占用浏览器。
 _SESSION_LOCK = threading.Lock()
 _BROWSER_BUSY = threading.Lock()
+
+
+def write_upload_diagnostics(task_id: str, stage: str = "") -> str:
+    """写出某任务回传诊断文件并把失败分组/明细摘要写入 app.log。
+
+    推翻待回传/失败的 upload_targets（状态、尝试次数、错误信息）与最近非成功素材记录，
+    写到 data/logs/diagnostics/upload_diag_<task_id>.json，便于只凭日志定位失败原因。
+    """
+    try:
+        from collections import Counter
+        summary = {}
+        try:
+            summary = storage.upload_targets_summary(task_id)
+        except Exception:  # noqa: BLE001
+            summary = {}
+        with storage.conn() as c:
+            rows = [dict(r) for r in c.execute(
+                "SELECT id, product_id, advertiser_id, advertiser_name, ad_id, video_id, "
+                "file_path, status, attempts, error, material_id, updated_at "
+                "FROM upload_targets WHERE task_id=? ORDER BY id",
+                (task_id,),
+            ).fetchall()]
+            mrows = [dict(r) for r in c.execute(
+                "SELECT id, product_id, advertiser_id, ad_id, video_id, file_path, "
+                "status, message, created_at FROM materials WHERE task_id=? "
+                "ORDER BY id DESC LIMIT 3000",
+                (task_id,),
+            ).fetchall()]
+        ok_statuses = {"uploaded", "verified", "skipped_already_present", "skipped"}
+        non_ok = [r for r in rows if str(r.get("status") or "") not in ok_statuses]
+        # 失败/异常优先排前，便于直接看最关键的
+        prio = {"rejected_spec": 0, "failed": 1, "no_plan": 2, "running": 3, "pending": 4}
+        non_ok.sort(key=lambda r: (prio.get(str(r.get("status") or ""), 9), int(r.get("id") or 0)))
+        status_counts = dict(Counter(str(r.get("status") or "") for r in rows))
+        err_groups = Counter(
+            (str(r.get("status") or ""),
+             (str(r.get("error") or "").strip().splitlines()[0][:160] or "(无错误信息)"))
+            for r in non_ok
+        )
+        non_ok_mats = [m for m in mrows
+                       if str(m.get("status") or "") not in ok_statuses][:1000]
+        payload = {
+            "task_id": task_id,
+            "stage": stage,
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "summary": summary,
+            "status_counts": status_counts,
+            "non_success_count": len(non_ok),
+            "error_groups": [
+                {"status": st, "count": n, "error": err}
+                for (st, err), n in err_groups.most_common(80)
+            ],
+            "non_success_targets": non_ok[:3000],
+            "recent_materials_non_success": non_ok_mats,
+        }
+        out_dir = config.DATA_DIR / "logs" / "diagnostics"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"upload_diag_{task_id}.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        _LOG.info(
+            "[回传诊断汇总] task=%s stage=%s summary=%s 非成功目标=%d 诊断文件=%s",
+            task_id, stage, json.dumps(summary, ensure_ascii=False), len(non_ok), path,
+        )
+        for g in payload["error_groups"][:20]:
+            _LOG.warning(
+                "[回传诊断分组] task=%s status=%s count=%d error=%s",
+                task_id, g["status"], g["count"], g["error"],
+            )
+        for r in non_ok[:40]:
+            _LOG.warning(
+                "[回传诊断明细] task=%s pid=%s adv=%s adv_name=%s ad=%s video=%s "
+                "status=%s attempts=%s file=%s error=%s",
+                task_id, r.get("product_id"), r.get("advertiser_id"),
+                r.get("advertiser_name"), r.get("ad_id"), r.get("video_id"),
+                r.get("status"), r.get("attempts"),
+                os.path.basename(str(r.get("file_path") or "")),
+                str(r.get("error") or "")[:500],
+            )
+        return str(path)
+    except Exception as e:  # noqa: BLE001 - 诊断日志失败不能影响主流程
+        _LOG.warning("[回传诊断] 写入失败 task=%s err=%s", task_id, str(e)[:200])
+        return ""
 
 
 def _task_out_dir(task_id: str) -> Path:
@@ -4929,6 +5012,12 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 )
             except Exception:  # noqa: BLE001
                 pass
+            _LOG.log(
+                logging.INFO if status in ("uploaded", "skipped_already_present") else logging.WARNING,
+                "[回传结果] task=%s pid=%s adv=%s ad=%s video=%s file=%s status=%s material_id=%s msg=%s",
+                task_id, pid, adv, str(r.get("ad_id") or ad_id),
+                local_id, os.path.basename(fp), status, mid, msg[:500],
+            )
             with upload_stats_lock:
                 upload_stats["total"] += 1
                 if status == "uploaded":
@@ -5001,6 +5090,11 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 seen_vid.add(local_id)
                 vids.append({"file": fp, "video_id": local_id})
             if not vids:
+                _LOG.warning(
+                    "[自动回传跳过] task=%s pid=%s 没有可用本地视频（db_videos=%d raw=%d，"
+                    "可能文件缺失或路径不存在）",
+                    task_id, pid, len(raw_vids), len(res.get("videos") or []),
+                )
                 return
             with live_lock:
                 upload_live.update({
@@ -5014,9 +5108,20 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 include_zero_order_plans=bool(getattr(config, "UPLOAD_INCLUDE_ZERO_ORDER_PLANS", False)),
             )
             owners = _product_upload_owners(pid)
+            _LOG.info(
+                "[自动回传准备] task=%s pid=%s owners=%s videos=%d "
+                "targets=%s pending=%s existing=%s",
+                task_id, pid,
+                ",".join(str(x.get("advertiser_id") or "") for x in owners),
+                len(vids), json.dumps(ts, ensure_ascii=False), ts.get("existing"), ts.get("skipped"),
+            )
             if not owners or not int(ts.get("targets") or 0):
                 msg = ("未找到该商品的有单子账号" if not owners
                        else "未找到该商品在有单子账号下的有单计划（0 单计划默认不回传）")
+                _LOG.warning(
+                    "[自动回传准备] task=%s pid=%s 无回传目标：owners=%d targets=%s msg=%s",
+                    task_id, pid, len(owners), ts.get("targets"), msg,
+                )
                 for v in vids:
                     with upload_stats_lock:
                         upload_stats["no_plan"] += 1
@@ -5056,16 +5161,26 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 if len(items) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
                     try:
                         brs = upload_plan_mod.upload_plan_batch(
-                            session, adv, ad_id, [x["file_path"] for x in items], tab=tab_obj)
-                    except Exception:  # noqa: BLE001
+                            session, adv, ad_id, [x["file_path"] for x in items],
+                            tab=tab_obj, task_id=task_id)
+                    except Exception as e:  # noqa: BLE001
+                        _LOG.exception(
+                            "[自动批量上传异常] task=%s adv=%s ad=%s files=%d err=%s",
+                            task_id, adv, ad_id, len(items), str(e)[:300])
                         brs = None
                     if isinstance(brs, list) and len(brs) == len(items):
                         pairs = list(zip(items, brs))
+                    else:
+                        _LOG.warning(
+                            "[自动批量上传结果不符回退单条] task=%s adv=%s ad=%s want=%d got=%s",
+                            task_id, adv, ad_id, len(items),
+                            (len(brs) if isinstance(brs, list) else type(brs).__name__))
                 if not pairs:
                     for it in items:
                         try:
                             r = upload_plan_video(
-                                session, adv, ad_id, it["file_path"], tab=tab_obj)
+                                session, adv, ad_id, it["file_path"], tab=tab_obj,
+                                task_id=task_id)
                         except Exception as e:  # noqa: BLE001
                             r = {"status": "failed", "ad_id": ad_id,
                                  "video_id": it["video_id"],
@@ -5110,8 +5225,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 try:
                     _upload_one_result(item)
                 except Exception as e:  # noqa: BLE001
-                    _LOG.warning("自动回传商品异常 task=%s pid=%s: %s",
-                                 task_id, (item or {}).get("product_id"), str(e)[:160])
+                    _LOG.exception("自动回传商品异常 task=%s pid=%s: %s",
+                                   task_id, (item or {}).get("product_id"), str(e)[:300])
                 finally:
                     upload_queue.task_done()
 
@@ -5121,6 +5236,13 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     return
                 if res.get("status") == "skipped" and not (res.get("videos") or []):
                     return
+                _LOG.info(
+                    "[下载结果] task=%s pid=%s status=%s videos=%d skipped_existing=%s "
+                    "message=%s",
+                    task_id, res.get("product_id"), res.get("status"),
+                    len(res.get("videos") or []), res.get("skipped_existing"),
+                    str(res.get("message") or "")[:300],
+                )
                 with persist_lock:
                     _persist_download_detail(
                         task_id, {"results": [res]}, [], acc_name,
@@ -5612,6 +5734,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                      upload=up_summary, auto_upload=(upload_thread is not None),
                      remaining_uploads=int(_upload_left),
                      upload_live=_upload_live_snapshot())
+            write_upload_diagnostics(task_id, "auto_no_channel")
             return
         _up_needs_retry = bool(upload_thread is not None
                                and (_upload_left > 0 or _upload_reject > 0))
@@ -5629,6 +5752,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                  detail={k: detail.get(k) for k in ("done", "no_data", "failed", "skipped",
                                                      "videos_downloaded", "skipped_existing",
                                                      "bytes", "quota", "concurrency", "shops")})
+        write_upload_diagnostics(task_id, "auto_final")
     except Exception as e:
         _LOG.exception("多标签并行下载失败 task=%s", task_id)
         try:
@@ -5654,6 +5778,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         _set_job(task_id, stage="download", running=False,
                  message="多标签并行下载失败：" + str(e).splitlines()[0][:120],
                  error=str(e)[:500], trace=traceback.format_exc()[-1500:])
+        write_upload_diagnostics(task_id, "auto_error")
     finally:
         # 下载结束（成功/失败/不可用）自动关闭本次临时打开的罗盘标签，并关闭整个 9223 Chrome，
         # 避免遗留大量 Chrome 弹窗或报错后浏览器仍在后台操作；后续回传阶段会按需自动重新打开 Chrome。
@@ -6117,10 +6242,17 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
     # 视频按 (子账号, 商品) 归组；历史空 advertiser_id 仅在「唯一归属」时回填
     videos_by_key: Dict[Tuple[str, str], list] = {}
     ambiguous: List[dict] = []
+    missing_file_videos = 0
     for v in storage.list_videos(task_id):
         pid = str(v.get("product_id") or "")
         fp = str(v.get("file_path") or "")
         if not pid or not fp or not os.path.exists(fp):
+            missing_file_videos += 1
+            _LOG.warning(
+                "[回传跳过-文件缺失] task=%s pid=%s adv=%s video=%s file=%s exists=%s",
+                task_id, pid, v.get("advertiser_id"), v.get("video_id"), fp,
+                bool(fp and os.path.exists(fp)),
+            )
             continue
         adv = str(v.get("advertiser_id") or "")
         if adv:
@@ -6206,10 +6338,20 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
 
     keys = pending_keys[: body.limit]
     remaining_keys = max(0, len(pending_keys) - len(keys))
+    _LOG.info(
+        "[手动回传规划] task=%s keys_all=%d pending_keys=%d batch_keys=%d remaining_keys=%d "
+        "missing_file_videos=%d ambiguous=%d dry_run=%s limit=%s",
+        task_id, len(keys_all), len(pending_keys), len(keys), remaining_keys,
+        missing_file_videos, len(ambiguous), bool(body.dry_run), body.limit,
+    )
 
     targets: List[tuple] = []
     for key in keys:
         chosen = _plans_for_key(key)
+        _LOG.info(
+            "[手动回传计划分配] task=%s adv=%s pid=%s videos=%d plans=%d orders=%d",
+            task_id, key[0], key[1], len(videos_by_key.get(key, [])), len(chosen), _key_orders(key),
+        )
         if not chosen:
             targets.append((key, None))
         for p in chosen:
@@ -6231,6 +6373,10 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         vids = videos_by_key.get(key, [])
         if not plan:
             msg_no_plan = "未找到该商品在该子账号下的有单计划（0 单计划默认不回传）"
+            _LOG.warning(
+                "[回传无计划] task=%s adv=%s pid=%s videos=%d msg=%s",
+                task_id, adv, pid, len(vids), msg_no_plan,
+            )
             results.append({"product_id": pid, "ad_id": "", "advertiser_id": adv,
                             "advertiser_name": adv_names.get(adv, ""),
                             "status": "failed", "message": msg_no_plan})
@@ -6404,6 +6550,14 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                     }])
                 except Exception:  # noqa: BLE001
                     pass
+            _LOG.log(
+                logging.INFO if r_status in ("uploaded", "skipped_already_present") else logging.WARNING,
+                "[回传结果] task=%s pid=%s adv=%s ad=%s video=%s file=%s status=%s material_id=%s msg=%s",
+                task_id, j.get("product_id"), j.get("advertiser_id"),
+                str(r.get("ad_id") or j.get("ad_id")),
+                str(r.get("video_id") or j.get("video_id")),
+                os.path.basename(fp), r_status, material_id, r_msg[:500],
+            )
             up_total = max(len(planned), len(results))
             up_msg = (f"千川回传中：已处理 {len(results)}/{up_total} 条，"
                       f"成功 {uploaded}，跳过已存在 {skipped}，"
@@ -6452,8 +6606,13 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                     try:
                         brs = batch_fn(session, plan_jobs[0]["advertiser_id"],
                                        plan_jobs[0]["ad_id"],
-                                       [j["video_file"] for j in plan_jobs], tab=my_tab)
-                    except Exception:  # noqa: BLE001
+                                       [j["video_file"] for j in plan_jobs], tab=my_tab,
+                                       task_id=task_id)
+                    except Exception as e:  # noqa: BLE001
+                        _LOG.exception(
+                            "[手动批量上传异常] task=%s adv=%s ad=%s files=%d err=%s",
+                            task_id, plan_jobs[0].get("advertiser_id"),
+                            plan_jobs[0].get("ad_id"), len(plan_jobs), str(e)[:300])
                         brs = None
                     if isinstance(brs, list) and len(brs) == len(plan_jobs):
                         batch_ok = True
@@ -6461,11 +6620,17 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                             _record(j, r)
                     if batch_ok:
                         continue
+                    _LOG.warning(
+                        "[手动批量上传结果不符回退单条] task=%s adv=%s ad=%s want=%d got=%s",
+                        task_id, plan_jobs[0].get("advertiser_id"),
+                        plan_jobs[0].get("ad_id"), len(plan_jobs),
+                        (len(brs) if isinstance(brs, list) else type(brs).__name__))
                     # 批量异常/结果数量不符：逐视频回退单条上传
                     for j in plan_jobs:
                         try:
                             r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
-                                                  j["video_file"], tab=my_tab)
+                                                  j["video_file"], tab=my_tab,
+                                                  task_id=task_id)
                         except Exception as e:  # noqa: BLE001
                             r = {"status": "failed", "ad_id": j["ad_id"],
                                  "video_id": j["video_id"],
@@ -6476,7 +6641,8 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                 for j in plan_jobs:  # 计划内的各个视频（顺序）
                     try:
                         r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
-                                              j["video_file"], tab=my_tab)
+                                              j["video_file"], tab=my_tab,
+                                              task_id=task_id)
                     except Exception as e:  # noqa: BLE001
                         # 单个视频异常不能吞掉结果：转成 failed 记录，该计划剩余视频继续。
                         r = {"status": "failed", "ad_id": j["ad_id"],
@@ -6550,6 +6716,10 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
     def _sync_upload() -> None:
         _set_job(task_id, upload=dict(upload))
 
+    _LOG.info(
+        "[手动回传开始] task=%s account=%s dry_run=%s limit=%s video_dir=%s",
+        task_id, account, bool(body.dry_run), body.limit, video_dir,
+    )
     try:
         vl_result = _upload_plan_material(task_id, body, account, video_dir)
         if isinstance(vl_result, dict):
@@ -6590,19 +6760,32 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
         if upload.get("skipped_ambiguous", 0) > 0:
             # 历史视频无子账号归属且商品对应多个子账号：不猜测，明确告知
             msg += f"；另有 {upload['skipped_ambiguous']} 条历史视频子账号归属不明（商品对应多个子账号），已跳过"
+        _LOG.info(
+            "[手动回传结束] task=%s status=%s msg=%s uploaded=%s skipped=%s "
+            "rejected=%s failed=%s remaining_keys=%s pending_keys_total=%s batch_keys=%s",
+            task_id, status, msg[:500], upload["uploaded"], upload.get("skipped", 0),
+            upload.get("rejected", 0), upload["failed"],
+            summary.get("remaining_keys"), summary.get("pending_keys_total"),
+            summary.get("batch_keys"),
+        )
         _set_job(task_id, stage="upload_done", running=False, upload=summary,
                  error=None, message=msg)
         storage.update_task(task_id, status=status, stage="upload_done", message=msg[:300])
+        write_upload_diagnostics(task_id, "manual_final")
     except HTTPException as e:
         msg = f"HTTP {e.status_code}: {e.detail}"
+        _LOG.warning("[手动回传异常] task=%s HTTP %s: %s", task_id, e.status_code, str(e.detail)[:500])
         _set_job(task_id, stage="upload", running=False, error=msg[:500],
                  trace=traceback.format_exc()[:3000], upload=dict(upload))
         storage.update_task(task_id, status="failed", message=msg[:300])
+        write_upload_diagnostics(task_id, "manual_error")
     except Exception as e:  # noqa: BLE001
         msg = f"{type(e).__name__}: {e}"
+        _LOG.exception("[手动回传异常] task=%s err=%s", task_id, msg[:500])
         _set_job(task_id, stage="upload", running=False, error=msg[:500],
                  trace=traceback.format_exc()[:3000], upload=dict(upload))
         storage.update_task(task_id, status="failed", message=msg[:300])
+        write_upload_diagnostics(task_id, "manual_error")
 
 
 def _resolve_upload_account(account: Optional[str]) -> Tuple[str, str]:
