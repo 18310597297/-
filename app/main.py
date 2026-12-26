@@ -7214,41 +7214,7 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                                 "file": os.path.basename(fp), "status": "planned",
                                 "message": "dry-run：未提交计划素材"})
                 continue
-            if any(storage.material_exists_for_plan(ad_id, k) for k in _video_keys(v)):
-                skipped += 1
-                r = {"product_id": pid, "ad_id": ad_id, "advertiser_id": advertiser_id,
-                     "file": os.path.basename(fp), "video_id": local_id,
-                     "status": "skipped_already_present",
-                     "message": "同计划已存在该视频，跳过（不重复上传）"}
-                results.append(r)
-                # 把「已存在跳过」也记为成功态，下次不再重复检查
-                try:
-                    storage.record_uploaded_material(
-                        task_id, pid, fp, name=os.path.basename(fp),
-                        video_id=local_id, advertiser_id=advertiser_id,
-                        status="skipped_already_present",
-                        message=str(r.get("message") or ""),
-                        ad_id=ad_id, target_kind="plan_creative", profile=account)
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    storage.upsert_upload_targets([{
-                        "task_id": task_id, "product_id": pid,
-                        "advertiser_id": advertiser_id,
-                        "advertiser_name": adv_names.get(advertiser_id, ""),
-                        "ad_id": ad_id, "video_id": local_id, "file_path": fp,
-                        "status": "skipped_already_present",
-                        "error": str(r.get("message") or ""),
-                    }])
-                except Exception:  # noqa: BLE001
-                    pass
-                _set_job(task_id, upload={
-                    "target": "plan", "dry_run": False,
-                    "total_plans": len(planned), "done_plans": len(results),
-                    "uploaded": uploaded, "failed": failed, "skipped": skipped,
-                    "rejected_spec": rejected, "current": r,
-                })
-                continue
+            # 需求：计划素材列表里已存在该视频也必须继续真实上传，不做同计划存在性预跳过
             jobs.append(item)
 
     used_account = account

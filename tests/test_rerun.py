@@ -287,7 +287,7 @@ class UploadProgressConsistencyTest(unittest.TestCase):
                 res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
                 if not res.get("remaining_keys") and not res.get("pending_keys_total"):
                     break
-            # P2 的同名视频必须在本任务记一次 skipped_already_present，而不是被 P1 的素材掩盖
+            # P2 的同名视频也必须真实回传（即使同计划已存在同名素材也不预跳过）
             self.assertTrue(storage.material_ok_for_target(
                 tid, "P2", "A1", "AD_SHARED", "v_same",
                 os.path.join(self._vid_dir, "P2", "v_same.mp4")))
@@ -295,7 +295,7 @@ class UploadProgressConsistencyTest(unittest.TestCase):
             self._restore_upload(saved)
         self.assertEqual(self._pending_count(tid), 0)
         flows = {f["product_id"]: f for f in self.main._build_product_flows(tid)["products"]}
-        self.assertEqual(flows["P2"]["videos"][0]["upload_status"], "skipped_already_present")
+        self.assertEqual(flows["P2"]["videos"][0]["upload_status"], "uploaded")
 
     def test_missing_file_and_no_plan_do_not_stay_pending(self) -> None:
         tid = "t_miss"

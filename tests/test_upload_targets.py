@@ -212,7 +212,7 @@ class UpsertAndStorageTest(UploadTargetsTestBase):
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]["error"], "规格不符")
 
-    def test_material_exists_marks_skipped_terminal(self) -> None:
+    def test_material_exists_still_generates_pending(self) -> None:
         self.seed(
             "t1",
             products=[{"product_id": "P1", "advertiser_id": "A1", "orders": 2}],
@@ -228,18 +228,21 @@ class UpsertAndStorageTest(UploadTargetsTestBase):
             [{"video_id": "v1", "file_path": "/tmp/v1.mp4"},
              {"video_id": "v2", "file_path": "/tmp/v2.mp4"}],
         )
-        self.assertEqual(stats["skipped"], 1)
-        self.assertEqual(stats["pending"], 1)
+        # 需求：计划素材里已存在该视频也必须再次真实上传，不能预跳过
+        self.assertEqual(stats["skipped"], 0)
+        self.assertEqual(stats["pending"], 2)
         rows = {r["video_id"]: r for r in storage.list_upload_targets("t1")}
-        self.assertEqual(rows["v1"]["status"], "skipped_already_present")
+        self.assertEqual(rows["v1"]["status"], "pending")
         self.assertEqual(rows["v2"]["status"], "pending")
 
-        # skipped 为终态：再次生成 pending 不降级
+        # uploaded 为终态：再次生成 pending 不降级
+        rows["v1"]["status"] = "uploaded"
+        storage.upsert_upload_targets([rows["v1"]])
         build_product_upload_targets(
             "t1", "P1", [{"video_id": "v1", "file_path": "/tmp/v1.mp4"}]
         )
         rows = {r["video_id"]: r for r in storage.list_upload_targets("t1")}
-        self.assertEqual(rows["v1"]["status"], "skipped_already_present")
+        self.assertEqual(rows["v1"]["status"], "uploaded")
 
     def test_summary_buckets(self) -> None:
         self.seed("t1")

@@ -2259,10 +2259,7 @@ return (function(pid){
             _bb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
             _m = re.search(r"共(\d+)个视频", _bb)
             before_count = int(_m.group(1)) if _m else 0
-            if name in _bb or vid_id in _bb:
-                return {"status": "skipped_already_present", "ad_id": str(plan_id),
-                        "video_id": vid_id, "material_id": "",
-                        "message": f"计划素材列表已存在 {name}，跳过"}
+            # 需求：计划素材列表里已存在同名视频也必须继续真实上传，不做预跳过
         except Exception:
             before_count = 0
         # 3) 添加视频 → 上传视频（真实鼠标点击 + 自动重试/重开抽屉）
@@ -2709,14 +2706,8 @@ return (function(pid){
             before_count = int(_m.group(1)) if _m else 0
         except Exception:
             _bb, before_count = "", 0
-        to_upload = []
-        for idx, p, vid, note in prepared:
-            if p.name in _bb or vid in _bb:
-                out[idx] = {"status": "skipped_already_present", "ad_id": str(plan_id),
-                            "video_id": vid, "material_id": "",
-                            "message": f"计划素材列表已存在 {p.name}，跳过"}
-            else:
-                to_upload.append((idx, p, vid, note))
+        # 需求：计划素材列表里已存在同名视频也必须继续真实上传，不做预跳过
+        to_upload = list(prepared)
         if not to_upload:
             return out
 

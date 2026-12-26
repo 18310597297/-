@@ -75,8 +75,8 @@ def build_product_upload_targets(task_id: str, product_id: str, videos: Iterable
       一个都没有则直接返回全 0 统计（不产生任何目标）；
     - 每个子账号取该子账号+该商品的 plans：默认只用 orders > 0 的计划；
       include_zero_order_plans=True 时，若该子账号没有有单计划则回退使用其全部计划；
-    - 每个 plan × video 一条 target（status=pending）；已有成功素材
-      （storage.material_exists_for_plan）的标记为 skipped_already_present 终态；
+    - 每个 plan × video 一条 target（status=pending）；即使计划素材列表里已有同名视频，
+      也照样生成 pending 目标真实上传一次（不再按 material_exists_for_plan 预先跳过）；
     - videos 元素取 file / file_path 作为 file_path，video_id 缺失时用文件名去后缀。
 
     返回统计 dict：{task_id, product_id, advertisers, plans, targets, written, pending, skipped}。
@@ -119,21 +119,10 @@ def build_product_upload_targets(task_id: str, product_id: str, videos: Iterable
             if not ad_id:
                 continue
             for v in vids:
-                # 同计划已有该视频（跨任务去重）且本任务也已记账时才算跳过；
-                # 否则仍需处理一次，把 skipped_already_present 写进当前任务的素材记录，
-                # 保证前端按本任务统计的待回传口径一致（避免跨任务/跨商品同名视频被误判已完成）。
-                exists = (
-                    storage.material_exists_for_plan(ad_id, v["video_id"])
-                    and storage.material_ok_for_target(
-                        task_id, pid, adv, ad_id,
-                        v["video_id"], v["file_path"],
-                    )
-                )
-                status = STATUS_SKIPPED if exists else STATUS_PENDING
-                if exists:
-                    stats["skipped"] += 1
-                else:
-                    stats["pending"] += 1
+                # 需求：计划素材列表里已存在该视频也必须再真实上传一次，不按素材存在性预跳过；
+                # 本任务内已成功的回传目标由 upsert_upload_targets 的成功终态保护，不会被重复重试。
+                status = STATUS_PENDING
+                stats["pending"] += 1
                 rows.append({
                     "task_id": task_id,
                     "product_id": pid,
