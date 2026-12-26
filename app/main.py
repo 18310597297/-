@@ -5603,7 +5603,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             if ul.get("active") or int(ul.get("processed") or 0) > 0:
                 parts = [f"逐商品回传中：已处理 {int(ul.get('processed') or 0)} 条",
                          f"成功 {int(ul.get('uploaded') or 0)}",
-                         f"跳过已存在 {int(ul.get('skipped') or 0)}"]
+                         f"跳过（计划不可用/授权失效） {int(ul.get('skipped') or 0)}"]
                 if int(ul.get("rejected_spec") or 0):
                     parts.append(f"规格不符 {int(ul.get('rejected_spec') or 0)}")
                 if int(ul.get("failed") or 0):
@@ -6569,7 +6569,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         }
         if upload_thread is not None:
             summary_msg += (f"；逐商品自动回传：成功 {up_summary['uploaded']}，"
-                            f"跳过已存在 {up_summary['skipped']}，"
+                            f"跳过（计划不可用/授权失效） {up_summary['skipped']}，"
                             f"规格不符 {up_summary['rejected_spec']}，"
                             f"失败 {up_summary['failed']}")
             if _upload_timed_out:
@@ -6586,7 +6586,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             up_total = int(upload_stats["total"])
             if upload_thread is not None:
                 upl_txt = (f"已优先补传未完成的回传任务：成功 {up_summary['uploaded']}，"
-                           f"跳过已存在 {up_summary['skipped']}，"
+                           f"跳过（计划不可用/授权失效） {up_summary['skipped']}，"
                            f"规格不符 {up_summary['rejected_spec']}，"
                            f"失败 {up_summary['failed']}")
                 if _upload_left > 0:
@@ -7856,7 +7856,7 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
         elif upload["uploaded"] > 0:
             status = "done"
             msg = (f"计划素材上传完成：成功 {upload['uploaded']}，"
-                   f"跳过已存在 {upload.get('skipped', 0)}，"
+                   f"跳过（计划不可用/授权失效） {upload.get('skipped', 0)}，"
                    f"规格不符 {upload.get('rejected', 0)}，失败 {upload['failed']}")
         elif upload.get("rejected", 0) > 0 and upload["failed"] == 0:
             status = "failed"
@@ -7867,7 +7867,7 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
             msg = f"计划素材上传失败：成功 0，失败 {upload['failed']}"
         elif upload.get("skipped", 0) > 0:
             status = "done"
-            msg = f"计划素材已存在，跳过 {upload['skipped']} 条（未重复上传）"
+            msg = f"计划不可用/授权失效，跳过 {upload['skipped']} 条（按正常结束，不计失败）"
         else:
             status = "no_data"
             msg = "未上传任何计划素材"

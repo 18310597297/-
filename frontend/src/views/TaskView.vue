@@ -213,7 +213,7 @@ const flowSummary = computed(() => {
 const FLOW_LABELS = {
   done: '完成', complete: '完成', partial: '部分完成', quota_limited: '额度受限',
   no_data: '未搜索到', failed: '失败', pending: '待处理', waiting: '等待下载',
-  planned: '待执行', skipped_already_present: '已存在跳过', skipped: '已跳过',
+  planned: '待执行', skipped_already_present: '已跳过（计划不可用）', skipped: '已跳过',
   uploaded: '已上传', verified: '已核验', empty: '未执行/无数据',
   rejected_spec: '规格不符', downloaded: '已下载', downloaded_done: '已下载',
   unsupported: '不支持下载', skipped_unsupported: '不支持(已跳过)',
@@ -1169,7 +1169,7 @@ onBeforeUnmount(() => {
           <div class="simple-stat">
             <div class="simple-stat-label">已回传</div>
             <div class="simple-stat-value">{{ uploadedTotal }}</div>
-            <div class="simple-stat-hint">已存在跳过 {{ flowSummary.skipped }} 条</div>
+            <div class="simple-stat-hint">计划不可用/授权失效跳过 {{ flowSummary.skipped }} 条</div>
           </div>
           <div class="simple-stat" :class="{ warn: needFixCount > 0 }">
             <div class="simple-stat-label">需要处理</div>
@@ -1232,12 +1232,12 @@ onBeforeUnmount(() => {
           <div class="row tight" style="margin-top: 6px; flex-wrap: wrap">
             <span class="pill info">已下载 {{ flowSummary.videos }}</span>
             <span class="pill ok">已上传 {{ flowSummary.uploaded }}</span>
-            <span class="pill info">已存在跳过 {{ flowSummary.skipped }}</span>
+            <span class="pill info">计划不可用跳过 {{ flowSummary.skipped }}</span>
             <span v-if="flowSummary.rejected" class="pill danger">规格不符 {{ flowSummary.rejected }}</span>
             <span v-if="flowSummary.failed" class="pill danger">失败 {{ flowSummary.failed }}</span>
             <span v-if="flowSummary.downloadIssues" class="pill warn">下载异常/不支持 {{ flowSummary.downloadIssues }}</span>
             <span class="pill" :class="flowSummary.pendingUpload ? 'warn' : 'muted'">待回传 {{ flowSummary.pendingUpload }}</span>
-            <span class="small muted">状态机制：已下载成功 / 已上传 / 已存在跳过的数据再次执行时自动跳过，不重复处理</span>
+            <span class="small muted">状态机制：已下载成功 / 已上传 / 计划不可用跳过的数据再次执行时自动跳过，不重复处理；计划素材已存在仍会真实上传</span>
           </div>
         </div>
         <div class="card-actions">
@@ -1472,7 +1472,7 @@ onBeforeUnmount(() => {
             <tr>
               <th>子账号</th>
               <th class="num">计划数</th><th class="num">视频数</th>
-              <th class="num">已回传</th><th class="num">跳过已存在</th><th class="num">规格不符</th>
+              <th class="num">已回传</th><th class="num">计划不可用跳过</th><th class="num">规格不符</th>
               <th class="num">失败</th><th class="num">待回传</th>
             </tr>
           </thead>
@@ -1508,7 +1508,7 @@ onBeforeUnmount(() => {
                       <thead>
                         <tr>
                           <th>商品</th><th class="num">视频数</th><th class="num">已回传</th>
-                          <th class="num">跳过已存在</th><th class="num">规格不符</th>
+                          <th class="num">计划不可用跳过</th><th class="num">规格不符</th>
                           <th class="num">失败</th><th class="num">待回传</th>
                         </tr>
                       </thead>
@@ -1581,7 +1581,7 @@ onBeforeUnmount(() => {
               <span v-if="uploadJob.dry_run" class="pill warn">dry-run</span>
               <span class="pill">计划 {{ uploadJob.done_plans || 0 }}/{{ uploadJob.total_plans || 0 }}</span>
               <span class="pill ok">成功 {{ uploadJob.uploaded || 0 }}</span>
-              <span v-if="uploadJob.skipped" class="pill info">跳过已存在 {{ uploadJob.skipped }}</span>
+              <span v-if="uploadJob.skipped" class="pill info">计划不可用跳过 {{ uploadJob.skipped }}</span>
               <span v-if="uploadJob.rejected" class="pill danger">规格不符 {{ uploadJob.rejected }}</span>
               <span class="pill" :class="uploadJob.failed ? 'danger' : ''">失败 {{ uploadJob.failed || 0 }}</span>
             </div>

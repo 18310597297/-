@@ -31,7 +31,7 @@ const previewVideo = ref(null)
 const FLOW_LABELS = {
   done: '完成', complete: '完成', partial: '部分完成', quota_limited: '额度受限',
   no_data: '未搜索到', failed: '失败', pending: '待处理', waiting: '等待下载',
-  planned: '待执行', skipped_already_present: '已存在跳过', skipped: '已跳过',
+  planned: '待执行', skipped_already_present: '已跳过（计划不可用）', skipped: '已跳过',
   uploaded: '已上传', verified: '已核验', empty: '未执行',
   rejected_spec: '规格不符', downloaded: '已下载', downloaded_done: '已下载',
   unsupported: '不支持下载', content_invalid: '内容异常', download_failed: '下载失败',
@@ -142,7 +142,7 @@ function stepPreview(delta) {
 
 const UP_LABELS = {
   pending: '待回传', planned: '待执行', failed: '上传失败', rejected_spec: '规格不符',
-  uploaded: '已上传', verified: '已核验', skipped_already_present: '已存在跳过', skipped: '已跳过',
+  uploaded: '已上传', verified: '已核验', skipped_already_present: '已跳过（计划不可用）', skipped: '已跳过',
 }
 function upLabel(s) {
   return UP_LABELS[String(s || '')] || String(s || '待回传')
@@ -251,7 +251,7 @@ onMounted(async () => {
     <div class="stat-grid four">
       <StatCard label="商品数" :value="fmtInt(stat.products)" hint="每个商品ID一行" icon="box" tone="cyan" />
       <StatCard label="已下载视频" :value="fmtInt(stat.downloaded)" hint="当前任务已保存的视频" icon="video" tone="violet" />
-      <StatCard label="已回传" :value="fmtInt(stat.uploaded)" hint="已写入或已存在跳过" icon="upload" tone="green" />
+      <StatCard label="已回传" :value="fmtInt(stat.uploaded)" hint="真实上传成功（不含计划不可用跳过）" icon="upload" tone="green" />
       <StatCard
         label="待回传 / 异常"
         :value="`${stat.pending} / ${stat.rejected + stat.failed}`"
