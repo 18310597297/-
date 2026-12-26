@@ -266,8 +266,9 @@ class UploadQueueService:
         uploaded, skipped, rejected_spec, failed, summary(执行后 upload_targets_summary)。
         """
         reset = storage.reset_running_upload_targets(self.task_id)
+        # 一次领取完当前所有可回传目标（默认 200 条上限会把大商品剩余目标留在 pending）
         rows = storage.claim_upload_targets(
-            self.task_id, max_attempts=self.max_attempts
+            self.task_id, limit=1000000, max_attempts=self.max_attempts
         )
         stats = {
             "task_id": self.task_id,

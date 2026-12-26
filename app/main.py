@@ -5440,6 +5440,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         detail = merged
 
         # 下载结束：等待已入队的逐商品自动回传收尾
+        _upload_left = 0
+        _upload_reject = 0
+        _upload_timed_out = False
         if upload_thread is not None and upload_queue is not None:
             dl_ui["active"] = False
             dl_ui["txt"] = f"{_src_txt}下载阶段已完成"
@@ -5453,18 +5456,39 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                          upload_live=_upload_live_snapshot(),
                          message=_compose_live_message() or "下载完成，正在逐商品自动回传…")
             upload_queue.put(None)
-            upload_thread.join(timeout=1200)
+            # 默认一直等到队列全部回传完成（不再 20 分钟强制截断，否则 1000+ 视频会留下大量待回传）；
+            # 如需限制可用环境变量 JULIANG_AUTO_UPLOAD_WAIT_SECONDS 配置秒数，0 表示不限。
+            try:
+                _wait_secs = float(os.environ.get("JULIANG_AUTO_UPLOAD_WAIT_SECONDS", "0") or 0)
+            except Exception:  # noqa: BLE001
+                _wait_secs = 0.0
+            if _wait_secs > 0:
+                upload_thread.join(timeout=_wait_secs)
+            else:
+                upload_thread.join()
             if upload_thread.is_alive():
-                # 通知 worker 不再领取新商品；未处理的目标保持 pending，关闭浏览器后由下次补跑。
+                _upload_timed_out = True
+                # 通知 worker 不再领取新商品；未处理的目标保持 pending，由下次补跑继续。
                 upload_stop.set()
                 upload_queue.put(None)
                 upload_thread.join(timeout=180)
                 _LOG.warning(
-                    "自动回传线程未在等待时间内结束，已停止新增回传并保留剩余目标待补跑 task=%s",
-                    task_id)
+                    "自动回传线程等待超时（%.0fs），已停止新增回传并保留剩余目标待补跑 task=%s",
+                    _wait_secs, task_id)
             with live_lock:
                 upload_live["active"] = False
                 upload_live["phase"] = "done"
+            # 统计仍待回传/失败的目标，避免把「还有待回传」显示成全部完成
+            try:
+                storage.reset_running_upload_targets(task_id)
+                _ts_final = storage.upload_targets_summary(task_id)
+                _upload_left = sum(int(_ts_final.get(k) or 0)
+                                   for k in ("pending", "running", "failed"))
+                _upload_reject = (int(_ts_final.get("rejected_spec") or 0)
+                                  + int(_ts_final.get("no_plan") or 0))
+            except Exception:  # noqa: BLE001
+                _upload_left = 0
+                _upload_reject = 0
 
         # 额度台账：按用户(profile)分别记账（同名/同店铺的不同用户不合并）
         for ch in detail.get("channels") or []:
@@ -5527,12 +5551,21 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             "rejected_spec": int(upload_stats["rejected_spec"]),
             "total_plans": int(upload_stats["total"]),
             "done_plans": int(upload_stats["total"]),
+            "remaining_uploads": int(_upload_left),
         }
         if upload_thread is not None:
             summary_msg += (f"；逐商品自动回传：成功 {up_summary['uploaded']}，"
                             f"跳过已存在 {up_summary['skipped']}，"
                             f"规格不符 {up_summary['rejected_spec']}，"
                             f"失败 {up_summary['failed']}")
+            if _upload_timed_out:
+                summary_msg += f"；自动回传等待超时已停止，待回传仍剩 {_upload_left} 条"
+            elif _upload_left > 0:
+                summary_msg += f"；仍有待回传/失败目标 {_upload_left} 条，可点「补跑回传」继续"
+            if _upload_reject > 0 and _upload_left <= 0:
+                summary_msg += f"；另有规格不符/无计划 {_upload_reject} 条需处理"
+            if _upload_left > 0 or _upload_reject > 0:
+                final_status = "partial"
         if no_channel_error:
             # 没有下载额度/通道时，不直接中断：优先执行上面已构建的历史未完成回传任务，
             # 并把「下载失败原因 + 回传执行结果」一起反馈。
@@ -5542,8 +5575,10 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                            f"跳过已存在 {up_summary['skipped']}，"
                            f"规格不符 {up_summary['rejected_spec']}，"
                            f"失败 {up_summary['failed']}")
-                final_status = "partial" if up_total > 0 else "failed"
-                job_stage = "upload_done"
+                if _upload_left > 0:
+                    upl_txt += f"；仍有待回传/失败目标 {_upload_left} 条，可点「补跑回传」继续"
+                final_status = "partial" if (up_total > 0 or _upload_left > 0) else "failed"
+                job_stage = "upload_done" if _upload_left <= 0 else "upload"
             else:
                 try:
                     _ts_end = storage.upload_targets_summary(task_id)
@@ -5554,6 +5589,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 except Exception:  # noqa: BLE001
                     _left_n = 0
                     _term_n = 0
+                _upload_left = int(_left_n)
+                _upload_reject = int(_term_n)
                 if _left_n > 0:
                     upl_txt = (f"仍有未完成回传目标 {_left_n} 条，"
                                f"但未找到对应的本地已下载视频，无法补传")
@@ -5573,16 +5610,21 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                      error=summary_msg[:1000], shops=len(usable), concurrency=conc,
                      source=src, channels=[], pending_targets=[],
                      upload=up_summary, auto_upload=(upload_thread is not None),
+                     remaining_uploads=int(_upload_left),
                      upload_live=_upload_live_snapshot())
             return
-        storage.update_task(task_id, status=final_status, stage="upload_done"
-                            if upload_thread is not None else "download_done",
+        _up_needs_retry = bool(upload_thread is not None
+                               and (_upload_left > 0 or _upload_reject > 0))
+        _task_stage = ("upload" if _up_needs_retry else
+                       ("upload_done" if upload_thread is not None else "download_done"))
+        storage.update_task(task_id, status=final_status, stage=_task_stage,
                             done=int(detail.get("done") or 0), message=summary_msg)
         _set_job(task_id, stage="download_done", running=False, message=summary_msg,
                  shops=len(usable), concurrency=detail.get("concurrency"), source=src,
                  channels=list(detail.get("channels") or []),
                  pending_targets=pending,
                  upload=up_summary, auto_upload=(upload_thread is not None),
+                 remaining_uploads=int(_upload_left),
                  upload_live=_upload_live_snapshot(),
                  detail={k: detail.get(k) for k in ("done", "no_data", "failed", "skipped",
                                                      "videos_downloaded", "skipped_existing",
