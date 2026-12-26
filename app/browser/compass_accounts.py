@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from app import config, storage
+from app import config, profile_scan, storage
 
 
 # ---------------------------------------------------------------------------
@@ -189,13 +189,42 @@ def build_profile_views(profile_rows: Optional[List[dict]] = None,
             profile_rows = profiles.list_profiles()
         except Exception:
             profile_rows = []
+    auto_identities = identities is None
     if identities is None:
         try:
             from .compass_identity import load_map
             identities = load_map()
         except Exception:
             identities = {}
-    identities = identities or {}
+    identities = dict(identities or {})
+    # 最近一次真实扫描若明确未登录，且扫描时间不早于身份缓存时间：覆盖旧缓存，
+    # 绝不把未登录用户继续显示为已登录或展示旧额度。
+    if auto_identities:
+        try:
+            rep = profile_scan.load_report() or {}
+            from datetime import datetime as _dt
+            for r in rep.get("profiles") or []:
+                if not isinstance(r, dict):
+                    continue
+                nm = str(r.get("profile") or "")
+                if not nm or bool((r.get("compass") or {}).get("ok")):
+                    continue
+                ident = identities.get(nm) or {}
+                if not ident.get("ok"):
+                    continue
+                scan_ts = 0
+                try:
+                    raw = str(r.get("scanned_at") or rep.get("scanned_at") or "")
+                    if raw:
+                        scan_ts = int(_dt.fromisoformat(raw.replace("Z", "+00:00")).timestamp())
+                except Exception:
+                    scan_ts = 0
+                checked = int(ident.get("checked_at") or 0)
+                if scan_ts and scan_ts >= checked:
+                    identities[nm] = {"ok": False, "shop_id": None,
+                                      "shop_name": None, "user_id": None}
+        except Exception:
+            pass
 
     # 先算每行额度键，再批量取台账（避免 N+1）
     keys: List[str] = []

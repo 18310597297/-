@@ -180,22 +180,28 @@ def _scan_one(name: str, capture: bool) -> dict:
             except Exception:
                 shop = None
         res["compass"] = {"ok": bool(ok), "shop": shop}
-        # 识别成功后**显式持久化身份**：扫描结果要能直接驱动额度视图与自动切换池。
-        # （历史上只有会话切换时才保存，导致扫描结果无法生效。）
-        if shop:
-            try:
-                from app.browser.compass_identity import save_identity
+        # 扫描结果**显式持久化身份**：已登录写真实店铺；未登录写 ok=False 覆盖旧缓存，
+        # 防止未登录用户仍沿用旧身份/旧额度显示。
+        try:
+            from app.browser.compass_identity import save_identity
+            if ok and shop:
                 save_identity(name, shop)
-            except Exception as e:  # noqa: BLE001
-                res["error"] += f"save_identity:{str(e)[:120]};"
+            else:
+                save_identity(name, {"ok": False, "shop_id": None,
+                                     "shop_name": None, "user_id": None})
+        except Exception as e:  # noqa: BLE001
+            res["error"] += f"save_identity:{str(e)[:120]};"
     except Exception as e:  # noqa: BLE001
         res["error"] += f"compass:{str(e)[:120]};"
 
-    # ---- 额度键（= 店铺额度池键，供额度台账/视图/切换池使用） ----
-    try:
-        from app.browser.compass_identity import identity_key
-        res["quota_key"] = identity_key(name)
-    except Exception:
+    # ---- 额度键（= 用户额度池键；未登录不归属额度池） ----
+    if res["compass"]["ok"]:
+        try:
+            from app.browser.compass_identity import identity_key
+            res["quota_key"] = identity_key(name)
+        except Exception:
+            res["quota_key"] = None
+    else:
         res["quota_key"] = None
 
     # ---- 今日剩余可预览视频数量（已登录则以实际接口探测返回值为准；未登录不探测） ----

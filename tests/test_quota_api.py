@@ -198,6 +198,41 @@ class QuotaActualValueAndSourceTest(unittest.TestCase):
         self.assertEqual(views[0].preview_remaining, 176)
         self.assertEqual(views[0].quota_source, "api")
 
+    def test_unlogged_newer_scan_hides_stale_identity_and_old_quota(self) -> None:
+        # 旧身份缓存 ok=True + 旧台账 10；最新扫描明确未登录 → 必须显示未登录、无额度
+        ids = {"p1": {"ok": True, "shop_id": "1001", "shop_name": "店铺",
+                      "checked_at": 1798200000}}
+        report = {"scanned_at": "2026-12-27T00:30:00Z",
+                  "profiles": [{"profile": "p1", "scanned_at": "2026-12-27T00:30:00Z",
+                                "compass": {"ok": False, "shop": None}}]}
+        qmap = {"profile:p1": {"preview_remaining": 10,
+                               "preview_observed_at": 1798203506,
+                               "preview_note": "source=api"}}
+        with mock.patch("app.browser.compass_identity.load_map", return_value=ids), \
+                mock.patch("app.browser.compass_accounts.profile_scan.load_report",
+                           return_value=report):
+            views = build_profile_views(profile_rows=[{"name": "p1"}], quota_by_key=qmap)
+        self.assertFalse(views[0].compass_logged_in)
+        self.assertIsNone(views[0].quota_key)
+        self.assertIsNone(views[0].preview_remaining)
+        self.assertFalse(views[0].switchable)
+
+    def test_older_unlogged_scan_does_not_override_newer_login(self) -> None:
+        ids = {"p1": {"ok": True, "shop_id": "1001", "shop_name": "店铺",
+                      "checked_at": 1798400000}}
+        report = {"scanned_at": "2026-12-27T00:30:00Z",
+                  "profiles": [{"profile": "p1", "scanned_at": "2026-12-27T00:30:00Z",
+                                "compass": {"ok": False, "shop": None}}]}
+        qmap = {"profile:p1": {"preview_remaining": 199,
+                               "preview_observed_at": 1798401000,
+                               "preview_note": "source=api"}}
+        with mock.patch("app.browser.compass_identity.load_map", return_value=ids), \
+                mock.patch("app.browser.compass_accounts.profile_scan.load_report",
+                           return_value=report):
+            views = build_profile_views(profile_rows=[{"name": "p1"}], quota_by_key=qmap)
+        self.assertTrue(views[0].compass_logged_in)
+        self.assertEqual(views[0].preview_remaining, 199)
+
 
 if __name__ == "__main__":
     unittest.main()

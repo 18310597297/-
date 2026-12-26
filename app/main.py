@@ -1334,7 +1334,7 @@ def api_accounts():
                     qc_ok = True
                     qc_user = qc_user or str(st.get("user") or "")
                     qc_checked = qc_checked or str(st.get("checkedAt") or "")
-                if st.get("compass"):
+                if st.get("compass") and (v is None or v.compass_logged_in):
                     a["compass_logged_in"] = True
             except Exception:  # noqa: BLE001
                 pass
@@ -1691,7 +1691,12 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
         source = "unavailable"
         api_msg = ""
         if not ident.get("ok"):
-            # 未登录罗盘：直接返回未登录，不做任何额度探测/数字展示
+            # 未登录罗盘：覆盖旧身份缓存，直接返回未登录，不做任何额度探测/数字展示
+            try:
+                compass_identity.save_identity(account, {
+                    "ok": False, "shop_id": None, "shop_name": None, "user_id": None})
+            except Exception:
+                pass
             return {
                 "ok": False,
                 "compass_logged_in": False,
