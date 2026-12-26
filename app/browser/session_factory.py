@@ -331,6 +331,22 @@ def _open_profile_window(profile_name: str, url: str | None = None) -> bool:
         return False
 
 
+def _session_alive(session: "BrowserSession | None") -> bool:
+    """会话是否仍连接到存活的 Chrome 标签。
+
+    Chrome 被手动关闭/重开后，旧 BrowserSession 的 _page 对象还在（started=True），
+    但 websocket 已失联；不校验就会继续复用失效会话，把“已登录”误报成未登录。
+    """
+    if session is None or not port_alive(config.CHROME_PORT):
+        return False
+    try:
+        if not session.started:
+            return False
+        return str(session.tab.run_js("return 1", timeout=2) or "").strip() == "1"
+    except Exception:
+        return False
+
+
 def get_session(profile_name: str | None = None, headless: bool | None = None,
                 prefer_attach: bool = True, allow_attach: bool = False) -> BrowserSession:
     """取得会话，**确保 9223 Chrome 运行在指定账户(profile)上**。
@@ -352,9 +368,10 @@ def get_session(profile_name: str | None = None, headless: bool | None = None,
     key = f"{name}::{hl}"
 
     with _lock:
-        # 已按目标账户启动且活着 → 复用
+        # 已按目标账户启动且活着 → 复用（校验 Chrome/标签仍存活，避免复用已失效会话）
         if (_current is not None and _current_key == key
-                and _current_profile == name and _current.started):
+                and _current_profile == name and _current.started
+                and _session_alive(_current)):
             return _current
         running = port_alive(config.CHROME_PORT)
         # 需要可见窗口但当前 9223 是无头实例时，先优雅关闭，避免 attach 到看不见的 Chrome。
@@ -418,6 +435,7 @@ def get_session(profile_name: str | None = None, headless: bool | None = None,
                     s = BrowserSession(
                         port=config.CHROME_PORT, attach=True,
                         profile_dir=str(profiles.user_data_dir()),
+                        profile_name=name,
                         browser_context_id=ctx,
                     )
                     try:
@@ -495,9 +513,15 @@ def switch_to_profile(profile_name: str, verify_shop: str | None = None,
     timeout = max(5, int(getattr(config, "SWITCH_TIMEOUT", 30)))
     deadline = time.time() + timeout
 
-    # 1) 释放当前工作标签
+    # 1) 释放当前工作标签；若当前已经是目标 profile 的程序自启会话且仍存活，
+    #    直接复用（否则 quit 会把用户正在登录的可见 Chrome 关掉再重开）。
     try:
-        release_current()
+        reuse_same = bool(
+            _current is not None and not _current.attach
+            and _current_profile == name and _session_alive(_current)
+        )
+        if not reuse_same:
+            release_current()
     except Exception:
         pass
     # 4a) 切换前清空端口身份缓存，避免拿到上一个店铺
@@ -686,8 +710,10 @@ def _monitor_loop(profile_name: str, interval: int = 10, max_seconds: int = 3600
     time.sleep(5)  # 给用户开始操作的时间
     while time.time() < deadline:
         # 若会话已被切到别的账户（或关闭），停止监控（登录态已按 profile 保存）。
+        # 注意：多 profile 窗口共存时 attach 会话的 _current_key 都是 ATTACH@端口，
+        # 必须按 _current_profile 判断，否则会用别的 profile 的 cookie 污染本账户登录态。
         cur = _current_key or ""
-        same = cur.startswith("ATTACH@") or _current_profile == profile_name
+        same = (_current_profile == profile_name)
         if not cur or not same or _current is None:
             st["running"] = False
             st["error"] = "已切换账户或会话关闭；本账户登录态已保存"

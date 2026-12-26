@@ -737,6 +737,8 @@ async function runPipeline(rerun = false) {
     pipeline.message = `已下载 ${stat.value.downloaded} 个视频，等待确认回传`
     msg.value = '视频已下载完成，请确认是否回传千川'
   } catch (e) {
+    // 同步一次账号状态，避免页面残留与实际检测不一致的「已登录/未登录」提示
+    try { await refreshWorkspace() } catch { /* 忽略刷新失败 */ }
     err.value = e.message || String(e)
     pipeline.message = err.value
     markRunningFailed()

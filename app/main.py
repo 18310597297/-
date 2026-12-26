@@ -1682,50 +1682,85 @@ def api_env_verify(account: Optional[str] = None):
             errors.append(f"{name}: {detail or '未通过'}")
 
     port_was_alive = False
+    switch_to_profile = None
     try:
-        from .browser.session_factory import port_alive
+        from .browser.session_factory import port_alive, switch_to_profile
         port_was_alive = bool(port_alive())
     except Exception:  # noqa: BLE001
         port_was_alive = False
+    busy_acquired = False
     try:
-        session = _get_session(chosen)
-        with _BROWSER_BUSY:
-            from .workers_py.check_login import probe_login, check_login
-            probe = probe_login(session)
-            ebpid = _ebpid_for(session)
-            out_json = str((config.DATA_DIR / f"login_check_{chosen}.json").resolve())
-            try:
-                # 即使没解析到 ebpid 也要执行登录检测（check_login 内部会自行解析/页面兜底）
-                detail = check_login(session, ebpid, out_json) or {}
-            except Exception as e:  # noqa: BLE001
-                detail = {"error": str(e)[:200]}
-            qc = (detail.get("qianchuan") or {})
-            cp = (detail.get("compass") or {})
-            qianchuan = {
-                "ok": bool(qc.get("ok") or probe.get("qianchuan")),
-                "user": str(qc.get("user") or ""),
-            }
-            compass["ok"] = bool(cp.get("ok") or probe.get("compass"))
+        # 必须与账号扫描/登录检测/其它浏览器任务互斥：否则后台扫描切走 profile 或关闭
+        # 工作标签，会让本次对 chosen 的检测读到别的账号或失效会话，误报“未登录”。
+        busy_acquired = bool(_BROWSER_BUSY.acquire(timeout=2))
+        if not busy_acquired:
+            raise HTTPException(
+                409,
+                "浏览器正被其它任务（账号识别/登录检测/下载等）占用，请等待完成后再点「一键开始」",
+            )
+        if switch_to_profile is None:
+            raise HTTPException(500, "浏览器切换模块不可用")
+        # 千川组织缓存按 profile 区分；切账号前再清一次该端口缓存，避免沿用上一个账号的 ebpid
+        try:
+            from .browser import ebp as _ebp
+            _ebp.clear_cache(int(config.CHROME_PORT))
+        except Exception:  # noqa: BLE001
+            pass
+        # 与「实时检测」一致：真实切到目标 profile 并校验工作标签确实落在该 profile
+        session = switch_to_profile(chosen, require_identity=False)
+        from .workers_py.check_login import probe_login, check_login
+        probe = probe_login(session)
+        ebpid = _ebpid_for(session)
+        out_json = str((config.DATA_DIR / f"login_check_{chosen}.json").resolve())
+        try:
+            # 即使没解析到 ebpid 也要执行登录检测（check_login 内部会自行解析/页面兜底）
+            detail = check_login(session, ebpid, out_json) or {}
+        except Exception as e:  # noqa: BLE001
+            detail = {"error": str(e)[:200]}
+        qc = (detail.get("qianchuan") or {})
+        cp = (detail.get("compass") or {})
+        qianchuan = {
+            "ok": bool(qc.get("ok") or probe.get("qianchuan")),
+            "user": str(qc.get("user") or ""),
+            "source": ("api" if qc.get("ok")
+                       else ("cookie" if probe.get("qianchuan") else "")),
+        }
+        compass["ok"] = bool(cp.get("ok") or probe.get("compass"))
+        # 合并兜底后的真实结论回写缓存文件，保证账号卡片与实际检测一致
+        try:
+            detail["qianchuan"] = {"ok": bool(qianchuan["ok"]), "user": qianchuan["user"]}
+            detail["compass"] = {"ok": bool(compass["ok"])}
+            Path(out_json).write_text(json.dumps(detail, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
 
-            from .browser.compass_identity import resolve_compass_identity, save_identity
-            try:
-                ident = resolve_compass_identity(session, force=True)
-                save_identity(chosen, ident)
-                compass["shop_id"] = ident.get("shop_id")
-                compass["shop_name"] = ident.get("shop_name")
-                compass["ok"] = bool(compass["ok"] or ident.get("ok"))
-            except Exception as e:  # noqa: BLE001
-                errors.append("罗盘身份: " + str(e)[:160])
+        from .browser.compass_identity import resolve_compass_identity, save_identity
+        try:
+            ident = resolve_compass_identity(session, force=True)
+            save_identity(chosen, ident)
+            compass["shop_id"] = ident.get("shop_id")
+            compass["shop_name"] = ident.get("shop_name")
+            compass["ok"] = bool(compass["ok"] or ident.get("ok"))
+        except Exception as e:  # noqa: BLE001
+            errors.append("罗盘身份: " + str(e)[:160])
 
-            try:
-                from .browser.compass_accounts import read_preview_remaining
-                remaining = read_preview_remaining(session)
-                quota = {"remaining": remaining,
-                         "source": ("page" if remaining is not None else "unknown")}
-            except Exception as e:  # noqa: BLE001
-                errors.append("额度读取: " + str(e)[:160])
+        try:
+            from .browser.compass_accounts import read_preview_remaining
+            remaining = read_preview_remaining(session)
+            quota = {"remaining": remaining,
+                     "source": ("page" if remaining is not None else "unknown")}
+        except Exception as e:  # noqa: BLE001
+            errors.append("额度读取: " + str(e)[:160])
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001
         errors.append("Chrome/会话: " + str(e).splitlines()[0][:200])
+    finally:
+        if busy_acquired:
+            try:
+                _BROWSER_BUSY.release()
+            except Exception:  # noqa: BLE001
+                pass
 
     # 罗盘与千川账号隔离：若当前巨量账号没有罗盘登录态，从人工分类为「罗盘」的账号里找可用店铺。
     if not (compass.get("ok") and (compass.get("shop_id") or compass.get("shop_name"))):
