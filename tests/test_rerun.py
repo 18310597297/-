@@ -443,6 +443,25 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         self.assertEqual(out["corrupt_videos_removed"], 1)
         self.assertTrue(out["redownload_required"])
         self.assertEqual(out["redownload_pids"], ["P1"])
+        # 明细必须精确到商品ID/子账号/视频ID，便于前端与日志定位
+        self.assertEqual(len(out["corrupt_videos"]), 1)
+        cv = out["corrupt_videos"][0]
+        self.assertEqual(cv["product_id"], "P1")
+        self.assertEqual(cv["advertiser_id"], "A1")
+        self.assertEqual(cv["video_id"], "bad")
+        self.assertEqual(cv["file"], "bad.mp4")
+        self.assertTrue(bool(cv["backup_path"]))
+        self.assertEqual(len(out["corrupt_products"]), 1)
+        cp = out["corrupt_products"][0]
+        self.assertEqual(cp["product_id"], "P1")
+        self.assertEqual(cp["removed_video_ids"], ["bad"])
+        self.assertEqual(cp["missing_videos"], 1)
+        self.assertEqual(len(out["issue_products"]), 1)
+        ip = out["issue_products"][0]
+        self.assertEqual(ip["product_id"], "P1")
+        self.assertEqual(ip["advertiser_id"], "A1")
+        self.assertEqual(ip["failed"], 1)
+        self.assertEqual(ip["rejected_spec"], 1)
         # 坏文件已移出下载目录（转存备份），好文件保留；videos 表只剩好视频
         self.assertFalse(os.path.exists(f_bad))
         self.assertTrue(os.path.exists(f_ok))

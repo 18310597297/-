@@ -7004,6 +7004,36 @@ def api_upload(task_id: str, body: UploadBody):
             "account": account, "account_note": account_note}
 
 
+def _collect_upload_issues_by_product(flows: dict) -> List[dict]:
+    """按「商品×子账号」汇总当前回传异常（failed/rejected_spec）明细，含具体视频ID与原因。"""
+    groups: Dict[Tuple[str, str], dict] = {}
+    for p in flows.get("products") or []:
+        pid = str(p.get("product_id") or "")
+        pname = str(p.get("product_name") or pid)
+        for v in p.get("videos") or []:
+            st = str(v.get("upload_status") or "")
+            if st not in ("failed", "rejected_spec"):
+                continue
+            adv = str(v.get("advertiser_id") or "")
+            key = (pid, adv)
+            g = groups.setdefault(key, {
+                "product_id": pid, "product_name": pname, "advertiser_id": adv,
+                "advertiser_name": str(v.get("advertiser_name") or ""),
+                "failed": 0, "rejected_spec": 0, "video_ids": [], "reasons": [],
+            })
+            if st == "failed":
+                g["failed"] += 1
+            else:
+                g["rejected_spec"] += 1
+            vid = str(v.get("video_id") or Path(str(v.get("file_path") or "")).stem)
+            if vid and vid not in g["video_ids"]:
+                g["video_ids"].append(vid)
+            msg = str(v.get("upload_message") or "")[:200]
+            if msg and msg not in g["reasons"]:
+                g["reasons"].append(msg)
+    return list(groups.values())
+
+
 class ResetUploadIssuesBody(BaseModel):
     include_failed: bool = True
 
@@ -7021,6 +7051,11 @@ def api_reset_upload_issues(task_id: str, body: Optional[ResetUploadIssuesBody] 
     if running_job and running_job.get("running"):
         raise HTTPException(409, "任务进行中，请等待当前任务完成后再重置")
     include_failed = True if body is None else bool(body.include_failed)
+    issue_products: List[dict] = []
+    try:
+        issue_products = _collect_upload_issues_by_product(_build_product_flows(task_id))
+    except Exception:  # noqa: BLE001
+        issue_products = []
     targets = storage.reset_upload_issue_targets(task_id, include_failed=include_failed)
     materials = storage.reset_upload_issue_materials(task_id)
     return {
@@ -7028,6 +7063,7 @@ def api_reset_upload_issues(task_id: str, body: Optional[ResetUploadIssuesBody] 
         "task_id": task_id,
         "reset_targets": targets,
         "reset_materials": materials,
+        "issue_products": issue_products,
         "summary": storage.upload_targets_summary(task_id),
     }
 
@@ -7056,10 +7092,16 @@ def api_rerun_issues(task_id: str):
 
     flows = _build_product_flows(task_id)
     corrupt_keywords = ("源视频文件不完整", "文件不完整", "无法解码", "视频文件损坏")
-    corrupt_rows: List[Tuple[int, str, str]] = []
+    corrupt_rows: List[dict] = []
     seen_ids: set = set()
+    pid_meta: Dict[str, dict] = {}
     for p in flows.get("products") or []:
         pid = str(p.get("product_id") or "")
+        if pid:
+            pid_meta.setdefault(pid, {
+                "product_name": str(p.get("product_name") or pid),
+                "advertisers": [],
+            })
         for v in p.get("videos") or []:
             if str(v.get("upload_status") or "") != "rejected_spec":
                 continue
@@ -7067,19 +7109,37 @@ def api_rerun_issues(task_id: str):
             if not any(k in msg for k in corrupt_keywords):
                 continue
             rid = int(v.get("id") or 0)
-            if rid and rid not in seen_ids:
-                seen_ids.add(rid)
-                corrupt_rows.append((rid, pid, str(v.get("file_path") or "")))
+            if not rid or rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            fp = str(v.get("file_path") or "")
+            adv = str(v.get("advertiser_id") or "")
+            corrupt_rows.append({
+                "id": rid, "product_id": pid,
+                "product_name": str(p.get("product_name") or pid),
+                "advertiser_id": adv,
+                "advertiser_name": str(v.get("advertiser_name") or ""),
+                "video_id": str(v.get("video_id") or Path(fp).stem),
+                "file": os.path.basename(fp),
+                "reason": msg[:300],
+                "file_path": fp, "backup_path": "",
+            })
+    # 回传异常明细要在重置前采集，才能准确给出商品ID/子账号/视频ID/原因
+    issue_products = _collect_upload_issues_by_product(flows)
 
     removed = 0
     redownload_pids: set = set()
     moved_files: List[str] = []
+    corrupt_videos: List[dict] = []
     backup_root = config.DATA_DIR / "corrupt_backup" / str(task_id)
-    for rid, pid, fp in corrupt_rows:
+    for row in corrupt_rows:
+        rid = int(row["id"])
+        pid = str(row["product_id"] or "")
         rec = storage.get_video_record(rid)
         if not rec:
             continue
-        src = str(rec.get("file_path") or fp or "")
+        src = str(rec.get("file_path") or row.get("file_path") or "")
+        backup_path = ""
         # 损坏文件必须移出下载目录（转存备份），否则本地补录扫描会把同一坏文件重新入库
         if src and os.path.exists(src):
             try:
@@ -7088,7 +7148,8 @@ def api_rerun_issues(task_id: str):
                 if dst.exists():
                     dst = dst.with_name(dst.stem + f"_{rid}" + dst.suffix)
                 _shutil.move(src, str(dst))
-                moved_files.append(str(dst))
+                backup_path = str(dst)
+                moved_files.append(backup_path)
             except Exception as e:  # noqa: BLE001
                 _LOG.warning("损坏视频转存失败 id=%s file=%s: %s", rid, src, str(e)[:140])
                 try:
@@ -7100,6 +7161,13 @@ def api_rerun_issues(task_id: str):
                 removed += 1
                 if pid:
                     redownload_pids.add(pid)
+                row["backup_path"] = backup_path
+                corrupt_videos.append(row)
+                _LOG.warning(
+                    "[异常重跑-移除损坏视频] task=%s product_id=%s advertiser_id=%s video_id=%s file=%s backup=%s",
+                    task_id, pid, row.get("advertiser_id"), row.get("video_id"),
+                    row.get("file"), backup_path,
+                )
         except Exception as e:  # noqa: BLE001
             _LOG.warning("移除损坏视频记录失败 id=%s: %s", rid, str(e)[:140])
 
@@ -7110,6 +7178,7 @@ def api_rerun_issues(task_id: str):
     reset_targets = int(storage.reset_upload_issue_targets(task_id, include_failed=True) or 0)
     reset_materials = int(storage.reset_upload_issue_materials(task_id) or 0)
 
+    corrupt_products: List[dict] = []
     # 删除损坏视频后同步计数并把对应商品重置为待下载（目标数保持原值，下载时只补缺失的）
     if redownload_pids:
         try:
@@ -7139,28 +7208,52 @@ def api_rerun_issues(task_id: str):
                     target_videos=tgt, missing_videos=max(0, tgt - cnt),
                     message="异常重跑：已移除损坏源视频，等待重新下载缺失视频",
                 )
+                pv_items = [cv for cv in corrupt_videos if str(cv.get("product_id")) == pv]
+                corrupt_products.append({
+                    "product_id": pv,
+                    "product_name": (pid_meta.get(pv) or {}).get("product_name", pv),
+                    "advertiser_ids": sorted({str(cv.get("advertiser_id") or "") for cv in pv_items if cv.get("advertiser_id")}),
+                    "removed_video_ids": [str(cv.get("video_id") or "") for cv in pv_items],
+                    "removed_videos": [str(cv.get("file") or "") for cv in pv_items],
+                    "remaining_videos": cnt,
+                    "target_videos": tgt,
+                    "missing_videos": max(0, tgt - cnt),
+                })
             tinfo = storage.get_task(task_id) or {}
             storage.clear_same_date_blocking_downloads(str(tinfo.get("date") or ""), task_id)
         except Exception as e:  # noqa: BLE001
             _LOG.warning("重置待补下载商品失败 task=%s: %s", task_id, str(e)[:140])
 
     if removed or reset_targets or reset_materials:
-        summary = (f"异常重跑已准备：重置异常回传 {reset_targets} 项；移除损坏源视频 {removed} 支"
-                   + ("，需补跑下载缺失视频" if removed else ""))
+        cp_txt = "、".join(
+            f"商品 {cp['product_id']}（移除 {len(cp['removed_video_ids'])} 支：{'/'.join(cp['removed_video_ids'])}，待补下 {cp['missing_videos']} 支）"
+            for cp in corrupt_products
+        )
+        summary = f"异常重跑已准备：重置异常回传 {reset_targets} 项（涉及 {len(issue_products)} 个商品）"
+        if removed:
+            summary += f"；移除损坏源视频 {removed} 支：{cp_txt}，需补跑下载缺失视频"
         try:
             storage.update_task(task_id, status="partial", message=summary)
         except Exception:  # noqa: BLE001
             pass
     else:
         summary = "没有发现可重跑的异常项"
-    _LOG.info("[异常重跑准备] task=%s corrupt_removed=%d reset_targets=%d reset_materials=%d redownload_pids=%d",
-              task_id, removed, reset_targets, reset_materials, len(redownload_pids))
+    _LOG.info(
+        "[异常重跑准备] task=%s corrupt_removed=%d reset_targets=%d reset_materials=%d "
+        "redownload_pids=%s corrupt_products=%s issue_products=%s",
+        task_id, removed, reset_targets, reset_materials, sorted(redownload_pids),
+        json.dumps(corrupt_products, ensure_ascii=False)[:1500],
+        json.dumps(issue_products, ensure_ascii=False)[:2000],
+    )
     return {
         "ok": True,
         "task_id": task_id,
         "reset_uploads": reset_targets,
         "reset_materials": reset_materials,
         "corrupt_videos_removed": removed,
+        "corrupt_videos": corrupt_videos,
+        "corrupt_products": corrupt_products,
+        "issue_products": issue_products,
         "redownload_pids": sorted(redownload_pids),
         "redownload_required": bool(redownload_pids),
         "moved_files": moved_files,

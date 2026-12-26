@@ -966,7 +966,17 @@ async function resetUploadIssues() {
   err.value = ''
   try {
     const r = await jpost(`/api/tasks/${pipeline.taskId}/upload-targets/reset`, { include_failed: true })
-    msg.value = `已重置异常回传项：目标 ${r.reset_targets || 0} 条、旧异常记录 ${r.reset_materials || 0} 条；可点击「回传已下载的视频」或「一键开始」重新补跑`
+    const groups = Array.isArray(r.issue_products) ? r.issue_products : []
+    const detail = groups.slice(0, 6).map((g) => {
+      const bits = []
+      if (g.failed) bits.push(`失败${g.failed}`)
+      if (g.rejected_spec) bits.push(`规格不符${g.rejected_spec}`)
+      return `商品 ${g.product_id}（子账号 ${g.advertiser_id || '无'}，${bits.join('/')}）`
+    }).join('；')
+    const more = groups.length > 6 ? ` 等 ${groups.length} 个商品` : ''
+    msg.value = `已重置异常回传项：目标 ${r.reset_targets || 0} 条、旧异常记录 ${r.reset_materials || 0} 条`
+      + (detail ? `；涉及商品：${detail}${more}` : '')
+      + '；可点击「回传已下载的视频」或「一键开始」重新补跑'
     await refreshResult()
   } catch (e) {
     err.value = e.message || String(e)
@@ -993,12 +1003,29 @@ async function rerunIssues() {
     await refreshResult(true)
     const removed = Number(r.corrupt_videos_removed) || 0
     const reset = Number(r.reset_uploads) || 0
+    const issueGroups = Array.isArray(r.issue_products) ? r.issue_products : []
+    const corruptProducts = Array.isArray(r.corrupt_products) ? r.corrupt_products : []
+    const issueDetail = issueGroups.slice(0, 6).map((g) => {
+      const bits = []
+      if (g.failed) bits.push(`失败${g.failed}`)
+      if (g.rejected_spec) bits.push(`规格不符${g.rejected_spec}`)
+      return `商品 ${g.product_id}（子账号 ${g.advertiser_id || '无'}，${bits.join('/')}）`
+    }).join('；') + (issueGroups.length > 6 ? ` 等 ${issueGroups.length} 个商品` : '')
+    // 损坏视频明细精确到 商品ID + 子账号 + 视频ID + 待补下载数量
+    const corruptDetail = corruptProducts.map((c) => {
+      const vids = (c.removed_video_ids || []).join('、')
+      const advs = (c.advertiser_ids || []).join('、') || '无'
+      return `商品 ${c.product_id}（子账号 ${advs}）移除 ${(c.removed_video_ids || []).length} 支损坏视频（${vids}），需补下 ${c.missing_videos} 支`
+    }).join('；')
     if (!removed && !reset) {
       msg.value = r.summary || '没有发现可重跑的异常项'
       return
     }
+    const resetPart = reset > 0
+      ? `已重置异常回传 ${reset} 项${issueDetail ? `：${issueDetail}` : ''}`
+      : ''
     if (removed > 0) {
-      msg.value = `已移除 ${removed} 支损坏源视频并重置异常回传 ${reset} 项，开始补跑下载缺失视频…`
+      msg.value = `${resetPart ? resetPart + '；' : ''}移除损坏源视频 ${removed} 支：${corruptDetail}。开始补跑下载缺失视频…`
       if (!compassAccount.value) {
         msg.value += '；未配置罗盘账号，请到「账号分配」设置罗盘账号后手动点「补跑下载」'
         return
@@ -1013,13 +1040,13 @@ async function rerunIssues() {
       if (err.value) return
       // 补跑下载结束后尚未自动回传（停在确认阶段）时，继续自动补跑回传
       if (pipeline.awaitUpload || pipeline.stage === 'confirm') {
-        msg.value = '损坏视频已补跑下载，继续补跑回传…'
+        msg.value = `损坏视频已补跑下载（${corruptDetail}），继续补跑回传…`
         await runPipeline('upload')
       }
       return
     }
     rerunningIssues.value = false
-    msg.value = `已重置异常回传 ${reset} 项，开始补跑回传…`
+    msg.value = `${resetPart}，开始补跑回传…`
     await runPipeline('upload')
   } catch (e) {
     err.value = e.message || String(e)
