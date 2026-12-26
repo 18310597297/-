@@ -703,7 +703,9 @@ const stat = computed(() => {
   }
   const downloaded = uniqueVideos.size
     || flows.value.reduce((s, f) => s + (Number(f.download?.video_count) || 0), 0)
-  const pendingCount = Math.max(pendingTargets, Number(pending.value?.pending_video_count) || 0)
+  // 待回传统一按行内目标级统计汇总，避免与后端视频级 pending 视频数口径不一致，
+  // 出现顶部/按钮显示待回传但列表各行待传为 0 的前后矛盾。
+  const pendingCount = pendingTargets
   const productCount = flows.value.length || new Set((detail.value?.products || []).map((p) => p.product_id).filter(Boolean)).size
   return {
     products: productCount,
@@ -755,7 +757,7 @@ function buildIncompleteMessage(prefix = '回传未全部完成', fallbackCount 
   else if (p > 0) head = `仍有 ${p} 条待回传`
   else if (issues > 0) head = `待回传已清空，仍有 ${issues} 条需要处理${detail}`
   else head = `仍有 ${fallbackCount || (p + issues)} 条未完成`
-  return `${prefix}：${head}${missingTip}；可点「一键补跑」自动处理（自愈重试/复查计划/归档不可用计划/缺视频补下后回传）`
+  return `${prefix}：${head}${missingTip}；可点「一键补跑」继续处理`
 }
 function completionMessage() {
   const d = Number(stat.value.downloaded) || 0
@@ -1685,7 +1687,6 @@ onBeforeUnmount(() => {
           <button class="btn primary" :disabled="rerunningIssues || pipeline.running" @click="rerunIssues">
             <Icon name="refresh" :size="14" />{{ rerunningIssues ? '自动处理中…' : `一键补跑（待处理 ${stat.failed + stat.rejected + stat.pending}）` }}
           </button>
-          <span class="small muted">自动处理全部异常：可自愈项重试/坏片补下载、复查并重试冻结计划、自动归档不可用计划、解除其它冻结重试；缺视频自动补下并回传，无需分步操作</span>
         </div>
       </div>
     </section>
@@ -1695,7 +1696,7 @@ onBeforeUnmount(() => {
       <div class="card-head">
         <div>
           <div class="card-title"><Icon name="chart" :size="16" />③ 结果</div>
-          <div class="card-sub">每行 = 主账号 × 子账号 × 商品：取数、下载视频（同商品多子账号复用同一组视频）、回传最终状态一目了然</div>
+          <div class="card-sub">每行 = 主账号 × 子账号 × 商品：取数、下载视频（同商品多子账号复用同一组视频）</div>
         </div>
         <div class="card-actions">
           <select v-if="tasks.length" v-model="currentTask" style="max-width: 280px" @change="onTaskChange">
@@ -1836,7 +1837,8 @@ onBeforeUnmount(() => {
               <div class="col-upload">
                 <span class="pill" :class="row.upload?.final?.cls || flowPill(row.upload?.status)">{{ row.upload?.final?.label || flowLabel(row.upload?.status) }}</span>
                 <div class="cell-sub" style="margin-top: 6px">
-                  已传 {{ row.upload?.uploaded || 0 }} / 应传 {{ row.upload?.target_total || row.upload?.video_total || 0 }} 条目标
+                  已完成 {{ (row.upload?.uploaded || 0) + (row.upload?.skipped || 0) }} / 应传 {{ row.upload?.target_total || row.upload?.video_total || 0 }} 条目标
+                  · 已传 {{ row.upload?.uploaded || 0 }}
                   · 跳过 {{ row.upload?.skipped || 0 }}
                   · 失败 {{ (row.upload?.failed || 0) + (row.upload?.rejected_spec || 0) }}
                   · 待传 {{ (row.upload?.pending || 0) + (row.upload?.planned || 0) }}
