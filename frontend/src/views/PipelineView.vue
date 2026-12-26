@@ -108,7 +108,7 @@ function derivePipelineFromTask() {
   const taskStage = String(t.stage || '')
   const downloadDone = ['download_done', 'compass_done', 'upload_done'].includes(taskStage)
     || dls.some((d) => ['done', 'no_data', 'skipped', 'partial', 'failed'].includes(String(d.status || '')))
-  const pendingCnt = Number(pending.value?.pending_video_count) || 0
+  const pendingCnt = Number(stat.value.pending) || 0
   const uploaded = stat.value.uploaded
   const issueCnt = (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0)
   const uploadDone = (taskStage === 'upload_done' && pendingCnt === 0 && issueCnt === 0)
@@ -294,9 +294,12 @@ const page = ref(1)
 const pageSize = ref(10)
 function accountRowVideos(f, adv) {
   const vs = Array.isArray(f?.videos) ? f.videos : []
-  if (!adv) return vs.map((v) => ({ ...v }))
   const mapped = []
   for (const v of vs) {
+    if (!adv) {
+      mapped.push({ ...v })
+      continue
+    }
     const map = v.account_upload && typeof v.account_upload === 'object' ? v.account_upload : null
     const au = map && Object.prototype.hasOwnProperty.call(map, adv) ? map[adv] : null
     if (!au) {
@@ -315,7 +318,30 @@ function accountRowVideos(f, adv) {
     }
     mapped.push({ ...v, upload_status: st, upload_message: msg })
   }
-  return mapped
+  // 仅对当前这一行按视频ID去重展示（历史重复入库不重复显示）；
+  // 不同主账号/子账号行仍各自独立计算、互不合并。
+  const uniq = new Map()
+  const out = []
+  for (const v of mapped) {
+    const key = String(v.video_id || v.id || '')
+    if (!key) {
+      out.push(v)
+      continue
+    }
+    if (!uniq.has(key)) {
+      uniq.set(key, v)
+      out.push(v)
+      continue
+    }
+    const cur = uniq.get(key)
+    if (!cur.file_exists && v.file_exists) {
+      const keep = { ...cur, ...v }
+      const idx = out.indexOf(cur)
+      if (idx >= 0) out[idx] = keep
+      uniq.set(key, keep)
+    }
+  }
+  return out
 }
 function finalUploadState(u) {
   const up = Number(u?.uploaded) || 0
@@ -342,7 +368,15 @@ function finalUploadState(u) {
 function accountRowUpload(f, a, videos) {
   if (!a) {
     const u = f.upload || {}
-    return { ...u, target_total: Number(u.video_total) || 0, final: finalUploadState(u) }
+    const issues = Array.isArray(u.issues) ? u.issues : []
+    const summary = {
+      ...u,
+      target_total: Number(u.video_total) || 0,
+      self_heal: issues.filter((it) => !it.issue_frozen).length,
+      frozen: issues.filter((it) => it.issue_frozen).length,
+    }
+    summary.final = finalUploadState(summary)
+    return summary
   }
   const adv = String(a.advertiser_id || '')
   const issues = (Array.isArray(f?.upload?.issues) ? f.upload.issues : [])
@@ -359,6 +393,7 @@ function accountRowUpload(f, a, videos) {
   if (ts) {
     uploaded = Number(ts.uploaded) || 0
     skipped = Number(ts.skipped) || 0
+    rejected = Number(ts.rejected_spec) || 0
     failed = Number(ts.failed) || 0
     pending = Number(ts.pending) || 0
   } else {
@@ -386,14 +421,19 @@ function accountRowUpload(f, a, videos) {
     else if (ignored > 0 && ignored >= targetTotal) status = 'ignored'
     else status = 'pending'
   }
+  const issueSelfHeal = issues.filter((it) => !it.issue_frozen).length
+  const issueFrozen = issues.filter((it) => it.issue_frozen).length
+  const selfHeal = ts && ts.self_heal !== undefined ? Number(ts.self_heal) || 0 : issueSelfHeal
+  const frozen = ts && ts.frozen !== undefined ? Number(ts.frozen) || 0 : issueFrozen
   const summary = {
     status, video_total: n, target_total: targetTotal, uploaded, skipped,
     rejected_spec: rejected, failed, planned, pending,
+    self_heal: selfHeal, frozen,
     missing_videos: ts ? Number(ts.missing_videos) || 0 : 0,
     materials_count: f.upload?.materials_count || 0,
     issues, issues_count: issues.length,
-    issues_self_heal_count: issues.filter((it) => !it.issue_frozen).length,
-    issues_frozen_count: issues.filter((it) => it.issue_frozen).length,
+    issues_self_heal_count: issueSelfHeal,
+    issues_frozen_count: issueFrozen,
     message: f.upload?.message || '',
   }
   summary.final = finalUploadState(summary)
@@ -404,10 +444,14 @@ const resultRows = computed(() => {
   for (const f of flows.value || []) {
     const allAccts = (f.accounts || []).filter(
       (a) => a && (a.advertiser_id || a.advertiser_name || a.account))
-    // 只展示有单子账号行：0 单账号只是同商品计划挂靠账号，不参与回传；
-    // 若该商品没有任何有单账号（纯下载/历史数据），回退展示全部账号避免丢行。
-    const positiveAccts = allAccts.filter((a) => Number(a.orders) > 0)
-    const accts = positiveAccts.length ? positiveAccts : allAccts
+    // 保留有真实数据的子账号行：有单、有回传目标、有视频/回传统计的行都不能丢；
+    // 仅过滤完全无数据的挂靠账号；若都没有数据则回退全部账号避免丢行。
+    const activeAccts = allAccts.filter((a) => Number(a.orders) > 0
+      || Number(a.upload_targets?.total || 0) > 0
+      || Number(a.video_count || 0) > 0
+      || Number(a.uploaded_video_count || 0) > 0
+      || Number(a.failed_video_count || 0) > 0)
+    const accts = activeAccts.length ? activeAccts : allAccts
     if (!accts.length) {
       const vids = accountRowVideos(f, '')
       out.push({
@@ -508,63 +552,48 @@ const canUploadAgain = computed(() => !!pipeline.taskId
 
 const pendingShops = computed(() => pending.value?.shops || [])
 const stat = computed(() => {
-  // 已下载 / 已回传 / 需要处理统一按 (商品ID, 视频ID) 去重：
-  // 同一商品视频被多个子账号/多计划复用只算一次，避免历史重复视频记录把已回传算超过去重视频数。
-  const byVideo = new Map()
+  // 已下载视频（去重）：按 (商品ID, 视频ID) 统计，同商品多子账号复用只算一次；
+  // 已回传/需要处理：按「主账号×子账号×商品」行的实际回传目标汇总，不做视频去重
+  // （同一视频回传到不同子账号/不同计划分别计数，因此已回传条数可以大于去重下载视频数）。
+  const uniqueVideos = new Set()
   for (const f of flows.value) {
     for (const v of (Array.isArray(f.videos) ? f.videos : [])) {
-      const key = `${f.product_id || ''}||${v.video_id || v.id || ''}`
-      if (!byVideo.has(key)) byVideo.set(key, [])
-      byVideo.get(key).push(v)
+      uniqueVideos.add(`${f.product_id || ''}||${v.video_id || v.id || ''}`)
     }
   }
-  const rankOf = (st) => {
-    const s = String(st || '')
-    if (s === 'rejected_spec') return 5
-    if (s === 'failed') return 4
-    if (s === 'pending' || s === 'planned' || s === '') return 3
-    if (s === 'ignored') return 2
-    return 1
-  }
-  const settledStatuses = ['uploaded', 'verified', 'skipped_already_present', 'skipped']
-  let uploaded = 0
+  let uploadedOnly = 0
+  let skipped = 0
   let rejected = 0
   let failed = 0
   let selfHeal = 0
   let frozen = 0
-  for (const list of byVideo.values()) {
-    let worst = list[0]
-    let worstRank = rankOf(worst.upload_status)
-    for (const v of list.slice(1)) {
-      const rk = rankOf(v.upload_status)
-      if (rk > worstRank) { worst = v; worstRank = rk }
-    }
-    const st = String(worst.upload_status || '')
-    // 「已回传」口径：已写入（uploaded/verified）或计划里已存在/已暂停跳过
-    if (settledStatuses.includes(st)) uploaded += 1
-    else if (st === 'rejected_spec') {
-      rejected += 1
-      if (worst.issue_frozen || ['C', 'D'].includes(String(worst.issue_type || ''))) frozen += 1
-      else selfHeal += 1
-    } else if (st === 'failed') {
-      failed += 1
-      if (worst.issue_frozen || ['C', 'D'].includes(String(worst.issue_type || ''))) frozen += 1
-      else selfHeal += 1
-    }
+  let pendingTargets = 0
+  for (const row of resultRows.value) {
+    const u = row.upload || {}
+    uploadedOnly += Number(u.uploaded) || 0
+    skipped += Number(u.skipped) || 0
+    rejected += Number(u.rejected_spec) || 0
+    failed += Number(u.failed) || 0
+    selfHeal += Number(u.self_heal) || 0
+    frozen += Number(u.frozen) || 0
+    pendingTargets += (Number(u.pending) || 0) + (Number(u.planned) || 0)
   }
-  const downloaded = byVideo.size
+  const downloaded = uniqueVideos.size
     || flows.value.reduce((s, f) => s + (Number(f.download?.video_count) || 0), 0)
+  const pendingCount = Math.max(pendingTargets, Number(pending.value?.pending_video_count) || 0)
   const productCount = flows.value.length || new Set((detail.value?.products || []).map((p) => p.product_id).filter(Boolean)).size
   return {
     products: productCount,
     subaccounts: resultRows.value.length,
     downloaded,
-    uploaded,
+    uploaded: uploadedOnly + skipped,
+    uploaded_only: uploadedOnly,
+    skipped,
     rejected,
     failed,
     selfHeal,
     frozen,
-    pending: Number(pending.value?.pending_video_count) || 0,
+    pending: pendingCount,
   }
 })
 
@@ -608,7 +637,7 @@ function buildIncompleteMessage(prefix = '回传未全部完成', fallbackCount 
 function completionMessage() {
   const d = Number(stat.value.downloaded) || 0
   const u = Number(stat.value.uploaded) || 0
-  return d > 0 ? `全部流程完成：已下载 ${d} 个视频，已回传 ${u} 个视频` : '全部流程完成'
+  return d > 0 ? `全部流程完成：已下载 ${d} 个视频（去重），已回传 ${u} 条目标` : '全部流程完成'
 }
 const liveIssueCount = computed(() => (Number(stat.value.pending) || 0)
   + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0))
@@ -1082,7 +1111,7 @@ async function runPipeline(mode = 'normal') {
     if (j?.auto_upload) {
       const up = j.upload || {}
       const remUp = Number(j.remaining_uploads ?? up.remaining_uploads ?? 0) || 0
-      const pendingCnt = Number(pending.value?.pending_video_count) || 0
+      const pendingCnt = Number(stat.value.pending) || 0
       const issueCnt = (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0)
       const leftUp = (pendingCnt > 0 ? pendingCnt : remUp) + issueCnt
       if (leftUp > 0) {
@@ -1177,12 +1206,12 @@ async function drainUploadQueue() {
     }
   }
   await refreshResult(true)
+  const livePending = Number(stat.value.pending) || 0
   return {
     uploaded,
     skipped,
-    pending: Number(pending.value?.pending_video_count) || 0,
-    unresolved: (Number(pending.value?.pending_video_count) || 0)
-      + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0),
+    pending: livePending,
+    unresolved: livePending + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0),
   }
 }
 
@@ -1217,7 +1246,7 @@ async function confirmUpload() {
   pipeline.message = '正在回传千川…'
   try {
     const fin = await drainUploadQueue()
-    const left = Number(fin?.pending) || 0
+    const left = Number(fin?.unresolved ?? fin?.pending) || 0
     if (left > 0) {
       markUploadIncomplete(left, '回传未全部完成')
       return
@@ -1580,9 +1609,9 @@ onBeforeUnmount(() => {
               <div class="simple-stat-hint">按商品×视频去重，多子账号复用</div>
             </div>
             <div class="simple-stat">
-              <div class="simple-stat-label">已回传（视频）</div>
+              <div class="simple-stat-label">已回传（条次 · 不去重）</div>
               <div class="simple-stat-value">{{ stat.uploaded }}</div>
-              <div class="simple-stat-hint">按商品×视频去重，已传或已跳过</div>
+              <div class="simple-stat-hint">按子账号×计划×视频实际计（已传 {{ stat.uploaded_only }} · 跳过 {{ stat.skipped }}）</div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.pending > 0 }">
               <div class="simple-stat-label">待回传</div>

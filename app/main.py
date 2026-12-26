@@ -2578,62 +2578,6 @@ def _flow_status_badge(status: str) -> str:
     return "pending"
 
 
-def _merge_product_video_rows(rows: List[dict]) -> List[dict]:
-    """按 (product_id, video_id) 合并重复视频记录。
-
-    业务口径：同一商品的一组视频下载一份、多子账号复用；历史数据可能按子账号/计划重复入库
-    同一 video_id，导致前台「视频行数」大于「去重视频数 / 回传目标数」。合并时保留有本地文件
-    的记录、补齐缺失字段，并把多个子账号归属合并为商品共享（advertiser_id 置空）。
-    """
-    out: List[dict] = []
-    idx: Dict[Tuple[str, str], int] = {}
-    advs: Dict[Tuple[str, str], Set[str]] = {}
-    has_blank: Dict[Tuple[str, str], bool] = {}
-    for v in rows or []:
-        pid = str(v.get("product_id") or "")
-        vid = str(v.get("video_id") or "")
-        if not pid or not vid:
-            out.append(dict(v))
-            continue
-        key = (pid, vid)
-        adv = str(v.get("advertiser_id") or "")
-        if key not in idx:
-            idx[key] = len(out)
-            out.append(dict(v))
-            advs[key] = {adv} if adv else set()
-            has_blank[key] = not adv
-            continue
-        item = out[idx[key]]
-        if adv:
-            advs[key].add(adv)
-        else:
-            has_blank[key] = True
-        old_fp = str(item.get("file_path") or "")
-        new_fp = str(v.get("file_path") or "")
-        old_ok = bool(old_fp and os.path.exists(old_fp))
-        new_ok = bool(new_fp and os.path.exists(new_fp))
-        if new_ok and not old_ok:
-            for fld in ("file_path", "file_size", "account", "shop_id", "advertiser_name"):
-                if v.get(fld):
-                    item[fld] = v.get(fld)
-        for fld in ("author", "file_path", "file_size", "duration", "watch_cnt",
-                    "account", "shop_id", "video_ref", "advertiser_name", "video_fp"):
-            if not item.get(fld) and v.get(fld):
-                item[fld] = v.get(fld)
-    for key, i in idx.items():
-        item = out[i]
-        owners = advs.get(key) or set()
-        if has_blank.get(key) or len(owners) > 1:
-            # 多子账号都有该视频记录 / 原本就是共享视频 → 视为商品共享，归属全部有单子账号
-            item["advertiser_id"] = ""
-            item["advertiser_name"] = ""
-        elif len(owners) == 1:
-            item["advertiser_id"] = next(iter(owners))
-        else:
-            item["advertiser_id"] = ""
-    return out
-
-
 def _build_product_flows(task_id: str) -> dict:
     """任务详情「商品全流程」：每个商品ID一条，覆盖 取数→商品卡→下载→回传，并带全部视频。
 
@@ -2646,7 +2590,7 @@ def _build_product_flows(task_id: str) -> dict:
     plans = storage.list_plans(task_id)
     dl_rows = {str(d.get("product_id") or ""): d for d in storage.list_downloads(task_id)}
     card_rows = {str(c.get("product_id") or ""): c for c in storage.list_compass_cards(task_id)}
-    videos = _merge_product_video_rows(storage.list_videos(task_id))
+    videos = storage.list_videos(task_id)
     materials = storage.list_materials(task_id)
     job = _get_job(task_id) or {}
     # 主账号：任务落库值 → job → 同日期 roster → 本任务视频归属中的巨量账号 → roster/唯一巨量账号兜底
@@ -2700,17 +2644,27 @@ def _build_product_flows(task_id: str) -> dict:
         if _tp and _ta:
             _st_t = str(_t.get("status") or "")
             _ts = tgt_stat.setdefault((_tp, _ta), {
-                "total": 0, "uploaded": 0, "skipped": 0, "failed": 0, "pending": 0,
+                "total": 0, "uploaded": 0, "skipped": 0, "failed": 0,
+                "rejected_spec": 0, "pending": 0, "self_heal": 0, "frozen": 0,
             })
             _ts["total"] += 1
             if _st_t in ("uploaded", "verified"):
                 _ts["uploaded"] += 1
             elif _st_t in ("skipped_already_present", "skipped"):
                 _ts["skipped"] += 1
-            elif _st_t in ("failed", "rejected_spec", "no_plan"):
+            elif _st_t == "rejected_spec":
+                _ts["rejected_spec"] += 1
+            elif _st_t in ("failed", "no_plan"):
                 _ts["failed"] += 1
             else:
                 _ts["pending"] += 1
+            if _st_t in ("failed", "rejected_spec", "no_plan"):
+                _fz = (int(_t.get("frozen_at") or 0) > 0
+                       or str(_t.get("issue_type") or "") in (issue_rules.ISSUE_C, issue_rules.ISSUE_D))
+                if _fz:
+                    _ts["frozen"] += 1
+                else:
+                    _ts["self_heal"] += 1
             if _tv:
                 tgt_vids_by_adv.setdefault((_tp, _ta), set()).add(_tv)
 
@@ -3075,7 +3029,8 @@ def _build_product_flows(task_id: str) -> dict:
         for adv, acc in item["_accounts"].items():
             _adv_key = str(adv or "")
             _ts_acc = dict(tgt_stat.get((pid, _adv_key), {
-                "total": 0, "uploaded": 0, "skipped": 0, "failed": 0, "pending": 0,
+                "total": 0, "uploaded": 0, "skipped": 0, "failed": 0,
+                "rejected_spec": 0, "pending": 0, "self_heal": 0, "frozen": 0,
             }))
             _all_vids = pid_video_ids.get(pid, set())
             _covered_vids = tgt_vids_by_adv.get((pid, _adv_key), set())
@@ -3262,10 +3217,18 @@ def _build_product_flows(task_id: str) -> dict:
             dl_rec_b = max(dl_rec_b, int(fixed_dl.get("video_bytes") or fixed_dl.get("file_size") or 0))
         # 明细已按 (商品, 视频) 去重：有视频明细时以去重明细为准，避免 downloads 表历史重复累计
         # 与前台「视频数 / 回传目标数」口径不一致
-        _vid_n = len({str(v.get("video_id") or v.get("id") or "") for v in video_items})
+        _vid_seen: Set[str] = set()
+        _vid_b_sum = 0
+        for _vi in video_items:
+            _vk = str(_vi.get("video_id") or _vi.get("id") or "")
+            if _vk in _vid_seen:
+                continue
+            _vid_seen.add(_vk)
+            _vid_b_sum += int(_vi.get("file_size") or 0)
+        _vid_n = len(_vid_seen)
         if n_vid > 0:
             dl_show_n = _vid_n or n_vid
-            _vid_b = sum(int(v.get("file_size") or 0) for v in video_items)
+            _vid_b = _vid_b_sum
             dl_show_b = _vid_b if _vid_b > 0 else dl_rec_b
         else:
             dl_show_n = max(n_vid, dl_rec_n)
