@@ -2862,6 +2862,7 @@ def api_pending_uploads(task_id: str):
             key = adv or ("name:" + shop_name)
             shop = shops.setdefault(key, {
                 "shop_id": adv, "shop_name": shop_name, "products": {}, "pending_count": 0,
+                "pending_only_count": 0,
             })
             if not shop["shop_name"] or shop["shop_name"] == "未归属店铺":
                 shop["shop_name"] = shop_name
@@ -2889,6 +2890,10 @@ def api_pending_uploads(task_id: str):
                 "advertiser_name": name or shop_name,
             })
             shop["pending_count"] += 1
+            # 待回传口径只算真正还没进入上传结果的（pending/planned）；
+            # failed/rejected_spec 归入「需要处理」，避免同一批失败视频同时显示在待回传和需要处理
+            if st in ("pending", "planned"):
+                shop["pending_only_count"] += 1
     out_shops: List[dict] = []
     for s in shops.values():
         prods = list(s["products"].values())
@@ -2898,6 +2903,8 @@ def api_pending_uploads(task_id: str):
             "shop_name": s["shop_name"],
             "product_count": len(prods),
             "pending_count": s["pending_count"],
+            "unresolved_count": s["pending_count"],
+            "pending_video_count": s["pending_only_count"],
             "products": prods,
         })
     out_shops.sort(key=lambda s: (-int(s["pending_count"]), str(s["shop_name"])))
@@ -2905,7 +2912,8 @@ def api_pending_uploads(task_id: str):
         "task_id": task_id,
         "shop_count": len(out_shops),
         "product_count": sum(s["product_count"] for s in out_shops),
-        "pending_video_count": sum(s["pending_count"] for s in out_shops),
+        "pending_video_count": sum(s["pending_only_count"] for s in out_shops),
+        "unresolved_video_count": sum(s["pending_count"] for s in out_shops),
         "shops": out_shops,
     }
 
@@ -7141,37 +7149,45 @@ def _repair_video_paths(task_id: str) -> int:
             dropped = storage.delete_video_rows_by_ids(task_id, drop_ids)
         except Exception as e:  # noqa: BLE001
             _LOG.warning("清理重复失效视频行失败 task=%s: %s", task_id, str(e)[:160])
-    if dropped and drop_pids:
-        # 去重后同步 downloads 的累计数量/目标数（目标数扣除被清理的重复行），
-        # 避免「已下载」仍按旧的含重复行数值展示而与明细对不上，也避免把清理掉的行算成缺失
-        try:
-            cnt_map: Dict[str, int] = {}
-            byte_map: Dict[str, int] = {}
-            for v in storage.list_videos(task_id):
-                pv = str(v.get("product_id") or "")
-                if not pv:
-                    continue
-                cnt_map[pv] = cnt_map.get(pv, 0) + 1
-                byte_map[pv] = byte_map.get(pv, 0) + int(v.get("file_size") or 0)
-            for pv in drop_pids:
-                d = storage.get_download(task_id, pv)
-                if not d:
-                    continue
-                cnt = cnt_map.get(pv, 0)
-                b = byte_map.get(pv, 0)
-                dc = int(drop_cnt.get(pv, 0))
-                old_tgt = max(int(d.get("target_videos") or 0),
-                              int(d.get("expected_videos") or 0))
-                tgt = max(cnt, old_tgt - dc)
-                storage.upsert_download(
-                    task_id, pv,
-                    video_count=cnt, downloaded_videos=cnt,
-                    video_bytes=b, file_size=b,
-                    target_videos=tgt, expected_videos=max(cnt, int(d.get("expected_videos") or 0) - dc),
-                    missing_videos=max(0, tgt - cnt),
-                )
-        except Exception as e:  # noqa: BLE001
-            _LOG.warning("同步下载计数失败 task=%s: %s", task_id, str(e)[:160])
+        if not dropped:
+            # 删除失败时不要误扣目标数/同步计数
+            drop_cnt = {}
+            drop_pids = set()
+    # 始终校准 downloads 的累计数量：此前清理重复行时尚未同步过计数的任务，靠这一步补齐，
+    # 避免「已下载」还停留在含重复行的旧数值。cnt<=0 时不清零（保留终态展示，避免回退成 0 个/0B）。
+    try:
+        cnt_map: Dict[str, int] = {}
+        byte_map: Dict[str, int] = {}
+        for v in storage.list_videos(task_id):
+            pv = str(v.get("product_id") or "")
+            if not pv:
+                continue
+            cnt_map[pv] = cnt_map.get(pv, 0) + 1
+            byte_map[pv] = byte_map.get(pv, 0) + int(v.get("file_size") or 0)
+        for pv, cnt in cnt_map.items():
+            if cnt <= 0:
+                continue
+            d = storage.get_download(task_id, pv)
+            if not d:
+                continue
+            b = byte_map.get(pv, 0)
+            dc = int(drop_cnt.get(pv, 0))
+            old_cnt = max(int(d.get("video_count") or 0), int(d.get("downloaded_videos") or 0))
+            old_tgt = max(int(d.get("target_videos") or 0), int(d.get("expected_videos") or 0))
+            tgt = max(cnt, old_tgt - dc)
+            exp = max(cnt, int(d.get("expected_videos") or 0) - dc)
+            old_b = int(d.get("video_bytes") or d.get("file_size") or 0)
+            if old_cnt == cnt and old_tgt == tgt and old_b == b and int(d.get("expected_videos") or 0) == exp:
+                continue
+            storage.upsert_download(
+                task_id, pv,
+                video_count=cnt, downloaded_videos=cnt,
+                video_bytes=b, file_size=b,
+                target_videos=tgt, expected_videos=exp,
+                missing_videos=max(0, tgt - cnt),
+            )
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("同步下载计数失败 task=%s: %s", task_id, str(e)[:160])
     if changed or dropped:
         _LOG.info("视频路径修复 task=%s 路径修正=%d 重复失效行清理=%d", task_id, changed, dropped)
     return changed + dropped

@@ -104,9 +104,10 @@ function derivePipelineFromTask() {
     || dls.some((d) => ['done', 'no_data', 'skipped', 'partial', 'failed'].includes(String(d.status || '')))
   const pendingCnt = Number(pending.value?.pending_video_count) || 0
   const uploaded = stat.value.uploaded
-  const uploadDone = (taskStage === 'upload_done' && pendingCnt === 0)
-    || (downloadDone && pendingCnt === 0 && uploaded > 0)
-  if (taskStage === 'upload_done' && !j.running && pendingCnt === 0) {
+  const issueCnt = (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0)
+  const uploadDone = (taskStage === 'upload_done' && pendingCnt === 0 && issueCnt === 0)
+    || (downloadDone && pendingCnt === 0 && issueCnt === 0 && uploaded > 0)
+  if (taskStage === 'upload_done' && !j.running && pendingCnt === 0 && issueCnt === 0) {
     restoringPipeline = true
     pipeline.steps = { fetch: 'done', download: 'done', upload: 'done' }
     pipeline.awaitUpload = false
@@ -718,7 +719,7 @@ async function runPipeline(mode = 'normal') {
       }
       pipeline.message = `补跑回传：已重置异常回传 ${r.reset_uploads || 0} 项，正在重新上传已下载视频…`
       const fin = await drainUploadQueue()
-      const left = Number(fin?.pending) || 0
+      const left = Number(fin?.unresolved ?? fin?.pending) || 0
       if (left > 0) {
         markUploadIncomplete(left, '补跑回传结束')
         return
@@ -793,7 +794,8 @@ async function runPipeline(mode = 'normal') {
       const up = j.upload || {}
       const remUp = Number(j.remaining_uploads ?? up.remaining_uploads ?? 0) || 0
       const pendingCnt = Number(pending.value?.pending_video_count) || 0
-      const leftUp = pendingCnt > 0 ? pendingCnt : remUp
+      const issueCnt = (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0)
+      const leftUp = (pendingCnt > 0 ? pendingCnt : remUp) + issueCnt
       if (leftUp > 0) {
         pipeline.steps.download = 'done'
         markUploadIncomplete(leftUp, '逐商品自动回传已结束但未全部完成')
@@ -889,6 +891,8 @@ async function drainUploadQueue() {
     uploaded,
     skipped,
     pending: Number(pending.value?.pending_video_count) || 0,
+    unresolved: (Number(pending.value?.pending_video_count) || 0)
+      + (Number(stat.value.failed) || 0) + (Number(stat.value.rejected) || 0),
   }
 }
 
@@ -897,18 +901,27 @@ function markUploadIncomplete(pendingCount, prefix = '回传未全部完成') {
   pipeline.steps.upload = 'idle'
   pipeline.stage = 'confirm'
   pipeline.awaitUpload = true
+  const p = Number(stat.value.pending) || 0
+  const f = Number(stat.value.failed) || 0
+  const r = Number(stat.value.rejected) || 0
+  const issues = f + r
   const parts = []
-  if (stat.value.failed > 0) parts.push(`失败 ${stat.value.failed}`)
-  if (stat.value.rejected > 0) parts.push(`规格不符 ${stat.value.rejected}`)
+  if (f > 0) parts.push(`失败 ${f}`)
+  if (r > 0) parts.push(`规格不符 ${r}`)
   const detail = parts.length ? `（${parts.join('，')}）` : ''
-  const missingFiles = flows.value.reduce((n, f) => n + (Array.isArray(f.videos)
-    ? f.videos.filter((v) => !v.file_exists
+  const missingFiles = flows.value.reduce((n, f0) => n + (Array.isArray(f0.videos)
+    ? f0.videos.filter((v) => !v.file_exists
       && !['uploaded', 'verified', 'skipped_already_present'].includes(String(v.upload_status || ''))).length
     : 0), 0)
   const missingTip = missingFiles > 0
     ? `；其中 ${missingFiles} 条本地视频文件缺失，请点「补跑下载」重新下载后再回传`
     : ''
-  pipeline.message = `${prefix}：仍有 ${pendingCount} 条待回传/处理${detail}${missingTip}；可点「重置异常回传项」或「补跑回传」继续`
+  let head = ''
+  if (p > 0 && issues > 0) head = `仍有 ${p} 条待回传，${issues} 条需要处理${detail}`
+  else if (p > 0) head = `仍有 ${p} 条待回传`
+  else if (issues > 0) head = `待回传已清空，仍有 ${issues} 条需要处理${detail}`
+  else head = `仍有 ${pendingCount} 条未完成`
+  pipeline.message = `${prefix}：${head}${missingTip}；可点「重置异常回传项」或「补跑回传」继续`
   msg.value = pipeline.message
   return pipeline.message
 }
