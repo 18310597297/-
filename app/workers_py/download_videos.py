@@ -66,11 +66,11 @@ def _d2c(s: str) -> str:
 
 
 def _valid_remaining(v):
-    """校验 remaining_cnt：9999 等平台占位/哨兵值按未知处理，不当真实额度记账。"""
+    """校验 remaining_cnt：实际返回的非负整数原样使用（0 表示耗尽），不改写数值。"""
     if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     iv = int(v)
-    if iv < 0 or iv >= 9999:
+    if iv < 0:
         return None
     return iv
 

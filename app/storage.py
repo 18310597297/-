@@ -2157,26 +2157,18 @@ def upload_targets_summary(task_id: str, product_id: str | None = None) -> dict:
 
 
 # ---------- quota ----------
-# 罗盘视频地址额度真实上限约 200；9999 是平台常见占位/哨兵值，不能当真实余量入库或展示。
-_QUOTA_SENTINEL_MIN = 9999
-
-
 def _quota_value_valid(remaining, allow_high: bool = False) -> bool:
+    """额度实际返回多少就记录多少；仅过滤无法转为非负整数的异常值。"""
     try:
         v = int(remaining)
     except (TypeError, ValueError):
         return False
-    if v < 0:
-        return False
-    # 页面直接读到的数字不设上限；接口/历史占位 9999 仍按异常值过滤
-    return allow_high or v < _QUOTA_SENTINEL_MIN
+    return v >= 0
 
 
 def record_quota(login_name: str, remaining: int, kind: str = "preview", note: str = "") -> None:
-    note_s = str(note or "")
-    allow_high = ("source=page" in note_s.lower()) or ("页面" in note_s)
-    # 仅允许页面实测大数字入库；接口/历史占位 9999 等异常值丢弃，避免污染额度池
-    if not _quota_value_valid(remaining, allow_high=allow_high):
+    # 按实际观测值原样入库，不擅自过滤/改写数值
+    if not _quota_value_valid(remaining):
         return
     with conn() as c:
         c.execute(
@@ -2185,18 +2177,15 @@ def record_quota(login_name: str, remaining: int, kind: str = "preview", note: s
         )
 
 
-_QUOTA_VALID_SQL = (
-    "remaining>=0 AND (remaining<? OR lower(COALESCE(note,'')) LIKE '%source=page%' "
-    "OR COALESCE(note,'') LIKE '%页面%')"
-)
+_QUOTA_VALID_SQL = "remaining>=0"
 
 
 def latest_quota(login_name: str, kind: str = "preview") -> int | None:
     with conn() as c:
         row = c.execute(
             f"SELECT remaining FROM quota_ledger WHERE login_name=? AND kind=? "
-            f"AND {_QUOTA_VALID_SQL} ORDER BY observed_at DESC LIMIT 1",
-            (login_name, kind, _QUOTA_SENTINEL_MIN),
+            f"AND {_QUOTA_VALID_SQL} ORDER BY observed_at DESC, id DESC LIMIT 1",
+            (login_name, kind),
         ).fetchone()
         return row["remaining"] if row else None
 
@@ -2205,8 +2194,8 @@ def quota_history(login_name: str, kind: str = "preview", limit: int = 20) -> li
     with conn() as c:
         rows = c.execute(
             f"SELECT * FROM quota_ledger WHERE login_name=? AND kind=? "
-            f"AND {_QUOTA_VALID_SQL} ORDER BY observed_at DESC LIMIT ?",
-            (login_name, kind, _QUOTA_SENTINEL_MIN, limit),
+            f"AND {_QUOTA_VALID_SQL} ORDER BY observed_at DESC, id DESC LIMIT ?",
+            (login_name, kind, limit),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -2217,8 +2206,8 @@ def latest_quota_meta(login_name: str, kind: str = "preview") -> dict | None:
         row = c.execute(
             f"SELECT remaining, observed_at, note FROM quota_ledger "
             f"WHERE login_name=? AND kind=? AND {_QUOTA_VALID_SQL} "
-            f"ORDER BY observed_at DESC LIMIT 1",
-            (login_name, kind, _QUOTA_SENTINEL_MIN),
+            f"ORDER BY observed_at DESC, id DESC LIMIT 1",
+            (login_name, kind),
         ).fetchone()
         return dict(row) if row else None
 
@@ -2238,8 +2227,8 @@ def latest_quota_many(keys: Iterable[str], kind: str = "preview") -> dict[str, d
         rows = c.execute(
             f"SELECT login_name, remaining, observed_at, note FROM quota_ledger "
             f"WHERE kind=? AND {_QUOTA_VALID_SQL} AND login_name IN ({placeholders}) "
-            f"ORDER BY observed_at ASC",
-            (kind, _QUOTA_SENTINEL_MIN, *wanted),
+            f"ORDER BY observed_at ASC, id ASC",
+            (kind, *wanted),
         ).fetchall()
     # 按时间升序遍历，后写覆盖前写 → 最终保留每个键最新一条。
     for r in rows:

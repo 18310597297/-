@@ -74,15 +74,15 @@ class QuotaApiProbeTest(unittest.TestCase):
         self.assertEqual(src, "")
 
 
-class QuotaSentinelAndSourceTest(unittest.TestCase):
-    """9999 占位值不能当真实额度；来源不能把接口/实测误标成 ledger。"""
+class QuotaActualValueAndSourceTest(unittest.TestCase):
+    """实际实时探测返回多少就保留多少；来源不能把接口/实测误标成 ledger。"""
 
-    def test_sanitize_rejects_sentinel_and_abnormal(self) -> None:
+    def test_sanitize_keeps_actual_value_and_rejects_abnormal(self) -> None:
         self.assertEqual(sanitize_preview_remaining(198), 198)
         self.assertEqual(sanitize_preview_remaining(" 88 "), 88)
         self.assertEqual(sanitize_preview_remaining(0), 0)
-        self.assertIsNone(sanitize_preview_remaining(9999))
-        self.assertIsNone(sanitize_preview_remaining("9999"))
+        self.assertEqual(sanitize_preview_remaining(9999), 9999)
+        self.assertEqual(sanitize_preview_remaining("9999"), 9999)
         self.assertIsNone(sanitize_preview_remaining(-1))
         self.assertIsNone(sanitize_preview_remaining(True))
         self.assertIsNone(sanitize_preview_remaining("abc"))
@@ -94,7 +94,7 @@ class QuotaSentinelAndSourceTest(unittest.TestCase):
         self.assertIsNone(parse_preview_remaining("页面没有额度文案"))
         self.assertIsNone(parse_preview_remaining(""))
 
-    def test_quota_api_accepts_view_quota_and_ignores_sentinel(self) -> None:
+    def test_quota_api_returns_actual_returned_value(self) -> None:
         class _S:
             def __init__(self, payload):
                 self.payload = payload
@@ -102,12 +102,11 @@ class QuotaSentinelAndSourceTest(unittest.TestCase):
             def fetch_json(self, *_a, **_kw):
                 return self.payload
 
-        # 9999 占位值 → 未知，不返回 9999
+        # 接口实际返回多少就按多少展示，不擅自把 9999 改成未知
         self.assertEqual(
             shop_channels._probe_remaining_by_quota_api(
                 _S({"data": {"remaining_cnt": 9999}, "st": 0}), _FakeTab("x", 0)),
-            (None, ""))
-        # 旧版可用的 view_quota / quota 字段仍作为该用户自己的剩余额度接收
+            (9999, "quota_api"))
         self.assertEqual(
             shop_channels._probe_remaining_by_quota_api(
                 _S({"data": {"view_quota": 77}, "st": 0}), _FakeTab("x", 0)),
@@ -121,6 +120,26 @@ class QuotaSentinelAndSourceTest(unittest.TestCase):
                 _S({"data": {"total_cnt": 200, "used_cnt": 20}, "st": 0}), _FakeTab("x", 0)),
             (180, "quota_api"))
 
+    def test_probe_falls_back_to_single_live_entity_call_and_keeps_actual(self) -> None:
+        class _S:
+            def __init__(self):
+                self.calls = []
+
+            def fetch_json(self, url, **kw):
+                self.calls.append(url)
+                if shop_channels.QUOTA_API_PATH in url:
+                    return {"data": {}, "st": 1}
+                return {"remaining_cnt": 9999, "status": 0}
+
+        s = _S()
+        with mock.patch("app.storage.latest_video_ref_by_shop", return_value="ref-1"), \
+                mock.patch("app.storage.latest_video_ref_any", return_value="ref-1"):
+            rem, src = shop_channels._probe_remaining_by_cached_ref(
+                s, _FakeTab("Profile 1", 0), "309413730")
+        self.assertEqual((rem, src), (9999, "entity_ref"))
+        # 额度接口失败后才真实调用一次 entity_by_ref，且只调用一次
+        self.assertEqual(len(s.calls), 2)
+
     def test_source_labels_not_ledger_for_live_records(self) -> None:
         self.assertEqual(_quota_source("source=page trigger=scan profile=Profile 1"), "page")
         self.assertEqual(_quota_source("live refresh account=Profile 1"), "api")
@@ -129,14 +148,14 @@ class QuotaSentinelAndSourceTest(unittest.TestCase):
         self.assertEqual(_quota_source("source=entity_ref_live"), "api")
         self.assertEqual(_quota_source("legacy import"), "ledger")
 
-    def test_profile_view_ignores_ledger_9999(self) -> None:
+    def test_profile_view_shows_actual_value_from_live_probe(self) -> None:
         ids = {"p1": {"ok": True, "shop_id": "1001", "shop_name": "店铺"}}
         qmap = {"profile:p1": {"preview_remaining": 9999,
                                "preview_observed_at": 1798203506,
                                "preview_note": "live refresh account=p1"}}
         views = build_profile_views(
             profile_rows=[{"name": "p1"}], identities=ids, quota_by_key=qmap)
-        self.assertIsNone(views[0].preview_remaining)
+        self.assertEqual(views[0].preview_remaining, 9999)
         self.assertTrue(views[0].switchable)
 
     def test_profile_view_keeps_page_value_as_is(self) -> None:

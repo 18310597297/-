@@ -647,11 +647,8 @@ QUOTA_API_PATH = "/compass_api/shop/common/competition/get_view_quota"
 def _probe_remaining_by_quota_api(session, tab):
     """用该标签所属用户(profile)自己的登录态直接查罗盘额度接口。
 
-    返回 (remaining, "quota_api")；接口失败/未返回剩余额度/只给了占位值返回 (None, "")。
-    这是每个 Chrome 用户独立账号（即使同名/同 shop_id）自己的真实剩余额度，
-    不依赖任何视频 ref，不会串用其它账号的 ref，也不会消耗视频预览额度。
-    注意：只认 remaining_* 字段（或用 total-used 推算），不把含义不明的 quota/view_quota
-    当剩余额度；9999 等占位/哨兵值按未知处理，避免额度池显示 9999。
+    返回 (remaining, "quota_api")；接口失败/未返回剩余额度返回 (None, "")。
+    接口实际返回多少就记录多少，不修改数值（包括 0 / 9999 等实际值）。
     """
     from .compass_accounts import sanitize_preview_remaining
     try:
@@ -668,13 +665,10 @@ def _probe_remaining_by_quota_api(session, tab):
             if k not in data:
                 continue
             raw = data.get(k)
-            # 9999 等平台占位/哨兵值按未知处理；其余数值（含旧版可用的 view_quota/quota 字段）
-            # 正常作为该用户自己的剩余额度返回，避免接口字段改名后全部误判为探测失败。
+            # 按接口实际返回值原样使用，不做数值改写/占位过滤
             v = sanitize_preview_remaining(raw)
             if v is not None:
                 return v, "quota_api"
-            if raw is not None:
-                _LOG.info("额度 API 返回异常占位值 key=%s raw=%s，按未知处理", k, str(raw)[:80])
         # 兜底：接口只给总量/已用量时自行相减
         total = None
         used = None
@@ -699,13 +693,12 @@ def _probe_remaining_by_quota_api(session, tab):
 
 
 def _probe_remaining_by_cached_ref(session, tab, shop_id):
-    """真实接口探测店铺今日剩余额度，返回 (remaining, source)。
+    """真实接口探测该登录用户今日剩余额度，返回 (remaining, source)。
 
-    1) 先调用罗盘额度接口 get_view_quota（按当前用户自己的登录态，独立不串号）；
-    2) 接口不可用时再用该店铺当天已下载视频的 ref（当天同 ref 命中缓存，不扣次数）；
-    3) 若该店铺当天没用过 ref，则依次用当天任意 ref、历史任意 ref 调
-       entity_by_ref 实时取 remaining_cnt（可能消耗 1 次额度，但可保证每个
-       已识别账号都经过接口实测，不靠旧台账猜 0）。
+    1) 先调用罗盘额度接口 get_view_quota（零消耗，按当前用户自己的登录态）；
+    2) 接口不可用时，选一条可用视频 ref **实际调用一次** entity_by_ref 拿真实的
+       remaining_cnt（可能消耗 1 次额度；每个已登录账号最多调用一次，不循环重试）；
+    3) 接口返回多少就按原值返回，不改写数值；无任何可用 ref 时交给下载接口首次实测。
     """
     rem_api, src_api = _probe_remaining_by_quota_api(session, tab)
     if rem_api is not None:
@@ -717,51 +710,48 @@ def _probe_remaining_by_cached_ref(session, tab, shop_id):
         from app.workers_py.download_videos import ENTITY_API
 
         today0 = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        candidates = []
+        ref = None
+        source = ""
         if shop_id:
             ref = storage.latest_video_ref_by_shop(str(shop_id), today0)
             if ref:
-                candidates.append((ref, "entity_ref"))
-        ref = storage.latest_video_ref_any(today0)
-        if ref and all(ref != x[0] for x in candidates):
-            candidates.append((ref, "entity_ref_live"))
-        ref = storage.latest_video_ref_any(0)
-        if ref and all(ref != x[0] for x in candidates):
-            candidates.append((ref, "entity_ref_live"))
-        if not candidates:
-            # 没有任何历史 ref 可用于接口实测（首次运行/空库）：交给下载接口首次实测，
-            # 不能当成“额度为 0”，否则新环境永远无法开始第一次下载。
+                source = "entity_ref"
+        if not ref:
+            ref = storage.latest_video_ref_any(today0)
+            if ref:
+                source = "entity_ref_live"
+        if not ref:
+            ref = storage.latest_video_ref_any(0)
+            if ref:
+                source = "entity_ref_live"
+        if not ref:
             return None, "no_ref"
-        for ref, source in candidates:
-            try:
-                j = session.fetch_json(
-                    ENTITY_API,
-                    method="POST",
-                    body={"ref": ref, "access_type": 1},
-                    headers={
-                        "content-type": "application/json",
-                        "Accept": "application/json, text/plain, */*",
-                        "x-e2e-platform": "compass",
-                        "Agw-Js-Conv": "str",
-                    },
-                    timeout=20000,
-                    tab=tab,
-                )
-            except Exception as e:  # noqa: BLE001
-                _LOG.info("额度接口探测异常 shop=%s source=%s err=%s",
-                          shop_id, source, str(e).splitlines()[0][:120])
-                continue
-            rem_raw = j.get("remaining_cnt") if isinstance(j, dict) else None
-            from .compass_accounts import sanitize_preview_remaining
-            rem = sanitize_preview_remaining(rem_raw)
-            if rem is not None:
-                return rem, source
-            if isinstance(rem_raw, (int, float)):
-                _LOG.info("额度接口返回异常占位值 shop=%s source=%s raw=%s，按未知处理",
-                          shop_id, source, rem_raw)
-            status = j.get("status") if isinstance(j, dict) else None
-            _LOG.info("额度接口探测无 remaining shop=%s source=%s status=%s",
-                      shop_id, source, status)
+        try:
+            j = session.fetch_json(
+                ENTITY_API,
+                method="POST",
+                body={"ref": ref, "access_type": 1},
+                headers={
+                    "content-type": "application/json",
+                    "Accept": "application/json, text/plain, */*",
+                    "x-e2e-platform": "compass",
+                    "Agw-Js-Conv": "str",
+                },
+                timeout=20000,
+                tab=tab,
+            )
+        except Exception as e:  # noqa: BLE001
+            _LOG.info("额度接口探测异常 shop=%s source=%s err=%s",
+                      shop_id, source, str(e).splitlines()[0][:120])
+            return None, ""
+        rem_raw = j.get("remaining_cnt") if isinstance(j, dict) else None
+        from .compass_accounts import sanitize_preview_remaining
+        rem = sanitize_preview_remaining(rem_raw)
+        if rem is not None:
+            return rem, source
+        status = j.get("status") if isinstance(j, dict) else None
+        _LOG.info("额度接口探测无 remaining shop=%s source=%s status=%s raw=%s",
+                  shop_id, source, status, str(rem_raw)[:80])
     except Exception as e:  # noqa: BLE001
         _LOG.info("额度接口探测失败 shop=%s err=%s", shop_id, str(e).splitlines()[0][:120])
     return None, ""
@@ -949,24 +939,19 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
                 chosen = c
                 break
         if chosen.get("remaining") is None and read_remaining:
-            # 每个已登录用户都做真实接口探测；首次失败稍等重试一次，仍失败则标记不可用。
+            # 每个已登录用户只做一次真实接口探测，拿到实际多少就记录多少（不重复消耗额度）。
             no_ref_seen = False
-            for attempt in range(2):
-                for c in group:
-                    ident = c.get("ident") or {}
-                    rem, src = _probe_remaining_by_cached_ref(
-                        session, c.get("tab"), ident.get("shop_id"))
-                    if rem is not None:
-                        c["remaining"] = rem
-                        c["remaining_source"] = src
-                        chosen = c
-                        break
-                    if src == "no_ref":
-                        no_ref_seen = True
-                if chosen.get("remaining") is not None:
+            for c in group:
+                ident = c.get("ident") or {}
+                rem, src = _probe_remaining_by_cached_ref(
+                    session, c.get("tab"), ident.get("shop_id"))
+                if rem is not None:
+                    c["remaining"] = rem
+                    c["remaining_source"] = src
+                    chosen = c
                     break
-                if attempt == 0:
-                    time.sleep(1.0)
+                if src == "no_ref":
+                    no_ref_seen = True
             if chosen.get("remaining") is None and no_ref_seen:
                 chosen["_probe_no_ref"] = True
         picked[key] = chosen

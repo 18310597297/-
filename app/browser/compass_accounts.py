@@ -345,13 +345,12 @@ _PREVIEW_PATTERNS = [
 ]
 
 
-# 罗盘视频地址日额度实际约 200；9999 是平台常见的占位/哨兵值（也出现在接口返回里），
-# 不能当真实余量展示或参与自动切换，否则额度池所有账号都显示 9999。
-QUOTA_SENTINEL_MIN = 9999
-
-
 def sanitize_preview_remaining(value) -> Optional[int]:
-    """规范化视频地址余量：仅接受 0..9998 的整数，9999 等哨兵/异常值按未知（None）。"""
+    """规范化视频地址余量：按实际返回值原样转为非负整数，不擅自改写/过滤数值。
+
+    平台实际返回多少就展示多少（包括 0 和 9999 等数值）；仅当无法解析为数字或为负数时
+    返回 None。
+    """
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -367,7 +366,7 @@ def sanitize_preview_remaining(value) -> Optional[int]:
             return None
     except (TypeError, ValueError):
         return None
-    if v < 0 or v >= QUOTA_SENTINEL_MIN:
+    if v < 0:
         return None
     return v
 
