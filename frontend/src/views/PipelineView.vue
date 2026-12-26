@@ -355,7 +355,9 @@ const stat = computed(() => {
   let failed = 0
   for (const v of vs) {
     const st = String(v.upload_status || '')
-    if (st === 'uploaded' || st === 'verified') uploaded += 1
+    // 「已回传」口径与卡片说明一致：已写入（uploaded/verified）或计划里已存在跳过
+    if (st === 'uploaded' || st === 'verified'
+      || st === 'skipped_already_present' || st === 'skipped') uploaded += 1
     else if (st === 'rejected_spec') rejected += 1
     else if (st === 'failed') failed += 1
   }

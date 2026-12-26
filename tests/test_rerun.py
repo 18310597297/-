@@ -352,6 +352,8 @@ class UploadProgressConsistencyTest(unittest.TestCase):
             # 仅失效行但新目录能找到同名文件（v2）→ 应回写新路径
             {"product_id": "P1", "video_id": "v2", "file": str(old_root / tid / "P1" / "v2.mp4")},
         ])
+        storage.upsert_download(tid, "P1", status="done", download_status="complete",
+                                video_count=3, downloaded_videos=3, target_videos=3)
         n = self.main._repair_video_paths(tid)
         self.assertEqual(n, 2)
         rows = storage.list_videos(tid)
@@ -363,6 +365,8 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         vids = [v for f in flows["products"] for v in f["videos"]]
         self.assertEqual(len(vids), 2)
         self.assertTrue(all(v["file_exists"] for v in vids))
+        # 去重后已下载计数同步为真实有效条数，避免与已回传/待回传对不上
+        self.assertEqual(flows["products"][0]["download"]["video_count"], 2)
 
     def test_write_upload_diagnostics_handles_blank_error(self) -> None:
         # 目标错误信息为空白时，诊断分组不能再抛 list index out of range
