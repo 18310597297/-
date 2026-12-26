@@ -648,7 +648,8 @@ def _probe_remaining_by_quota_api(session, tab):
     """用该标签所属用户(profile)自己的登录态直接查罗盘额度接口。
 
     返回 (remaining, "quota_api")；接口失败/未返回真实剩余额度返回 (None, "")。
-    按接口实际返回的真实剩余值记录，不擅自改写；9999 等占位值按未知处理。
+    只认明确的 remaining_* 字段（或 total-used 推算），不把含义不明的 quota/view_quota
+    当剩余额度；9999 等占位值按未知处理。
     """
     from .compass_accounts import sanitize_preview_remaining
     try:
@@ -660,8 +661,7 @@ def _probe_remaining_by_quota_api(session, tab):
         return None, ""
     data = j.get("data")
     if isinstance(data, dict):
-        for k in ("remaining_cnt", "remaining_count", "remaining", "remain_cnt", "left_cnt",
-                  "view_quota", "quota", "view_remaining"):
+        for k in ("remaining_cnt", "remaining_count", "remaining", "remain_cnt", "left_cnt"):
             if k not in data:
                 continue
             raw = data.get(k)
@@ -689,7 +689,7 @@ def _probe_remaining_by_quota_api(session, tab):
             v = sanitize_preview_remaining(max(0, total - used))
             if v is not None:
                 return v, "quota_api"
-    _LOG.info("额度 API 未返回剩余额度 st=%s msg=%s keys=%s",
+    _LOG.info("额度 API 未返回明确剩余字段 st=%s msg=%s keys=%s",
               j.get("st"), str(j.get("msg") or "")[:100],
               ",".join(str(x) for x in list(data.keys())[:10]) if isinstance(data, dict) else "")
     return None, ""
@@ -698,22 +698,21 @@ def _probe_remaining_by_quota_api(session, tab):
 def _probe_remaining_by_cached_ref(session, tab, shop_id):
     """真实接口探测该登录用户今日剩余额度，返回 (remaining, source)。
 
-    1) 先调用罗盘额度接口 get_view_quota（零消耗，按当前用户自己的登录态）；
-    2) 接口不可用时，选一条可用视频 ref **实际调用一次** entity_by_ref 拿真实的
-       remaining_cnt（可能消耗 1 次额度；每个已登录账号最多调用一次，不循环重试）；
-    3) 接口返回多少就按原值返回，不改写数值；无任何可用 ref 时交给下载接口首次实测。
+    1) 优先选该账号自己的可用视频 ref **实际调用一次** entity_by_ref，取接口真实返回的
+       remaining_cnt（消耗 1 次额度作为实测，返回多少就是多少；同 ref 当天缓存不重复扣）；
+    2) 没有可用 ref / 调用失败时，再用明确的 remaining_* 额度接口兜底（不把
+       quota/view_quota 等含义不明字段当额度）；
+    3) 仍取不到真实值则返回 None，由下载接口首次实测。
     """
-    rem_api, src_api = _probe_remaining_by_quota_api(session, tab)
-    if rem_api is not None:
-        return rem_api, src_api
+    from datetime import datetime
+
+    from app import storage
+    from app.workers_py.download_videos import ENTITY_API
+    from .compass_accounts import sanitize_preview_remaining
+
+    ref = None
     try:
-        from datetime import datetime
-
-        from app import storage
-        from app.workers_py.download_videos import ENTITY_API
-
         today0 = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        ref = None
         source = ""
         if shop_id:
             ref = storage.latest_video_ref_by_shop(str(shop_id), today0)
@@ -727,37 +726,40 @@ def _probe_remaining_by_cached_ref(session, tab, shop_id):
             ref = storage.latest_video_ref_any(0)
             if ref:
                 source = "entity_ref_live"
-        if not ref:
-            return None, "no_ref"
-        try:
-            j = session.fetch_json(
-                ENTITY_API,
-                method="POST",
-                body={"ref": ref, "access_type": 1},
-                headers={
-                    "content-type": "application/json",
-                    "Accept": "application/json, text/plain, */*",
-                    "x-e2e-platform": "compass",
-                    "Agw-Js-Conv": "str",
-                },
-                timeout=20000,
-                tab=tab,
-            )
-        except Exception as e:  # noqa: BLE001
-            _LOG.info("额度接口探测异常 shop=%s source=%s err=%s",
-                      shop_id, source, str(e).splitlines()[0][:120])
-            return None, ""
-        rem_raw = j.get("remaining_cnt") if isinstance(j, dict) else None
-        from .compass_accounts import sanitize_preview_remaining
-        rem = sanitize_preview_remaining(rem_raw)
-        if rem is not None:
-            return rem, source
-        status = j.get("status") if isinstance(j, dict) else None
-        _LOG.info("额度接口探测无真实 remaining shop=%s source=%s status=%s raw=%s",
-                  shop_id, source, status, str(rem_raw)[:80])
+        if ref:
+            try:
+                j = session.fetch_json(
+                    ENTITY_API,
+                    method="POST",
+                    body={"ref": ref, "access_type": 1},
+                    headers={
+                        "content-type": "application/json",
+                        "Accept": "application/json, text/plain, */*",
+                        "x-e2e-platform": "compass",
+                        "Agw-Js-Conv": "str",
+                    },
+                    timeout=20000,
+                    tab=tab,
+                )
+            except Exception as e:  # noqa: BLE001
+                _LOG.info("额度接口探测异常 shop=%s source=%s err=%s",
+                          shop_id, source, str(e).splitlines()[0][:120])
+                j = None
+            rem_raw = j.get("remaining_cnt") if isinstance(j, dict) else None
+            rem = sanitize_preview_remaining(rem_raw)
+            if rem is not None:
+                return rem, source
+            status = j.get("status") if isinstance(j, dict) else None
+            if isinstance(j, dict):
+                _LOG.info("额度接口探测无真实 remaining shop=%s source=%s status=%s raw=%s",
+                          shop_id, source, status, str(rem_raw)[:80])
     except Exception as e:  # noqa: BLE001
         _LOG.info("额度接口探测失败 shop=%s err=%s", shop_id, str(e).splitlines()[0][:120])
-    return None, ""
+
+    rem_api, src_api = _probe_remaining_by_quota_api(session, tab)
+    if rem_api is not None:
+        return rem_api, src_api
+    return None, ("no_ref" if ref is None else "")
 
 
 def _get_tab_retry(page, tab_id: str):

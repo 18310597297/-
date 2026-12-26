@@ -48,12 +48,36 @@ class QuotaApiProbeTest(unittest.TestCase):
         s = _FakeSession({"Profile 6": 199, "Profile 1": 0})
         t6 = _FakeTab("Profile 6", 199)
         t1 = _FakeTab("Profile 1", 0)
-        self.assertEqual(shop_channels._probe_remaining_by_cached_ref(s, t6, "309413730"),
-                         (199, "quota_api"))
-        self.assertEqual(shop_channels._probe_remaining_by_cached_ref(s, t1, "309413730"),
-                         (0, "quota_api"))
-        # 每次都用各自标签发请求，且不消耗 ref 回退逻辑
+        with mock.patch("app.storage.latest_video_ref_by_shop", return_value=None), \
+                mock.patch("app.storage.latest_video_ref_any", return_value=None):
+            self.assertEqual(shop_channels._probe_remaining_by_cached_ref(s, t6, "309413730"),
+                             (199, "quota_api"))
+            self.assertEqual(shop_channels._probe_remaining_by_cached_ref(s, t1, "309413730"),
+                             (0, "quota_api"))
+        # 没有可用 ref 时回退额度接口，每次都用各自标签发请求
         self.assertEqual([c[1] for c in s.calls], ["Profile 6", "Profile 1"])
+
+    def test_entity_probe_consumes_once_and_returns_actual_199(self) -> None:
+        class _S:
+            def __init__(self):
+                self.calls = []
+
+            def fetch_json(self, url, **kw):
+                self.calls.append(url)
+                if shop_channels.QUOTA_API_PATH in url:
+                    # 额度接口字段含义不明（quota=10）不能当剩余额度，也不能抢先返回
+                    return {"data": {"quota": 10, "view_quota": 10}, "st": 0}
+                return {"remaining_cnt": 199, "status": 0}
+
+        s = _S()
+        with mock.patch("app.storage.latest_video_ref_by_shop", return_value="ref-1"), \
+                mock.patch("app.storage.latest_video_ref_any", return_value="ref-1"):
+            rem, src = shop_channels._probe_remaining_by_cached_ref(
+                s, _FakeTab("Profile 1", 0), "309413730")
+        self.assertEqual((rem, src), (199, "entity_ref"))
+        # 优先实际调用一次 entity_by_ref 消耗1次拿真实值，不调用含义不明的额度接口
+        self.assertEqual(len(s.calls), 1)
+        self.assertNotIn(shop_channels.QUOTA_API_PATH, s.calls[0])
 
     def test_numeric_string_supported(self) -> None:
         class _S:
@@ -107,14 +131,19 @@ class QuotaActualValueAndSourceTest(unittest.TestCase):
             shop_channels._probe_remaining_by_quota_api(
                 _S({"data": {"remaining_cnt": 9999}, "st": 0}), _FakeTab("x", 0)),
             (None, ""))
+        # view_quota/quota 含义不明（可能返回配置值 10），不能当剩余额度
         self.assertEqual(
             shop_channels._probe_remaining_by_quota_api(
-                _S({"data": {"view_quota": 77}, "st": 0}), _FakeTab("x", 0)),
-            (77, "quota_api"))
+                _S({"data": {"view_quota": 10}, "st": 0}), _FakeTab("x", 0)),
+            (None, ""))
         self.assertEqual(
             shop_channels._probe_remaining_by_quota_api(
-                _S({"data": {"quota": 188}, "st": 0}), _FakeTab("x", 0)),
-            (188, "quota_api"))
+                _S({"data": {"quota": 10}, "st": 0}), _FakeTab("x", 0)),
+            (None, ""))
+        self.assertEqual(
+            shop_channels._probe_remaining_by_quota_api(
+                _S({"data": {"remaining_cnt": 199}, "st": 0}), _FakeTab("x", 0)),
+            (199, "quota_api"))
         self.assertEqual(
             shop_channels._probe_remaining_by_quota_api(
                 _S({"data": {"total_cnt": 200, "used_cnt": 20}, "st": 0}), _FakeTab("x", 0)),
@@ -137,8 +166,9 @@ class QuotaActualValueAndSourceTest(unittest.TestCase):
             rem, src = shop_channels._probe_remaining_by_cached_ref(
                 s, _FakeTab("Profile 1", 0), "309413730")
         self.assertEqual((rem, src), (173, "entity_ref"))
-        # 额度接口失败后真实调用一次 entity_by_ref，返回实际值且只调用一次
-        self.assertEqual(len(s.calls), 2)
+        # 直接真实调用一次 entity_by_ref，返回实际值且只调用一次
+        self.assertEqual(len(s.calls), 1)
+        self.assertNotIn(shop_channels.QUOTA_API_PATH, s.calls[0])
 
     def test_source_labels_not_ledger_for_live_records(self) -> None:
         self.assertEqual(_quota_source("source=page trigger=scan profile=Profile 1"), "page")
