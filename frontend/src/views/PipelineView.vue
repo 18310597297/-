@@ -78,16 +78,6 @@ const runAccount = ref('')
 // 业务日期不能晚于今天（YYYY-MM-DD）
 const todayMax = ymd(new Date())
 // （补跑下载/补跑回传按钮对任意日期可用，不再限定只能选过去日期）
-// 每商品下载视频数量：0=不限（范围 0..100）；同一商品只下载一次，供多个子账号有单计划共用
-const perProduct = ref(0)
-const PER_PRODUCT_OPTIONS = [
-  { value: 0, label: '不限（0）' },
-  { value: 5, label: '5 个' },
-  { value: 10, label: '10 个' },
-  { value: 20, label: '20 个' },
-  { value: 50, label: '50 个' },
-  { value: 100, label: '100 个' },
-]
 function onRunDateChange() {
   if (!runDate.value) return
   if (runDate.value > todayMax) {
@@ -530,11 +520,100 @@ const resultRows = computed(() => {
   }
   return out
 })
-const totalPages = computed(() => Math.max(1, Math.ceil(resultRows.value.length / pageSize.value)))
+// 结果列表搜索/筛选：所有选项均从当前任务结果动态生成（上级千川账号、子账号、状态），不写死账号
+const resultFilter = reactive({
+  keyword: '',
+  org: '',
+  sub: '',
+  upload: '',
+  download: '',
+})
+const filterOrgs = computed(() => {
+  const s = new Set()
+  for (const r of resultRows.value) {
+    const v = String(rowParentAccountLabel(r) || '').trim()
+    if (v) s.add(v)
+  }
+  return Array.from(s).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+})
+const filterSubaccounts = computed(() => {
+  const m = new Map()
+  for (const r of resultRows.value) {
+    const a = r.account
+    if (!a) continue
+    const id = String(a.advertiser_id || a.advertiser_name || a.account || '').trim()
+    if (!id) continue
+    if (!m.has(id)) m.set(id, String(a.advertiser_name || a.account || a.advertiser_id || id))
+  }
+  return Array.from(m.entries())
+    .map(([value, label]) => ({ value, label }))
+    .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+})
+const filterUploadStatuses = computed(() => {
+  const s = new Set()
+  for (const r of resultRows.value) {
+    const lab = String(r.upload?.final?.label || flowLabel(r.upload?.status) || '').trim()
+    if (lab) s.add(lab)
+  }
+  return Array.from(s).sort((a, b) => a.localeCompare(b, 'zh-CN'))
+})
+const filterDownloadStatuses = computed(() => {
+  const m = new Map()
+  for (const r of resultRows.value) {
+    const st = String(r.download?.status || '').trim()
+    if (!st) continue
+    if (!m.has(st)) m.set(st, flowLabel(st))
+  }
+  return Array.from(m.entries()).map(([value, label]) => ({ value, label }))
+})
+const resultFilterActive = computed(() => Boolean(
+  resultFilter.keyword.trim() || resultFilter.org || resultFilter.sub
+  || resultFilter.upload || resultFilter.download,
+))
+function resetResultFilters() {
+  resultFilter.keyword = ''
+  resultFilter.org = ''
+  resultFilter.sub = ''
+  resultFilter.upload = ''
+  resultFilter.download = ''
+}
+const filteredRows = computed(() => {
+  const kw = resultFilter.keyword.trim().toLowerCase()
+  return resultRows.value.filter((row) => {
+    if (resultFilter.org && rowParentAccountLabel(row) !== resultFilter.org) return false
+    if (resultFilter.sub) {
+      const a = row.account || {}
+      const id = String(a.advertiser_id || a.advertiser_name || a.account || '').trim()
+      if (id !== resultFilter.sub) return false
+    }
+    if (resultFilter.upload) {
+      const lab = String(row.upload?.final?.label || flowLabel(row.upload?.status) || '').trim()
+      if (lab !== resultFilter.upload) return false
+    }
+    if (resultFilter.download) {
+      if (String(row.download?.status || '').trim() !== resultFilter.download) return false
+    }
+    if (kw) {
+      const hay = [
+        row.product_name, row.product_id,
+        row.account?.advertiser_name, row.account?.advertiser_id, row.account?.account,
+        rowParentAccountLabel(row), rowParentAccountTitle(row),
+        row.main_account, row.upload?.final?.label, row.upload?.message,
+      ].filter(Boolean).join(' ').toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+})
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredRows.value.length / pageSize.value)))
 const pagedRows = computed(() => {
   const start = (page.value - 1) * pageSize.value
-  return resultRows.value.slice(start, start + pageSize.value)
+  return filteredRows.value.slice(start, start + pageSize.value)
 })
+watch(
+  () => [resultFilter.keyword, resultFilter.org, resultFilter.sub, resultFilter.upload, resultFilter.download],
+  () => { page.value = 1 },
+)
 watch(totalPages, (n) => {
   if (page.value > n) page.value = n
 })
@@ -1145,7 +1224,6 @@ async function runPipeline(mode = 'normal') {
       await jpost(`/api/tasks/${pipeline.taskId}/download-shards`, {
         date_from: runDate.value,
         date_to: runDate.value,
-        per_product: Number(perProduct.value) || 0,
         product_ids: null,
         download_dir: null,
       })
@@ -1533,12 +1611,6 @@ onBeforeUnmount(() => {
             <label>业务日期</label>
             <input v-model="runDate" type="date" :max="todayMax" :disabled="pipeline.running" @change="onRunDateChange" />
           </div>
-          <div class="field" style="min-width: 150px">
-            <label title="每个商品最多下载的视频数量；同一商品只下载一次，多子账号有单计划共用">每商品下载数量</label>
-            <select v-model.number="perProduct" :disabled="pipeline.running">
-              <option v-for="o in PER_PRODUCT_OPTIONS" :key="'pp-' + o.value" :value="o.value">{{ o.label }}</option>
-            </select>
-          </div>
           <div class="field grow" style="min-width: 240px">
             <label>巨量主账号（名下子账号全部处理）</label>
             <select v-model="runAccount" :disabled="!mainAccounts.length || pipeline.running">
@@ -1670,7 +1742,49 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="flows.length" class="result-list">
-            <div class="result-row result-head">
+            <div class="result-filters">
+              <div class="field grow">
+                <label>搜索</label>
+                <input
+                  v-model.trim="resultFilter.keyword"
+                  type="search"
+                  placeholder="商品名称/ID、子账号、上级千川账号"
+                />
+              </div>
+              <div class="field">
+                <label>上级千川账号</label>
+                <select v-model="resultFilter.org">
+                  <option value="">全部上级千川账号</option>
+                  <option v-for="o in filterOrgs" :key="'fo-' + o" :value="o">{{ o }}</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>子账号</label>
+                <select v-model="resultFilter.sub">
+                  <option value="">全部子账号</option>
+                  <option v-for="o in filterSubaccounts" :key="'fs-' + o.value" :value="o.value">{{ o.label }}</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>回传状态</label>
+                <select v-model="resultFilter.upload">
+                  <option value="">全部回传状态</option>
+                  <option v-for="o in filterUploadStatuses" :key="'fu-' + o" :value="o">{{ o }}</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>下载状态</label>
+                <select v-model="resultFilter.download">
+                  <option value="">全部下载状态</option>
+                  <option v-for="o in filterDownloadStatuses" :key="'fd-' + o.value" :value="o.value">{{ o.label }}</option>
+                </select>
+              </div>
+              <div class="field" style="flex: 0 0 auto">
+                <label>&nbsp;</label>
+                <button class="btn sm" :disabled="!resultFilterActive" @click="resetResultFilters">重置</button>
+              </div>
+            </div>
+            <div v-if="filteredRows.length" class="result-row result-head">
               <div class="col-shop">主账号 / 子账号</div>
               <div class="col-product">商品</div>
               <div class="col-fetch">取数（订单 / 消耗 / 成交）</div>
@@ -1775,9 +1889,13 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
+            <div v-if="!filteredRows.length" class="filter-empty">
+              <span class="small muted">没有符合筛选条件的行</span>
+              <button class="btn sm" @click="resetResultFilters">重置筛选</button>
+            </div>
             <!-- 分页 -->
             <div class="pager">
-              <div class="small muted">共 {{ resultRows.length }} 行（主账号 × 子账号 × 商品，共 {{ flows.length }} 个商品） · 视频去重 {{ stat.downloaded }} 个 · 第 {{ page }} / {{ totalPages }} 页</div>
+              <div class="small muted">共 {{ filteredRows.length }} 行{{ resultFilterActive ? `（筛选中，全部 ${resultRows.length} 行）` : '' }}（主账号 × 子账号 × 商品，共 {{ flows.length }} 个商品） · 视频去重 {{ stat.downloaded }} 个 · 第 {{ page }} / {{ totalPages }} 页</div>
               <div class="row tight">
                 <select v-model.number="pageSize" class="pager-size" title="每页条数">
                   <option :value="10">10 条/页</option>
@@ -1995,6 +2113,24 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   overflow: hidden;
   background: var(--bg-soft);
+}
+.result-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+  padding: 12px 22px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.result-filters .field { min-width: 150px; }
+.result-filters .field.grow { flex: 1 1 220px; min-width: 220px; }
+.filter-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 22px;
 }
 .result-row {
   display: flex;
