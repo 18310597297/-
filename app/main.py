@@ -611,6 +611,21 @@ def _roster_path() -> Path:
     return (config.DATA_DIR / "account_roster.json").resolve()
 
 
+def _roster_account_for_date(biz_date: str) -> str:
+    """从取数落盘的 account_roster.json 回填同一业务日期任务的主账号（旧任务未落库时兜底）。"""
+    if not biz_date:
+        return ""
+    raw = load_account_roster()
+    if not isinstance(raw, dict):
+        return ""
+    try:
+        if str(raw.get("date") or "") != str(biz_date):
+            return ""
+        return str(raw.get("account") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def load_account_roster() -> Optional[dict]:
     p = _roster_path()
     if not p.exists():
@@ -2535,9 +2550,19 @@ def _build_product_flows(task_id: str) -> dict:
     videos = storage.list_videos(task_id)
     materials = storage.list_materials(task_id)
     job = _get_job(task_id) or {}
-    # 主账号：优先任务落库值，其次取数任务 job 里记录的账号（旧任务兜底）
+    # 主账号：优先任务落库值，其次取数任务 job，再其次同日期取数落盘的 account_roster（旧任务兜底）
     task_row = storage.get_task(task_id) or {}
-    main_account = str(task_row.get("account") or job.get("account") or "")
+    main_account = str(
+        task_row.get("account")
+        or job.get("account")
+        or _roster_account_for_date(str(task_row.get("date") or ""))
+        or ""
+    )
+    if main_account and not str(task_row.get("account") or "").strip():
+        try:
+            storage.update_task(task_id, account=main_account)
+        except Exception:  # noqa: BLE001
+            pass
     up_job = job.get("upload") or {}
     up_results = list(up_job.get("results") or [])
 
@@ -2556,6 +2581,14 @@ def _build_product_flows(task_id: str) -> dict:
     ignored_ad_map: Dict[Tuple[str, str, str], Set[str]] = {}
     # 按 (商品, 子账号) 汇总回传目标（计划×视频）最终状态，供前台展示「已传 X / 应传 N」与最终结论
     tgt_stat: Dict[Tuple[str, str], dict] = {}
+    # 记录每个 (商品, 子账号) 已有目标覆盖到的视频ID，用来发现“视频已下载但没有生成任何回传目标”的缺失
+    tgt_vids_by_adv: Dict[Tuple[str, str], Set[str]] = {}
+    pid_video_ids: Dict[str, Set[str]] = {}
+    for _v in videos:
+        _vp = str(_v.get("product_id") or "")
+        _vv = str(_v.get("video_id") or "")
+        if _vp and _vv:
+            pid_video_ids.setdefault(_vp, set()).add(_vv)
     for _t in upload_targets:
         _tp0 = str(_t.get("product_id") or "")
         _tv0 = str(_t.get("video_id") or "")
@@ -2584,6 +2617,8 @@ def _build_product_flows(task_id: str) -> dict:
                 _ts["failed"] += 1
             else:
                 _ts["pending"] += 1
+            if _tv:
+                tgt_vids_by_adv.setdefault((_tp, _ta), set()).add(_tv)
 
     def _resolve_issue_meta(pid: str, adv: str, ad_id: str, vid: str, status: str,
                             message: str, file_exists: bool = True) -> dict:
@@ -2941,12 +2976,17 @@ def _build_product_flows(task_id: str) -> dict:
                     acc["failed_video_count"] += 1
 
         video_items = item.pop("_video_items", [])
-        # 账号汇总（附带该子账号在本商品下的目标级回传统计）
+        # 账号汇总（附带该子账号在本商品下的目标级回传统计与缺失目标视频数）
         accounts = []
         for adv, acc in item["_accounts"].items():
-            acc["upload_targets"] = dict(tgt_stat.get((pid, str(adv or "")), {
+            _adv_key = str(adv or "")
+            _ts_acc = dict(tgt_stat.get((pid, _adv_key), {
                 "total": 0, "uploaded": 0, "skipped": 0, "failed": 0, "pending": 0,
             }))
+            _all_vids = pid_video_ids.get(pid, set())
+            _covered_vids = tgt_vids_by_adv.get((pid, _adv_key), set())
+            _ts_acc["missing_videos"] = max(0, len(_all_vids - _covered_vids)) if _all_vids else 0
+            acc["upload_targets"] = _ts_acc
             accounts.append(acc)
         accounts.sort(key=lambda x: (-int(x.get("orders") or 0), -int(x.get("video_count") or 0),
                                       str(x.get("advertiser_id") or "")))
@@ -3203,6 +3243,14 @@ def api_task(task_id: str):
     t = storage.get_task(task_id)
     if not t:
         raise HTTPException(404, "task not found")
+    if not str(t.get("account") or "").strip():
+        _acc_fb = _roster_account_for_date(str(t.get("date") or ""))
+        if _acc_fb:
+            t["account"] = _acc_fb
+            try:
+                storage.update_task(task_id, account=_acc_fb)
+            except Exception:  # noqa: BLE001
+                pass
     try:
         _recover_local_videos(task_id)
     except Exception as e:  # noqa: BLE001

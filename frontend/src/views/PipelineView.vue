@@ -320,13 +320,17 @@ function finalUploadState(u) {
   const sk = Number(u?.skipped) || 0
   const bad = (Number(u?.failed) || 0) + (Number(u?.rejected_spec) || 0)
   const pend = (Number(u?.pending) || 0) + (Number(u?.planned) || 0)
+  const missing = Number(u?.missing_videos) || 0
   const total = Number(u?.target_total || 0) || Number(u?.video_total) || 0
-  if (!total) return { code: 'empty', label: '未开始', cls: 'muted' }
+  if (!total && !missing) return { code: 'empty', label: '未开始', cls: 'muted' }
   if (bad > 0) {
     return { code: 'failed', label: up + sk > 0 ? '部分完成，有失败' : '上传未完成', cls: 'danger' }
   }
   if (pend > 0) {
     return { code: 'pending', label: up + sk > 0 ? '部分完成，仍有待传' : '待回传', cls: 'warn' }
+  }
+  if (missing > 0) {
+    return { code: 'incomplete', label: `目标不完整（缺 ${missing} 个视频）`, cls: 'danger' }
   }
   if (sk > 0 && up === 0) return { code: 'skipped', label: '全部跳过（未上传）', cls: 'info' }
   if (sk > 0) return { code: 'partial_skipped', label: '上传完成（部分跳过）', cls: 'info' }
@@ -383,6 +387,7 @@ function accountRowUpload(f, a, videos) {
   const summary = {
     status, video_total: n, target_total: targetTotal, uploaded, skipped,
     rejected_spec: rejected, failed, planned, pending,
+    missing_videos: ts ? Number(ts.missing_videos) || 0 : 0,
     materials_count: f.upload?.materials_count || 0,
     issues, issues_count: issues.length,
     issues_self_heal_count: issues.filter((it) => !it.issue_frozen).length,
@@ -395,8 +400,12 @@ function accountRowUpload(f, a, videos) {
 const resultRows = computed(() => {
   const out = []
   for (const f of flows.value || []) {
-    const accts = (f.accounts || []).filter(
+    const allAccts = (f.accounts || []).filter(
       (a) => a && (a.advertiser_id || a.advertiser_name || a.account))
+    // 只展示有单子账号行：0 单账号只是同商品计划挂靠账号，不参与回传；
+    // 若该商品没有任何有单账号（纯下载/历史数据），回退展示全部账号避免丢行。
+    const positiveAccts = allAccts.filter((a) => Number(a.orders) > 0)
+    const accts = positiveAccts.length ? positiveAccts : allAccts
     if (!accts.length) {
       const vids = accountRowVideos(f, '')
       out.push({
@@ -1564,6 +1573,9 @@ onBeforeUnmount(() => {
                   · 待传 {{ (row.upload?.pending || 0) + (row.upload?.planned || 0) }}
                 </div>
                 <div class="cell-sub faint">该子账号共 {{ row.videos.length }} 个视频（同商品多子账号复用同一组视频）</div>
+                <div v-if="row.upload?.missing_videos > 0" class="cell-sub" style="color: var(--red)">
+                  有 {{ row.upload.missing_videos }} 个视频未生成回传目标，请点「一键补跑」或「补跑回传」补齐
+                </div>
                 <div v-if="authExpiredSkipped(row).length" class="cell-sub" style="color: var(--accent)">
                   已跳过 {{ authExpiredSkipped(row).length }} 条：全域投放授权已失效，相关全域投放不可用（已自动关闭弹窗，按正常结束，不计失败）
                 </div>
