@@ -2492,6 +2492,13 @@ def _build_product_flows(task_id: str) -> dict:
             if not upload_msg:
                 upload_msg = next((str(x.get("message") or "") for x in (ms + rs) if x.get("message")), "")
             upload_msg = str(upload_msg or "")
+            file_exists = bool(fp and os.path.exists(fp))
+            if not file_exists and ustate not in ("uploaded", "verified", "skipped_already_present"):
+                old_msg = upload_msg
+                upload_msg = (f"本地视频文件不存在，需点击「补跑下载」重新下载："
+                              f"{os.path.basename(fp) or vid}")
+                if old_msg:
+                    upload_msg += f"（原状态说明：{old_msg}）"
             rec_id = int(v.get("id") or 0)
             video_item = {
                 "id": rec_id,
@@ -2508,7 +2515,7 @@ def _build_product_flows(task_id: str) -> dict:
                 "advertiser_ids": (owner_advs if shared else ([adv] if adv else [])),
                 "advertiser_name": str(v.get("advertiser_name") or
                                        (item["_accounts"].get(adv) or {}).get("advertiser_name") or ""),
-                "file_exists": bool(fp and os.path.exists(fp)),
+                "file_exists": file_exists,
                 "preview_url": f"/api/tasks/{task_id}/videos/record/{rec_id}/file",
                 # 已进入 videos 表即下载成功；后续下载自动跳过（成功数据不重复处理）
                 "download_status": "downloaded",
@@ -6296,7 +6303,12 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         for p in plist:
             ad_id = str(p.get("ad_id") or "")
             for v in vids:
-                if not storage.material_exists_for_plan(ad_id, _video_local_id(v)):
+                local_id = _video_local_id(v)
+                if not storage.material_exists_for_plan(ad_id, local_id):
+                    return True
+                # 其它任务已上传过（跨任务去重）但本任务还没有成功素材记录时，
+                # 仍需处理一次以写入本任务的 skipped_already_present，避免前端一直显示待回传。
+                if not storage.material_exists_for_plan_in_task(task_id, ad_id, local_id):
                     return True
         return False
 
@@ -6308,7 +6320,8 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         for p in plist:
             ad_id = str(p.get("ad_id") or "")
             for v in vids:
-                if storage.material_exists_for_plan(ad_id, _video_local_id(v)):
+                local_id = _video_local_id(v)
+                if storage.material_exists_for_plan_in_task(task_id, ad_id, local_id):
                     n += 1
         return n
 
@@ -6316,10 +6329,18 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         return sum(int(p.get("orders") or 0) for p in _plans_for_key(key))
 
     # 按订单量优先排序（同订单按广告户/商品稳定排序），保证有限批次先传高价值商品
-    keys_all = sorted((k for k in videos_by_key if k[1] in all_pids),
+    # 不再要求商品必须在本次取数 products 里：任务内已下载视频的商品都应回传，
+    # 否则前端按视频统计会一直显示待回传而后端已无待处理项（remaining_keys=0）。
+    keys_all = sorted(videos_by_key.keys(),
                       key=lambda k: (-_key_orders(k), k[0], k[1]))
     if not keys_all:
         raise HTTPException(400, "该任务没有可上传的视频文件，请先完成视频下载")
+    _LOG.info(
+        "[手动回传范围] task=%s fetch_pids=%d video_keys=%d video_rows=%d "
+        "missing_file_videos=%d ambiguous=%d",
+        task_id, len(all_pids), len(keys_all), len(storage.list_videos(task_id)),
+        missing_file_videos, len(ambiguous),
+    )
 
     # 真实回传时跳过「全部视频都已存在」的组合，便于前端自动分批推进下一批
     pending_keys = list(keys_all) if body.dry_run else [k for k in keys_all if _key_pending(k)]

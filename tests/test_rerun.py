@@ -67,10 +67,15 @@ class RerunStorageTest(unittest.TestCase):
 
     def test_prepare_downloads_resets_incomplete_only(self) -> None:
         self._task("t1")
+        v1 = os.path.join(_TMP_DIR, "v1.mp4")
+        v5 = os.path.join(_TMP_DIR, "v5.mp4")
+        v7 = os.path.join(_TMP_DIR, "v7.mp4")
+        for p in (v1, v5, v7):
+            Path(p).write_bytes(b"x")
         storage.replace_videos("t1", [
-            {"product_id": "P1", "video_id": "v1", "file": "/tmp/v1.mp4"},
-            {"product_id": "P5", "video_id": "v5", "file": "/tmp/v5.mp4"},
-            {"product_id": "P7", "video_id": "v7", "file": "/tmp/v7.mp4"},
+            {"product_id": "P1", "video_id": "v1", "file": v1},
+            {"product_id": "P5", "video_id": "v5", "file": v5},
+            {"product_id": "P7", "video_id": "v7", "file": v7},
         ])
         storage.upsert_download("t1", "P1", status="done", download_status="complete")
         storage.upsert_download("t1", "P2", status="done", download_status="quota_limited")
@@ -91,6 +96,40 @@ class RerunStorageTest(unittest.TestCase):
             self.assertEqual(d["download_status"], "", pid)
         # 已下载视频记录保留（重新下载按已有数量补差）
         self.assertEqual(len(storage.list_videos("t1")), 3)
+
+    def test_prepare_downloads_clears_missing_files_and_resets(self) -> None:
+        self._task("t1")
+        ok_file = os.path.join(_TMP_DIR, "exists.mp4")
+        Path(ok_file).write_bytes(b"x")
+        storage.replace_videos("t1", [
+            {"product_id": "P1", "video_id": "v1", "file": ok_file},
+            {"product_id": "P2", "video_id": "v2", "file": os.path.join(_TMP_DIR, "missing.mp4")},
+        ])
+        storage.upsert_download("t1", "P1", status="done", download_status="complete")
+        storage.upsert_download("t1", "P2", status="done", download_status="complete")
+        reset = storage.prepare_downloads_for_rerun("t1")
+        self.assertEqual(reset, 1)
+        self.assertEqual(storage.get_download("t1", "P1")["download_status"], "complete")
+        self.assertEqual(storage.get_download("t1", "P2")["status"], "pending")
+        self.assertEqual(storage.get_download("t1", "P2")["download_status"], "")
+        vids = storage.list_videos("t1")
+        self.assertEqual([v["video_id"] for v in vids], ["v1"])
+
+    def test_task_material_dedup_requires_current_task_record(self) -> None:
+        # 跨任务已有成功素材，但当前任务还没有记录时，应视为当前任务待处理一次
+        storage.record_uploaded_material(
+            "other_task", "P1", "/tmp/v1.mp4", name="v1.mp4", video_id="v1",
+            advertiser_id="A1", status="uploaded", ad_id="AD1",
+            target_kind="plan_creative", message="ok",
+        )
+        self.assertTrue(storage.material_exists_for_plan("AD1", "v1"))
+        self.assertFalse(storage.material_exists_for_plan_in_task("t1", "AD1", "v1"))
+        storage.record_uploaded_material(
+            "t1", "P1", "/tmp/v1.mp4", name="v1.mp4", video_id="v1",
+            advertiser_id="A1", status="skipped_already_present", ad_id="AD1",
+            target_kind="plan_creative", message="同计划已存在",
+        )
+        self.assertTrue(storage.material_exists_for_plan_in_task("t1", "AD1", "v1"))
 
     def test_clear_same_date_blocking_downloads_keeps_complete(self) -> None:
         self._task("t1", "2026-12-24")

@@ -414,10 +414,30 @@ def prepare_downloads_for_rerun(task_id: str) -> int:
     """补跑前重置未完成下载状态，让隔日刷新后的额度重新搜索/下载缺失视频。
 
     - 已下载到视频且状态为 complete / 旧版 done 的保留不动；
+    - 本地文件已丢失的 videos 记录先清理，对应商品视为未完成下载重新补下；
     - 其余（no_data/quota_limited/partial/failed/无视频的 complete 等）重置为 pending，
       清空 download_status，允许重新查询短视频榜并补齐视频；
-    - 已下载的视频记录（videos 表/本地文件）不删除，下载时按已有数量补差。
+    - 已下载且本地文件存在的视频记录不删除，下载时按已有数量补差。
     """
+    missing_pids: set = set()
+    try:
+        with conn() as c:
+            rows = c.execute(
+                "SELECT id, product_id, file_path FROM videos WHERE task_id=?",
+                (str(task_id),),
+            ).fetchall()
+            miss = []
+            for r in rows:
+                fp = str(r["file_path"] or "")
+                if not fp or not os.path.exists(fp):
+                    miss.append(int(r["id"]))
+                    pid = str(r["product_id"] or "")
+                    if pid:
+                        missing_pids.add(pid)
+            if miss:
+                c.executemany("DELETE FROM videos WHERE id=?", [(i,) for i in miss])
+    except Exception:  # noqa: BLE001
+        missing_pids = set()
     try:
         counts = count_videos_by_product(task_id)
     except Exception:  # noqa: BLE001
@@ -430,12 +450,15 @@ def prepare_downloads_for_rerun(task_id: str) -> int:
         cnt = int(counts.get(pid, 0) or 0)
         dls = str(d.get("download_status") or "")
         st = str(d.get("status") or "")
-        if cnt > 0 and (dls == "complete" or (not dls and st == "done")):
+        if pid not in missing_pids and cnt > 0 and (dls == "complete" or (not dls and st == "done")):
             continue
+        msg = ("补跑重置：本地视频文件缺失，等待重新下载缺失视频"
+               if pid in missing_pids
+               else "补跑重置：额度已刷新，等待重新搜索/下载缺失视频")
         upsert_download(
             task_id, pid,
             status="pending", download_status="",
-            message="补跑重置：额度已刷新，等待重新搜索/下载缺失视频",
+            message=msg,
         )
         reset += 1
     return reset
@@ -1147,6 +1170,19 @@ def material_exists_for_plan(ad_id: str, video_id: str) -> bool:
             "SELECT 1 FROM materials WHERE ad_id=? AND video_id=? "
             "AND status IN ('uploaded','verified','skipped_already_present') LIMIT 1",
             (str(ad_id), str(video_id)),
+        ).fetchone()
+        return row is not None
+
+
+def material_exists_for_plan_in_task(task_id: str, ad_id: str, video_id: str) -> bool:
+    """当前任务内是否已有该计划+视频的成功素材记录（用于任务回传进度/前端展示）。"""
+    if not task_id or not ad_id or not video_id:
+        return False
+    with conn() as c:
+        row = c.execute(
+            "SELECT 1 FROM materials WHERE task_id=? AND ad_id=? AND video_id=? "
+            "AND status IN ('uploaded','verified','skipped_already_present') LIMIT 1",
+            (str(task_id), str(ad_id), str(video_id)),
         ).fetchone()
         return row is not None
 
