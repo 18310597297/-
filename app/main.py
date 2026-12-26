@@ -2535,6 +2535,9 @@ def _build_product_flows(task_id: str) -> dict:
     videos = storage.list_videos(task_id)
     materials = storage.list_materials(task_id)
     job = _get_job(task_id) or {}
+    # 主账号：优先任务落库值，其次取数任务 job 里记录的账号（旧任务兜底）
+    task_row = storage.get_task(task_id) or {}
+    main_account = str(task_row.get("account") or job.get("account") or "")
     up_job = job.get("upload") or {}
     up_results = list(up_job.get("results") or [])
 
@@ -2551,6 +2554,8 @@ def _build_product_flows(task_id: str) -> dict:
     tgt_by_pid_adv_vid: Dict[Tuple[str, str, str], list] = {}
     # 已忽略/归档的计划目标：不计入异常分类，并从该视频的目标计划集合里剔除（不再显示待回传）
     ignored_ad_map: Dict[Tuple[str, str, str], Set[str]] = {}
+    # 按 (商品, 子账号) 汇总回传目标（计划×视频）最终状态，供前台展示「已传 X / 应传 N」与最终结论
+    tgt_stat: Dict[Tuple[str, str], dict] = {}
     for _t in upload_targets:
         _tp0 = str(_t.get("product_id") or "")
         _tv0 = str(_t.get("video_id") or "")
@@ -2565,6 +2570,20 @@ def _build_product_flows(task_id: str) -> dict:
         _ta = str(_t.get("advertiser_id") or "")
         tgt_by_pid_vid.setdefault((_tp, _tv), []).append(_t)
         tgt_by_pid_adv_vid.setdefault((_tp, _ta, _tv), []).append(_t)
+        if _tp and _ta:
+            _st_t = str(_t.get("status") or "")
+            _ts = tgt_stat.setdefault((_tp, _ta), {
+                "total": 0, "uploaded": 0, "skipped": 0, "failed": 0, "pending": 0,
+            })
+            _ts["total"] += 1
+            if _st_t in ("uploaded", "verified"):
+                _ts["uploaded"] += 1
+            elif _st_t in ("skipped_already_present", "skipped"):
+                _ts["skipped"] += 1
+            elif _st_t in ("failed", "rejected_spec", "no_plan"):
+                _ts["failed"] += 1
+            else:
+                _ts["pending"] += 1
 
     def _resolve_issue_meta(pid: str, adv: str, ad_id: str, vid: str, status: str,
                             message: str, file_exists: bool = True) -> dict:
@@ -2922,9 +2941,12 @@ def _build_product_flows(task_id: str) -> dict:
                     acc["failed_video_count"] += 1
 
         video_items = item.pop("_video_items", [])
-        # 账号汇总
+        # 账号汇总（附带该子账号在本商品下的目标级回传统计）
         accounts = []
         for adv, acc in item["_accounts"].items():
+            acc["upload_targets"] = dict(tgt_stat.get((pid, str(adv or "")), {
+                "total": 0, "uploaded": 0, "skipped": 0, "failed": 0, "pending": 0,
+            }))
             accounts.append(acc)
         accounts.sort(key=lambda x: (-int(x.get("orders") or 0), -int(x.get("video_count") or 0),
                                       str(x.get("advertiser_id") or "")))
@@ -3109,6 +3131,7 @@ def _build_product_flows(task_id: str) -> dict:
         out_item = {
             "product_id": pid,
             "product_name": product_name or pid,
+            "main_account": main_account,
             "from_fetch": item["from_fetch"],
             "accounts": accounts,
             "fetch": {
@@ -3168,6 +3191,7 @@ def _build_product_flows(task_id: str) -> dict:
                                                  str(x["product_id"])))
     return {
         "task_id": task_id,
+        "main_account": main_account,
         "product_count": len(out),
         "video_count": len(videos),
         "products": out,
@@ -3371,6 +3395,7 @@ def api_task_switches(task_id: str):
 def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> None:
     try:
         _set_job(task_id, stage="fetch", running=True, biz_date=biz_date,
+                 account=account or "",
                  message=f"千川取数中…（业务日期 {biz_date}，先枚举主体/账户）")
         try:
             storage.update_task(task_id, message=f"千川取数中…（业务日期 {biz_date}，先枚举主体/账户）")
@@ -3663,6 +3688,7 @@ def _run_fetch(task_id: str, biz_date: str, account: Optional[str] = None) -> No
                             total=uniq, done=0,
                             message=f"取数完成（业务日期 {biz_date}）：{uniq} 个去重商品{coverage}{acc_note}")
         _set_job(task_id, stage="fetch_done", running=False, biz_date=biz_date,
+                 account=account or "",
                  message=f"取数完成（业务日期 {biz_date}）：{uniq} 个去重商品，共 {len(details)} 条计划{coverage}{acc_note}",
                  out_json=out_json,
                  org_accounts=org_accounts,
@@ -3742,10 +3768,16 @@ def api_create_task(body: CreateTaskBody):
                 "reset_downloads": _dl_reset, "reset_uploads": _up_reset}
     existing = storage.find_task_by_date(biz_date, body.account or "")
     if existing:
+        # 旧任务可能没有记录主账号：复用/补跑时把当前选中的主账号补写进去供前端展示
+        if body.account and not str(existing.get("account") or "").strip():
+            try:
+                storage.update_task(existing["id"], account=body.account)
+            except Exception:  # noqa: BLE001
+                pass
         return {"task_id": existing["id"], "date": biz_date,
                 "account": body.account, "reused": True}
     task_id = new_task_id()
-    storage.create_task(task_id, biz_date)
+    storage.create_task(task_id, biz_date, body.account or "")
     _start_background(task_id, f"fetch-{task_id[:8]}", _run_fetch, task_id, biz_date, body.account)
     return {"task_id": task_id, "date": biz_date, "account": body.account, "reused": False}
 

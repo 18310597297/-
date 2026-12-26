@@ -258,6 +258,7 @@ _DOWNLOAD_EXTRA_COLS = {
 # tasks 表后加的列（老库自动迁移）
 _TASK_EXTRA_COLS = {
     "download_dir": "TEXT DEFAULT ''",     # 自定义下载根目录（实际文件在 <根>/<task_id>/）
+    "account": "TEXT DEFAULT ''",          # 本任务取数使用的巨量主账号（Chrome profile）
 }
 
 # videos 表后加的列（老库自动迁移；账号归属）
@@ -337,13 +338,13 @@ def init_db() -> None:
 
 
 # ---------- tasks ----------
-def create_task(task_id: str, date: str) -> None:
+def create_task(task_id: str, date: str, account: str = "") -> None:
     with conn() as c:
         now = _now()
         c.execute(
-            "INSERT OR REPLACE INTO tasks(id,date,status,stage,total,done,failed,created_at,updated_at,message) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (task_id, date, "running", "fetch", 0, 0, 0, now, now, ""),
+            "INSERT OR REPLACE INTO tasks(id,date,status,stage,total,done,failed,created_at,updated_at,message,account) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, date, "running", "fetch", 0, 0, 0, now, now, "", str(account or "")),
         )
 
 

@@ -166,6 +166,63 @@ class BuildTargetsTest(UploadTargetsTestBase):
 
 
 class UpsertAndStorageTest(UploadTargetsTestBase):
+    def test_task_account_and_flow_target_stats(self) -> None:
+        """任务记录主账号；商品流程返回主账号 + 各子账号目标级最终状态（已传/跳过/失败/待传）。"""
+        tid = "t_flow"
+        storage.create_task(tid, "2026-12-24", "mainA")
+        self.assertEqual(storage.get_task(tid)["account"], "mainA")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "product_name": "商品1", "advertiser_id": "A1",
+             "advertiser_name": "子账号1", "orders": 5},
+            {"product_id": "P1", "product_name": "商品1", "advertiser_id": "A2",
+             "advertiser_name": "子账号2", "orders": 3},
+        ])
+        storage.replace_plans(tid, [
+            {"advertiser_id": "A1", "advertiser_name": "子账号1", "ad_id": "ad1",
+             "product_id": "P1", "orders": 4},
+            {"advertiser_id": "A2", "advertiser_name": "子账号2", "ad_id": "ad3",
+             "product_id": "P1", "orders": 2},
+        ])
+        fp1 = os.path.join(_TMP_DIR, "f_v1.mp4")
+        fp2 = os.path.join(_TMP_DIR, "f_v2.mp4")
+        Path(fp1).write_bytes(b"\x00" * 128)
+        Path(fp2).write_bytes(b"\x00" * 128)
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v1", "file": fp1},
+            {"product_id": "P1", "video_id": "v2", "file": fp2},
+        ])
+        storage.upsert_download(tid, "P1", status="done", download_status="complete",
+                                video_count=2, downloaded_videos=2, target_videos=2)
+        build_product_upload_targets(tid, "P1", [
+            {"video_id": "v1", "file_path": fp1},
+            {"video_id": "v2", "file_path": fp2},
+        ])
+        changed = []
+        for r in storage.list_upload_targets(tid, "P1"):
+            rr = dict(r)
+            if r["advertiser_id"] == "A1" and r["video_id"] == "v1":
+                rr["status"] = "uploaded"
+            elif r["advertiser_id"] == "A1" and r["video_id"] == "v2":
+                rr["status"] = "skipped_already_present"
+            elif r["advertiser_id"] == "A2" and r["video_id"] == "v1":
+                rr["status"] = "uploaded"
+            # A2/v2 保持 pending
+            changed.append(rr)
+        storage.upsert_upload_targets(changed)
+
+        from app import main as main_mod
+        flows = main_mod._build_product_flows(tid)
+        self.assertEqual(flows["main_account"], "mainA")
+        prod = flows["products"][0]
+        self.assertEqual(prod["main_account"], "mainA")
+        accounts = {a["advertiser_id"]: a for a in prod["accounts"]}
+        t1 = accounts["A1"]["upload_targets"]
+        self.assertEqual((t1["total"], t1["uploaded"], t1["skipped"], t1["failed"], t1["pending"]),
+                         (2, 1, 1, 0, 0))
+        t2 = accounts["A2"]["upload_targets"]
+        self.assertEqual((t2["total"], t2["uploaded"], t2["skipped"], t2["failed"], t2["pending"]),
+                         (2, 1, 0, 0, 1))
+
     def _row(self, **kw) -> dict:
         base = {
             "task_id": "t1", "product_id": "P1", "advertiser_id": "A1",
