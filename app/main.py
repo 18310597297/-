@@ -2789,6 +2789,7 @@ def _build_product_flows(task_id: str) -> dict:
             ms_all: list = []
             rs_all: list = []
             owner_state_map: Dict[str, str] = {}
+            owner_msg_map: Dict[str, str] = {}
             target_ad_ids: Set[str] = set()
             for oa in (target_advs or [""]):
                 ms_o = (list(mat_by_key.get((oa, pid, vid), []))
@@ -2808,7 +2809,21 @@ def _build_product_flows(task_id: str) -> dict:
                     owner_state_map[oa] = "ignored"
                     continue
                 target_ad_ids.update(eff_ads)
-                owner_state_map[oa] = _upload_state_for_video(ms_o, rs_o, eff_ads)
+                _st_oa = _upload_state_for_video(ms_o, rs_o, eff_ads)
+                owner_state_map[oa] = _st_oa
+                _eff_set = set(eff_ads or [])
+                _msg_oa = next((str(x.get("message") or "") for x in (ms_o + rs_o)
+                                if str(x.get("status") or "") == _st_oa
+                                and str(x.get("ad_id") or "") in (_eff_set or {""})
+                                and x.get("message")), "")
+                if not _msg_oa:
+                    _msg_oa = next((str(x.get("message") or "") for x in (ms_o + rs_o)
+                                    if str(x.get("status") or "") in (_st_oa, "rejected_spec", "failed")
+                                    and x.get("message")), "")
+                if not _msg_oa:
+                    _msg_oa = next((str(x.get("message") or "") for x in (ms_o + rs_o)
+                                    if x.get("message")), "")
+                owner_msg_map[oa] = str(_msg_oa or "")
             states = list(owner_state_map.values())
             active_states = [x for x in states if x != "ignored"]
             if not active_states:
@@ -2872,6 +2887,12 @@ def _build_product_flows(task_id: str) -> dict:
                                            if str(m.get("status") or "") in ("uploaded", "verified") and m.get("ad_id")}),
                 "upload_target_ad_ids": sorted(target_ad_ids),
                 "upload_message": upload_msg,
+                # 按子账号拆分的回传状态/说明：前端按「商品 × 子账号」一行展示时可逐账号核对
+                "account_upload": {
+                    str(_oa): {"status": str(owner_state_map.get(_oa) or ""),
+                               "message": str(owner_msg_map.get(_oa) or "")}
+                    for _oa in owner_state_map
+                },
                 "issue_type": im["issue_type"],
                 "issue_code": im["issue_code"],
                 "issue_action": im["issue_action"],

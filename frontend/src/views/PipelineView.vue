@@ -281,13 +281,117 @@ const detail = ref(null)
 const flows = ref([])
 const pending = ref(null)
 const resultBusy = ref(false)
-// 结果列表分页（前端按商品行分页）
+// 结果列表分页：一行 = 一个「商品 × 子账号」，主账号/每个子账号各占一行
 const page = ref(1)
 const pageSize = ref(10)
-const totalPages = computed(() => Math.max(1, Math.ceil(flows.value.length / pageSize.value)))
-const pagedFlows = computed(() => {
+function accountRowVideos(f, adv) {
+  const vs = Array.isArray(f?.videos) ? f.videos : []
+  if (!adv) return vs.map((v) => ({ ...v }))
+  const mapped = []
+  for (const v of vs) {
+    const map = v.account_upload && typeof v.account_upload === 'object' ? v.account_upload : null
+    const au = map && Object.prototype.hasOwnProperty.call(map, adv) ? map[adv] : null
+    if (!au) {
+      const targetAdvs = Array.isArray(v.advertiser_ids) ? v.advertiser_ids.map(String) : []
+      const own = String(v.advertiser_id || '')
+      if (own && own !== adv) continue
+      if (targetAdvs.length && !targetAdvs.includes(adv)) continue
+      mapped.push({ ...v })
+      continue
+    }
+    let st = String(au.status || v.upload_status || '')
+    let msg = String(au.message || v.upload_message || '')
+    if (!v.file_exists && !['uploaded', 'verified', 'skipped_already_present', 'ignored'].includes(st)) {
+      st = 'failed'
+      msg = msg || `本地视频文件不存在，需点击「补跑下载」重新下载：${v.file_path || v.video_id || ''}`
+    }
+    mapped.push({ ...v, upload_status: st, upload_message: msg })
+  }
+  return mapped
+}
+function accountRowUpload(f, a, videos) {
+  if (!a) return f.upload || {}
+  const adv = String(a.advertiser_id || '')
+  const issues = (Array.isArray(f?.upload?.issues) ? f.upload.issues : [])
+    .filter((it) => !it.advertiser_id || String(it.advertiser_id) === adv)
+  let uploaded = 0
+  let skipped = 0
+  let rejected = 0
+  let failed = 0
+  let planned = 0
+  let pending = 0
+  let ignored = 0
+  for (const v of videos) {
+    const st = String(v.upload_status || '')
+    if (st === 'uploaded' || st === 'verified') uploaded += 1
+    else if (st === 'skipped_already_present' || st === 'skipped') skipped += 1
+    else if (st === 'rejected_spec') rejected += 1
+    else if (st === 'failed') failed += 1
+    else if (st === 'planned') planned += 1
+    else if (st === 'ignored') ignored += 1
+    else pending += 1
+  }
+  const n = videos.length
+  const bad = rejected + failed
+  let status = 'waiting'
+  if (n > 0) {
+    if (uploaded + skipped >= n && bad === 0) status = 'done'
+    else if (uploaded + skipped > 0) status = 'partial'
+    else if (bad > 0) status = 'failed'
+    else if (planned > 0) status = 'planned'
+    else if (ignored > 0 && ignored >= n) status = 'ignored'
+    else status = 'pending'
+  }
+  return {
+    status, video_total: n, uploaded, skipped, rejected_spec: rejected, failed,
+    planned, pending, materials_count: f.upload?.materials_count || 0,
+    issues, issues_count: issues.length,
+    issues_self_heal_count: issues.filter((it) => !it.issue_frozen).length,
+    issues_frozen_count: issues.filter((it) => it.issue_frozen).length,
+    message: f.upload?.message || '',
+  }
+}
+const resultRows = computed(() => {
+  const out = []
+  for (const f of flows.value || []) {
+    const accts = (f.accounts || []).filter(
+      (a) => a && (a.advertiser_id || a.advertiser_name || a.account))
+    if (!accts.length) {
+      const vids = accountRowVideos(f, '')
+      out.push({
+        key: `${f.product_id}||`, flow: f, account: null, adv: '',
+        product_id: f.product_id, product_name: f.product_name,
+        fetch: f.fetch || {}, videos: vids, upload: accountRowUpload(f, null, vids),
+        download: f.download || {}, stages: f.stages || {},
+        stage_badges: f.stage_badges || {},
+      })
+      continue
+    }
+    for (const a of accts) {
+      const adv = String(a.advertiser_id || '')
+      const vids = accountRowVideos(f, adv)
+      out.push({
+        key: `${f.product_id}||${adv}`, flow: f, account: a, adv,
+        product_id: f.product_id, product_name: f.product_name,
+        fetch: {
+          orders: Number(a.orders) || 0,
+          cost: Number(a.cost) || 0,
+          gmv: Number(a.gmv) || 0,
+          plan_count: Number(a.plan_count) || 0,
+          with_orders_plan_count: Number(a.with_orders_plan_count) || 0,
+        },
+        videos: vids, upload: accountRowUpload(f, a, vids),
+        download: f.download || {}, stages: f.stages || {},
+        stage_badges: f.stage_badges || {},
+      })
+    }
+  }
+  return out
+})
+const totalPages = computed(() => Math.max(1, Math.ceil(resultRows.value.length / pageSize.value)))
+const pagedRows = computed(() => {
   const start = (page.value - 1) * pageSize.value
-  return flows.value.slice(start, start + pageSize.value)
+  return resultRows.value.slice(start, start + pageSize.value)
 })
 watch(totalPages, (n) => {
   if (page.value > n) page.value = n
@@ -1353,42 +1457,40 @@ onBeforeUnmount(() => {
               <div class="col-video">下载视频（点击重叠缩略图预览）</div>
               <div class="col-upload">回传状态</div>
             </div>
-            <div v-for="f in pagedFlows" :key="'flow-' + f.product_id" class="result-row">
+            <div v-for="row in pagedRows" :key="'row-' + row.key" class="result-row">
               <div class="col-shop">
-                <template v-if="(f.accounts || []).length">
-                  <div v-for="a in f.accounts" :key="(a.advertiser_id || '') + '|' + f.product_id" class="result-line">
-                    <div class="cell-strong">{{ a.advertiser_name || a.account || a.advertiser_id || '未归属' }}</div>
-                    <div v-if="a.advertiser_id" class="cell-sub mono">{{ a.advertiser_id }}</div>
-                  </div>
+                <template v-if="row.account">
+                  <div class="cell-strong">{{ row.account.advertiser_name || row.account.account || row.account.advertiser_id || '未归属' }}</div>
+                  <div v-if="row.account.advertiser_id" class="cell-sub mono">{{ row.account.advertiser_id }}</div>
                 </template>
                 <span v-else class="faint small">-</span>
               </div>
               <div class="col-product">
-                <div class="cell-strong">{{ f.product_name || '未命名商品' }}</div>
-                <div class="cell-sub mono">{{ f.product_id }}</div>
+                <div class="cell-strong">{{ row.product_name || '未命名商品' }}</div>
+                <div class="cell-sub mono">{{ row.product_id }}</div>
               </div>
               <div class="col-fetch">
-                <div class="cell-strong">{{ fmtInt(f.fetch?.orders) }} 单</div>
-                <div class="cell-sub">消耗 {{ fmtNum(f.fetch?.cost) }}</div>
-                <div class="cell-sub">成交 {{ fmtNum(f.fetch?.gmv) }}</div>
+                <div class="cell-strong">{{ fmtInt(row.fetch?.orders) }} 单</div>
+                <div class="cell-sub">消耗 {{ fmtNum(row.fetch?.cost) }}</div>
+                <div class="cell-sub">成交 {{ fmtNum(row.fetch?.gmv) }}</div>
               </div>
               <div class="col-video">
                 <div class="row tight" style="gap: 8px">
-                  <span class="pill" :class="flowPill(f.download?.status)">{{ flowLabel(f.download?.status) }}</span>
-                  <span v-if="f.download?.status === 'no_data'" class="small muted">已跳过（商品级只下载一次，不重复重试）</span>
-                  <span v-else class="small muted">{{ f.download?.video_count || 0 }} 个 · {{ fmtBytes(f.download?.video_bytes) }}</span>
+                  <span class="pill" :class="flowPill(row.download?.status)">{{ flowLabel(row.download?.status) }}</span>
+                  <span v-if="row.download?.status === 'no_data'" class="small muted">已跳过（商品级只下载一次，不重复重试）</span>
+                  <span v-else class="small muted">{{ row.download?.video_count || 0 }} 个 · {{ fmtBytes(row.download?.video_bytes) }}</span>
                 </div>
-                <div v-if="f.download?.rank_category" class="cell-sub" style="color: var(--accent)">来源类目：{{ f.download.rank_category }}</div>
-                <div v-else-if="(f.download?.categories_checked || []).length" class="cell-sub faint" :title="(f.download?.categories_checked || []).join('、')">已查类目：{{ (f.download?.categories_checked || []).join('、') }}</div>
+                <div v-if="row.flow?.download?.rank_category" class="cell-sub" style="color: var(--accent)">来源类目：{{ row.flow.download.rank_category }}</div>
+                <div v-else-if="(row.download?.categories_checked || []).length" class="cell-sub faint" :title="(row.download?.categories_checked || []).join('、')">已查类目：{{ (row.download?.categories_checked || []).join('、') }}</div>
                 <button
-                  v-if="(f.videos || []).length"
+                  v-if="row.videos.length"
                   type="button"
                   class="video-fan"
-                  :title="`共 ${f.videos.length} 个视频，点击预览（可切换上一个/下一个）`"
-                  @click="openPreview(f, 0)"
+                  :title="`共 ${row.videos.length} 个视频，点击预览（可切换上一个/下一个）`"
+                  @click="openPreview(row, 0)"
                 >
                   <span
-                    v-for="(v, vi) in f.videos.slice(0, 5)"
+                    v-for="(v, vi) in row.videos.slice(0, 5)"
                     :key="v.id || v.video_id || vi"
                     class="v-layer"
                     :style="fanStyle(vi)"
@@ -1396,39 +1498,39 @@ onBeforeUnmount(() => {
                     <video v-if="v.file_exists" :src="flowVideoUrl(v)" muted playsinline preload="metadata"></video>
                     <span v-else class="v-missing">无</span>
                   </span>
-                  <span class="v-count">{{ f.videos.length }}</span>
+                  <span class="v-count">{{ row.videos.length }}</span>
                 </button>
               </div>
               <div class="col-upload">
-                <span class="pill" :class="flowPill(f.upload?.status)">{{ flowLabel(f.upload?.status) }}</span>
-                <div class="cell-sub" style="margin-top: 6px">已传 {{ f.upload?.uploaded || 0 }} · 跳过 {{ f.upload?.skipped || 0 }} · 待传 {{ (f.upload?.pending || 0) + (f.upload?.planned || 0) }}</div>
-                <div v-if="authExpiredSkipped(f).length" class="cell-sub" style="color: var(--accent)">
-                  已跳过 {{ authExpiredSkipped(f).length }} 条：全域投放授权已失效，相关全域投放不可用（已自动关闭弹窗，按正常结束，不计失败）
+                <span class="pill" :class="flowPill(row.upload?.status)">{{ flowLabel(row.upload?.status) }}</span>
+                <div class="cell-sub" style="margin-top: 6px">已传 {{ row.upload?.uploaded || 0 }} · 跳过 {{ row.upload?.skipped || 0 }} · 待传 {{ (row.upload?.pending || 0) + (row.upload?.planned || 0) }}</div>
+                <div v-if="authExpiredSkipped(row).length" class="cell-sub" style="color: var(--accent)">
+                  已跳过 {{ authExpiredSkipped(row).length }} 条：全域投放授权已失效，相关全域投放不可用（已自动关闭弹窗，按正常结束，不计失败）
                 </div>
-                <div v-if="planSkipped(f).length" class="cell-sub" style="color: var(--accent)">
-                  已跳过 {{ planSkipped(f).length }} 条：计划已暂停/已删除/已停止全域投放（按正常结束，不计失败）
+                <div v-if="planSkipped(row).length" class="cell-sub" style="color: var(--accent)">
+                  已跳过 {{ planSkipped(row).length }} 条：计划已暂停/已删除/已停止全域投放（按正常结束，不计失败）
                 </div>
-                <div v-if="(f.upload?.failed || 0) + (f.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
-                  失败 {{ f.upload?.failed || 0 }} · 规格不符 {{ f.upload?.rejected_spec || 0 }}
+                <div v-if="(row.upload?.failed || 0) + (row.upload?.rejected_spec || 0) > 0" class="cell-sub" style="color: var(--red)">
+                  失败 {{ row.upload?.failed || 0 }} · 规格不符 {{ row.upload?.rejected_spec || 0 }}
                 </div>
-                <div v-if="(f.upload?.issues || []).length" class="fail-explain">
-                  <div class="fail-explain-title">失败说明（{{ f.upload.issues.length }} 条）</div>
+                <div v-if="(row.upload?.issues || []).length" class="fail-explain">
+                  <div class="fail-explain-title">失败说明（{{ row.upload.issues.length }} 条）</div>
                   <div
-                    v-for="(it, ii) in f.upload.issues.slice(0, 3)"
-                    :key="'fi-' + f.product_id + '-' + ii"
+                    v-for="(it, ii) in row.upload.issues.slice(0, 3)"
+                    :key="'fi-' + row.product_id + '-' + row.adv + '-' + ii"
                     class="fail-explain-line"
                   >
                     <span class="mono">{{ it.video_id || it.file || '-' }}</span>：{{ uploadIssueText(it) }}
                   </div>
-                  <div v-if="f.upload.issues.length > 3" class="cell-sub">
-                    另有 {{ f.upload.issues.length - 3 }} 条失败说明，请到「详细结果」查看
+                  <div v-if="row.upload.issues.length > 3" class="cell-sub">
+                    另有 {{ row.upload.issues.length - 3 }} 条失败说明，请到「详细结果」查看
                   </div>
                 </div>
               </div>
             </div>
             <!-- 分页 -->
             <div class="pager">
-              <div class="small muted">共 {{ flows.length }} 个商品 · 第 {{ page }} / {{ totalPages }} 页</div>
+              <div class="small muted">共 {{ resultRows.length }} 行（商品 × 子账号，共 {{ flows.length }} 个商品） · 第 {{ page }} / {{ totalPages }} 页</div>
               <div class="row tight">
                 <select v-model.number="pageSize" class="pager-size" title="每页条数">
                   <option :value="10">10 条/页</option>
