@@ -5309,28 +5309,16 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             # 让前端立即显示并可自动补传，不必重复消耗罗盘额度重新下载。
             try:
                 _old_rows = storage.list_videos(task_id)
-                _norm_rows: List[dict] = []
+                _new_rows: List[dict] = []
                 _known_files = set()
+                _known_keys = set()
                 for _v in _old_rows:
                     _fp0 = str(_v.get("file_path") or "")
                     if _fp0:
                         _known_files.add(os.path.normcase(os.path.abspath(_fp0)))
-                    _norm_rows.append({
-                        "product_id": _v.get("product_id", ""),
-                        "video_id": _v.get("video_id", ""),
-                        "author": _v.get("author", ""),
-                        "file": _fp0,
-                        "size": int(_v.get("file_size") or 0),
-                        "remaining_after": _v.get("remaining_after"),
-                        "watch_cnt": _v.get("watch_cnt"),
-                        "duration": _v.get("duration"),
-                        "account": _v.get("account", ""),
-                        "shop_id": _v.get("shop_id", ""),
-                        "ref": _v.get("video_ref", ""),
-                        "advertiser_id": _v.get("advertiser_id", ""),
-                        "advertiser_name": _v.get("advertiser_name", ""),
-                        "video_fp": _v.get("video_fp", ""),
-                    })
+                        _pidk = str(_v.get("product_id") or "")
+                        if _pidk:
+                            _known_keys.add((_pidk, os.path.normcase(os.path.basename(_fp0.replace("\\", "/")))))
                 _added_n = 0
                 for _pid0 in pids:
                     _pdir = os.path.join(out_dir, str(_pid0))
@@ -5346,7 +5334,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                             continue
                         _fp0 = os.path.join(_pdir, _fn)
                         _norm_fp = os.path.normcase(os.path.abspath(_fp0))
-                        if _norm_fp in _known_files or not os.path.isfile(_fp0):
+                        if _norm_fp in _known_files or (str(_pid0), os.path.normcase(_fn)) in _known_keys \
+                                or not os.path.isfile(_fp0):
                             continue
                         try:
                             _size0 = os.path.getsize(_fp0)
@@ -5358,7 +5347,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                                 continue
                         except Exception:  # noqa: BLE001
                             continue
-                        _norm_rows.append({
+                        _new_rows.append({
                             "product_id": str(_pid0),
                             "video_id": Path(_fn).stem,
                             "author": "",
@@ -5375,9 +5364,10 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                             "video_fp": "",
                         })
                         _known_files.add(_norm_fp)
+                        _known_keys.add((str(_pid0), os.path.normcase(_fn)))
                         _added_n += 1
                 if _added_n:
-                    storage.replace_videos(task_id, _norm_rows)
+                    storage.append_videos(task_id, _new_rows)
                     _LOG.info("补录本地已下载视频入库 task=%s added=%d", task_id, _added_n)
             except Exception as _e:  # noqa: BLE001
                 _LOG.warning("补录本地已下载视频失败 task=%s: %s", task_id, str(_e)[:160])
@@ -7282,7 +7272,17 @@ def api_video_file(task_id: str, video_id: str):
 
 # ---------------- 全局视频库（不按任务组织，便于统一预览/删除） ----------------
 
+_VIDEO_FS_LOCK = threading.RLock()
+
+
 def _repair_video_paths(task_id: str) -> int:
+    # 多个前端轮询接口（任务详情/商品流程/视频库）会并发调用修复与补录，
+    # 串行化读写 videos/downloads，避免读改写交错导致视频条数来回变化
+    with _VIDEO_FS_LOCK:
+        return _repair_video_paths_locked(task_id)
+
+
+def _repair_video_paths_locked(task_id: str) -> int:
     """修复下载根目录迁移后失效的 videos.file_path，并清理重复的失效行。
 
     历史记录里的绝对路径可能指向已不存在的旧目录（例如视频存储从 C 盘移到 D 盘），
@@ -7424,6 +7424,11 @@ def _repair_video_paths(task_id: str) -> int:
 
 
 def _recover_local_videos(task_id: Optional[str] = None) -> int:
+    with _VIDEO_FS_LOCK:
+        return _recover_local_videos_locked(task_id)
+
+
+def _recover_local_videos_locked(task_id: Optional[str] = None) -> int:
     """扫描任务保存目录，把已落盘但未入库的 MP4 补录到 videos 表。
 
     处理旧版本中途结束/未增量入库导致的「磁盘有视频但前端视频库为空」；
@@ -7487,36 +7492,29 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
         if not padv:
             continue
         old_rows = storage.list_videos(tid)
-        norm_rows: List[dict] = []
+        new_rows: List[dict] = []
         known_files = set()
-        meta_changed = False
+        known_keys = set()
         for v in old_rows:
             fp = str(v.get("file_path") or "")
             if fp:
                 known_files.add(os.path.normcase(os.path.abspath(fp)))
             _pid_e = str(v.get("product_id") or "")
+            if _pid_e and fp:
+                known_keys.add((_pid_e, os.path.normcase(os.path.basename(fp.replace("\\", "/")))))
             _adv_e = str(v.get("advertiser_id") or "")
             _acc_e = str(v.get("account") or "")
             _name_e = str(v.get("advertiser_name") or "")
             if _adv_e and (not _acc_e or not _name_e):
                 _meta_e = padv_meta.get((_pid_e, _adv_e)) or {}
-                if not _acc_e and _meta_e.get("account"):
-                    _acc_e = str(_meta_e.get("account") or "")
-                    meta_changed = True
-                if not _name_e and _meta_e.get("advertiser_name"):
-                    _name_e = str(_meta_e.get("advertiser_name") or "")
-                    meta_changed = True
-            norm_rows.append({
-                "product_id": v.get("product_id", ""), "video_id": v.get("video_id", ""),
-                "author": v.get("author", ""), "file": fp,
-                "size": int(v.get("file_size") or 0),
-                "remaining_after": v.get("remaining_after"),
-                "watch_cnt": v.get("watch_cnt"), "duration": v.get("duration"),
-                "account": _acc_e, "shop_id": v.get("shop_id", ""),
-                "ref": v.get("video_ref", ""), "advertiser_id": _adv_e,
-                "advertiser_name": _name_e,
-                "video_fp": v.get("video_fp", ""),
-            })
+                new_acc = _acc_e or str(_meta_e.get("account") or "")
+                new_name = _name_e or str(_meta_e.get("advertiser_name") or "")
+                if (new_acc != _acc_e or new_name != _name_e) and int(v.get("id") or 0):
+                    # 原地补齐账号/子账号名称，保持记录 ID 不变，且不重写整张 videos 表
+                    try:
+                        storage.update_video_meta(int(v.get("id") or 0), new_acc, new_name)
+                    except Exception:  # noqa: BLE001
+                        pass
         added = 0
         for pid in sorted(padv.keys()):
             cand_adv = padv.get(pid) or set()
@@ -7537,7 +7535,8 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
                         continue
                     fp = str(pdir / fn)
                     norm_fp = os.path.normcase(os.path.abspath(fp))
-                    if norm_fp in known_files or not os.path.isfile(fp):
+                    key_n = (pid, os.path.normcase(fn))
+                    if norm_fp in known_files or key_n in known_keys or not os.path.isfile(fp):
                         continue
                     try:
                         size0 = os.path.getsize(fp)
@@ -7550,7 +7549,7 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
                     except Exception:
                         continue
                     _meta_n = padv_meta.get((pid, infer_adv)) or {} if infer_adv else {}
-                    norm_rows.append({
+                    new_rows.append({
                         "product_id": pid, "video_id": Path(fn).stem,
                         "author": "", "file": fp, "size": size0,
                         "remaining_after": None, "watch_cnt": None, "duration": None,
@@ -7560,12 +7559,13 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
                         "video_fp": "",
                     })
                     known_files.add(norm_fp)
+                    known_keys.add(key_n)
                     added += 1
-        if added or meta_changed:
-            storage.replace_videos(tid, norm_rows)
+        if new_rows:
+            # 只追加新补录行，不整表替换：避免并发轮询/下载/回传时丢失记录或重排记录 ID
+            storage.append_videos(tid, new_rows)
             total_added += added
-            if added:
-                _LOG.info("视频库补录本地未入库视频 task=%s added=%d", tid, added)
+            _LOG.info("视频库补录本地未入库视频 task=%s added=%d", tid, added)
         # 已有视频但 downloads 行仍标记 failed/pending 的（旧版本中断或补录后）纠正为下载成功
         try:
             cnt_pid: Dict[str, int] = {}
@@ -7586,20 +7586,23 @@ def _recover_local_videos(task_id: Optional[str] = None) -> int:
                 if st in ("failed", "pending", "running", "") or \
                         dst in ("failed", "error", "download_failed", ""):
                     tgt = int(d.get("target_videos") or d.get("expected_videos") or 0)
+                    # 还有未补齐的目标（例如「重跑异常项」刚标记待补下损坏视频）：不能改回完成，
+                    # 否则轮询会和补跑下载反复互相覆盖，状态/数量来回跳
+                    if tgt > 0 and cnt < tgt:
+                        continue
                     goal = max(tgt, cnt)
-                    new_dst = "complete" if (tgt <= 0 or cnt >= tgt) else "partial"
                     storage.upsert_download(
-                        tid, pid_v, status="done", download_status=new_dst,
+                        tid, pid_v, status="done", download_status="complete",
                         file_path=str(d.get("file_path") or "") or (
                             next((v.get("file_path") for v in storage.list_videos(tid)
                                   if str(v.get("product_id") or "") == pid_v), "")),
-                        file_size=max(int(d.get("file_size") or 0), bytes_pid.get(pid_v, 0)),
-                        video_count=max(int(d.get("video_count") or 0), cnt),
-                        video_bytes=max(int(d.get("video_bytes") or 0), bytes_pid.get(pid_v, 0)),
-                        downloaded_videos=max(int(d.get("downloaded_videos") or 0), cnt),
-                        target_videos=max(tgt, cnt),
+                        file_size=bytes_pid.get(pid_v, 0),
+                        video_count=cnt,
+                        video_bytes=bytes_pid.get(pid_v, 0),
+                        downloaded_videos=cnt,
+                        target_videos=goal,
                         expected_videos=max(int(d.get("expected_videos") or 0), cnt),
-                        missing_videos=max(0, goal - cnt) if tgt > 0 else 0,
+                        missing_videos=0,
                     )
         except Exception as e:  # noqa: BLE001
             _LOG.warning("下载状态纠偏失败 task=%s: %s", tid, str(e)[:160])

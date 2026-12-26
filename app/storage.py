@@ -855,6 +855,51 @@ def replace_videos(task_id: str, rows: Iterable[dict]) -> None:
         )
 
 
+def append_videos(task_id: str, rows: Iterable[dict]) -> None:
+    """仅追加新视频记录，不删除已有行（避免并发轮询时整表替换造成记录丢失/ID变化）。"""
+    rows = list(rows)
+    if not rows:
+        return
+    with conn() as c:
+        now = _now()
+        c.executemany(
+            "INSERT INTO videos(task_id,product_id,video_id,author,file_path,file_size,remaining_after,watch_cnt,duration,created_at,account,shop_id,video_ref,advertiser_id,advertiser_name,video_fp) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (task_id, r.get("product_id", ""), r.get("video_id", ""), r.get("author", ""),
+                 r.get("file", ""), int(r.get("size", 0)),
+                 r.get("remaining_after"), r.get("watch_cnt"), r.get("duration"), now,
+                 str(r.get("account", "") or ""), str(r.get("shop_id", "") or ""),
+                 str(r.get("ref", "") or ""), str(r.get("advertiser_id", "") or ""),
+                 str(r.get("advertiser_name", "") or ""), str(r.get("video_fp", "") or ""))
+                for r in rows
+            ],
+        )
+
+
+def update_video_meta(record_id: int, account: str = "", advertiser_name: str = "") -> bool:
+    """就地补充视频记录的账号/子账号名称，不改变记录 ID。"""
+    try:
+        rid = int(record_id)
+    except (TypeError, ValueError):
+        return False
+    if not rid:
+        return False
+    sets = []
+    args: list = []
+    if account:
+        sets.append("account=?")
+        args.append(str(account))
+    if advertiser_name:
+        sets.append("advertiser_name=?")
+        args.append(str(advertiser_name))
+    if not sets:
+        return False
+    with conn() as c:
+        cur = c.execute(f"UPDATE videos SET {', '.join(sets)} WHERE id=?", (*args, rid))
+        return bool(cur.rowcount)
+
+
 def list_videos(task_id: str) -> list[dict]:
     with conn() as c:
         rows = c.execute("SELECT * FROM videos WHERE task_id=? ORDER BY id", (task_id,)).fetchall()

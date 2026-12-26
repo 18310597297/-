@@ -481,6 +481,48 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         self.assertEqual(vs.get("ok"), "pending")
         self.assertNotIn("bad", vs)
 
+    def test_recover_keeps_pending_redownload_and_video_ids(self) -> None:
+        # 补录扫描不能把「待补下缺失视频」的商品改回完成，也不能整表重写导致记录ID/条数抖动
+        tid = "t_recover_stable"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "orders": 2},
+        ])
+        f1 = self._mkv("r1.mp4")
+        f2 = self._mkv("r2.mp4")
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "r1", "file": f1},
+            {"product_id": "P1", "video_id": "r2", "file": f2},
+        ])
+        rows0 = storage.list_videos(tid)
+        ids0 = [int(r["id"]) for r in rows0]
+        out_dir = os.path.join(self._vid_dir, tid)
+        os.makedirs(os.path.join(out_dir, "P1"), exist_ok=True)
+        # 指向任务目录里的文件，确保扫描不会因路径问题误判
+        Path(os.path.join(out_dir, "P1", "r1.mp4")).write_bytes(b"\x00" * 2048)
+        Path(os.path.join(out_dir, "P1", "r2.mp4")).write_bytes(b"\x00" * 2048)
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "r1", "file": os.path.join(out_dir, "P1", "r1.mp4")},
+            {"product_id": "P1", "video_id": "r2", "file": os.path.join(out_dir, "P1", "r2.mp4")},
+        ])
+        ids0 = [int(r["id"]) for r in storage.list_videos(tid)]
+        storage.upsert_download(tid, "P1", status="done", download_status="complete",
+                                video_count=2, downloaded_videos=2, target_videos=2)
+        self.main._recover_local_videos(tid)
+        self.assertEqual([int(r["id"]) for r in storage.list_videos(tid)], ids0)
+        # 模拟损坏视频被移除后：只剩 1 个有效视频、目标仍 2（缺 1 支待补下）
+        storage.delete_video_rows_by_ids(tid, [ids0[0]])
+        storage.upsert_download(tid, "P1", status="pending", download_status="",
+                                video_count=1, downloaded_videos=1,
+                                target_videos=2, missing_videos=1)
+        self.main._recover_local_videos(tid)
+        d = storage.get_download(tid, "P1")
+        self.assertEqual(str(d.get("status") or ""), "pending")
+        self.assertNotEqual(str(d.get("download_status") or ""), "complete")
+        # 再跑一次不应新增重复记录
+        self.main._recover_local_videos(tid)
+        self.assertEqual(len(storage.list_videos(tid)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
