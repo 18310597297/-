@@ -238,16 +238,10 @@ def build_profile_views(profile_rows: Optional[List[dict]] = None,
         last_at = q.get("preview_observed_at")
         note_raw = str(q.get("preview_note") or "")
         source = _quota_source(note_raw) if last_at is not None else ""
-        # 页面直接读到的余量：页面显示多少就是多少（不设 9999 上限）；接口/历史台账的
-        # 9999 等占位值仍按未知处理，避免接口字段含义不明污染额度池。
-        if "source=page" in note_raw.lower() or "页面" in note_raw:
-            try:
-                raw_rem = int(q.get("preview_remaining"))
-            except (TypeError, ValueError):
-                raw_rem = None
-            remaining = raw_rem if (raw_rem is not None and raw_rem >= 0) else None
-        else:
-            remaining = sanitize_preview_remaining(q.get("preview_remaining"))
+        # 真实观测值原样展示；9999 等占位值与未登录账号不展示为额度数字。
+        remaining = sanitize_preview_remaining(q.get("preview_remaining"))
+        if not ident.get("ok"):
+            remaining = None
 
         block = ""
         switchable = True

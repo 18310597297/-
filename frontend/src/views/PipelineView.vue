@@ -832,9 +832,23 @@ function syncPipelineWithLiveState() {
 // 异常明细/聚合清单已整合进后端「一键补跑」自动处理，前端不再逐条展示和分步操作。
 // 每个商品行内仍展示单条视频的回传失败原因（uploadIssueText）。
 
+function isPlaceholderQuota(v) {
+  if (v === null || v === undefined || v === '') return false
+  const n = Number(v)
+  return Number.isFinite(n) && n >= 9999
+}
+function quotaValue(v) {
+  if (v === null || v === undefined || v === '') return 0
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+function quotaText(v) {
+  if (isPlaceholderQuota(v)) return '占位数据'
+  return String(quotaValue(v))
+}
 function remClass(v) {
-  if (v === null || v === undefined) return 'muted'
-  return Number(v) < 50 ? 'danger' : 'ok'
+  if (isPlaceholderQuota(v)) return 'muted'
+  return quotaValue(v) < 50 ? 'danger' : 'ok'
 }
 
 // 结果表格状态文案与样式（每个商品一行：取数 + 下载视频 + 回传状态）
@@ -2043,7 +2057,7 @@ onBeforeUnmount(() => {
                 <tr v-for="p in pools" :key="p.quota_key">
                   <td><div class="cell-strong">{{ p.shop_name || '-' }}</div></td>
                   <td class="mono small">{{ (p.profiles || []).join(', ') || '-' }}</td>
-                  <td class="num"><span class="pill" :class="remClass(p.preview_remaining)">{{ p.preview_remaining ?? '-' }}</span></td>
+                  <td class="num"><span class="pill" :class="remClass(p.preview_remaining)">{{ quotaText(p.preview_remaining) }}</span></td>
                   <td class="small">{{ p.source || '-' }}</td>
                   <td class="muted small">{{ p.last_observed_at ? fmtRelative(p.last_observed_at) : '-' }}</td>
                 </tr>

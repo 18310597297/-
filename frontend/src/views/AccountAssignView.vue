@@ -49,29 +49,46 @@ const scanMap = computed(() => {
   for (const r of (scan.value?.results || [])) if (r.profile) m[r.profile] = r
   return m
 })
-const quotaSum = computed(() => pools.value.reduce((s, p) => s + (Number(p.preview_remaining) || 0), 0))
+// 额度展示规则：占位值（>=9999）不按数字展示；未登录显示未登录；实际值原样展示；空值按 0。
+function isPlaceholderQuota(v) {
+  if (v === null || v === undefined || v === '') return false
+  const n = Number(v)
+  return Number.isFinite(n) && n >= 9999
+}
+function quotaValue(v) {
+  if (v === null || v === undefined || v === '') return 0
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+function quotaText(v) {
+  if (isPlaceholderQuota(v)) return '占位值'
+  return String(quotaValue(v))
+}
+const quotaSum = computed(() => pools.value.reduce(
+  (s, p) => s + (isPlaceholderQuota(p.preview_remaining) ? 0 : quotaValue(p.preview_remaining)), 0))
 const quotaCounts = computed(() => {
   let available = 0; let exhausted = 0; let unknown = 0
   for (const a of compassAccounts.value) {
-    const n = a.preview_remaining
-    if (n === null || n === undefined) unknown++
-    else if (Number(n) <= 0) exhausted++
+    if (!a.compass_logged_in) continue
+    if (isPlaceholderQuota(a.preview_remaining)) { unknown++; continue }
+    const n = quotaValue(a.preview_remaining)
+    if (n <= 0) exhausted++
     else available++
   }
   return { available, exhausted, unknown }
 })
 function quotaLevel(a) {
-  const n = a?.preview_remaining
-  if (n === null || n === undefined) return 'unknown'
-  if (Number(n) <= 0) return 'exhausted'
-  if (Number(n) < 50) return 'low'
+  if (!a?.compass_logged_in) return 'logged_out'
+  if (isPlaceholderQuota(a.preview_remaining)) return 'placeholder'
+  const n = quotaValue(a.preview_remaining)
+  if (n <= 0) return 'exhausted'
+  if (n < 50) return 'low'
   return 'ok'
 }
 function poolLevel(p) {
-  const n = p?.preview_remaining
-  if (n === null || n === undefined) return 'muted'
-  if (Number(n) <= 0) return 'danger'
-  if (Number(n) < 50) return 'warn'
+  if (isPlaceholderQuota(p?.preview_remaining)) return 'muted'
+  if (quotaValue(p?.preview_remaining) <= 0) return 'danger'
+  if (quotaValue(p?.preview_remaining) < 50) return 'warn'
   return 'ok'
 }
 
@@ -266,7 +283,7 @@ async function refreshQuota(name) {
   msg.value = ''
   try {
     const r = await jpost('/api/quota/refresh', { account: name })
-    msg.value = `${name}：视频地址剩余 ${r.preview_remaining ?? '-'}（${r.shop_name || r.quota_key}）`
+    msg.value = `${name}：视频地址剩余 ${quotaText(r.preview_remaining)}（${r.shop_name || r.quota_key}）`
     await load()
   } catch (e) {
     err.value = e.message
@@ -525,10 +542,11 @@ onBeforeUnmount(() => {
             </div>
             <div class="kv">
               <span>视频地址余量</span>
-              <span v-if="quotaLevel(a) === 'unknown'" class="pill muted">未知</span>
+              <span v-if="quotaLevel(a) === 'logged_out'" class="pill muted">未登录</span>
+              <span v-else-if="quotaLevel(a) === 'placeholder'" class="pill muted">占位数据（不展示）</span>
               <span v-else-if="quotaLevel(a) === 'exhausted'" class="pill danger">已用尽（剩余 0）</span>
-              <span v-else-if="quotaLevel(a) === 'low'" class="pill warn">剩余 {{ a.preview_remaining }}</span>
-              <span v-else class="pill ok">剩余 {{ a.preview_remaining }}</span>
+              <span v-else-if="quotaLevel(a) === 'low'" class="pill warn">剩余 {{ quotaText(a.preview_remaining) }}</span>
+              <span v-else class="pill ok">剩余 {{ quotaText(a.preview_remaining) }}</span>
             </div>
             <div class="kv"><span>罗盘店铺ID</span><b class="mono">{{ a.shop_id || '-' }}</b></div>
             <div class="kv">
@@ -600,9 +618,9 @@ onBeforeUnmount(() => {
                 <td class="mono small">{{ (p.profiles || []).join(', ') || '-' }}</td>
                 <td class="num">
                   <span class="pill" :class="poolLevel(p)">
-                    <template v-if="p.preview_remaining === null || p.preview_remaining === undefined">未知</template>
-                    <template v-else-if="Number(p.preview_remaining) <= 0">0 · 已用尽</template>
-                    <template v-else>{{ p.preview_remaining }}</template>
+                    <template v-if="isPlaceholderQuota(p.preview_remaining)">占位数据（不展示）</template>
+                    <template v-else-if="quotaValue(p.preview_remaining) <= 0">0 · 已用尽</template>
+                    <template v-else>{{ quotaText(p.preview_remaining) }}</template>
                   </span>
                 </td>
                 <td class="muted small">{{ p.last_observed_at ? fmtRelative(p.last_observed_at) : '-' }}</td>

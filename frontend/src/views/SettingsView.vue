@@ -31,9 +31,25 @@ const runAccount = ref('')
 const runBusy = ref(false)
 let timer = null
 
-const quotaSum = computed(() => pools.value.reduce((s, p) => s + (p.preview_remaining === null || p.preview_remaining === undefined ? 0 : Number(p.preview_remaining) || 0), 0))
-const quotaUnknown = computed(() => pools.value.filter((p) => p.preview_remaining === null || p.preview_remaining === undefined).length)
-const lowCount = computed(() => pools.value.filter((p) => p.preview_remaining !== null && p.preview_remaining !== undefined && (Number(p.preview_remaining) || 0) < 50).length)
+function isPlaceholderQuota(v) {
+  if (v === null || v === undefined || v === '') return false
+  const n = Number(v)
+  return Number.isFinite(n) && n >= 9999
+}
+function quotaValue(v) {
+  if (v === null || v === undefined || v === '') return 0
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+function quotaText(v) {
+  if (isPlaceholderQuota(v)) return '占位数据'
+  return String(quotaValue(v))
+}
+const quotaSum = computed(() => pools.value.reduce(
+  (s, p) => s + (isPlaceholderQuota(p.preview_remaining) ? 0 : quotaValue(p.preview_remaining)), 0))
+const quotaUnknown = computed(() => pools.value.filter((p) => isPlaceholderQuota(p.preview_remaining)).length)
+const lowCount = computed(() => pools.value.filter(
+  (p) => !isPlaceholderQuota(p.preview_remaining) && quotaValue(p.preview_remaining) < 50).length)
 const scanning = computed(() => !!scan.value?.running)
 
 // 扫描结果按 profile 建索引，用于展示每个主账号名下的全部子账号
@@ -165,7 +181,7 @@ async function refreshQuota(name) {
   msg.value = ''
   try {
     const r = await jpost('/api/quota/refresh', { account: name })
-    msg.value = `${name}：视频地址剩余 ${r.preview_remaining ?? '-'}（${r.shop_name || r.quota_key}）`
+    msg.value = `${name}：视频地址剩余 ${quotaText(r.preview_remaining)}（${r.shop_name || r.quota_key}）`
     await load()
   } catch (e) {
     err.value = e.message
@@ -463,7 +479,7 @@ onBeforeUnmount(() => {
                 </div>
                 <span class="pill" :class="a.compass_logged_in ? 'ok' : 'warn'">{{ a.compass_logged_in ? '已登录' : '未登录' }}</span>
               </div>
-              <div class="kv"><span>视频地址余量</span><b>{{ a.preview_remaining ?? '-' }}</b></div>
+              <div class="kv"><span>视频地址余量</span><b>{{ !a.compass_logged_in ? '未登录' : quotaText(a.preview_remaining) }}</b></div>
               <div class="kv"><span>罗盘店铺ID</span><b class="mono">{{ a.shop_id || '-' }}</b></div>
               <div class="kv"><span>可参与轮换</span><b>{{ a.switchable ? '是' : (a.switch_block_reason || '否') }}</b></div>
               <div v-if="loginState[a.account || a.name]" class="login-state">
@@ -593,7 +609,7 @@ onBeforeUnmount(() => {
               <td class="mono">{{ p.quota_key }}</td>
               <td class="mono">{{ (p.profiles || []).join(', ') || '-' }}</td>
               <td class="num">
-                <span class="pill" :class="p.preview_remaining === null || p.preview_remaining === undefined ? 'muted' : ((Number(p.preview_remaining) || 0) < 50 ? 'danger' : 'ok')">{{ p.preview_remaining ?? '-' }}</span>
+                <span class="pill" :class="isPlaceholderQuota(p.preview_remaining) ? 'muted' : (quotaValue(p.preview_remaining) < 50 ? 'danger' : 'ok')">{{ quotaText(p.preview_remaining) }}</span>
               </td>
               <td>{{ p.source || '-' }}</td>
               <td class="muted small">{{ p.last_observed_at ? fmtRelative(p.last_observed_at) : '-' }}</td>

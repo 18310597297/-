@@ -25,9 +25,23 @@ const STAGES = [
   { key: 'upload', title: '千川回传', desc: '按广告户回传素材', icon: 'upload', tone: 'tone-amber' },
 ]
 
+function isPlaceholderQuota(v) {
+  if (v === null || v === undefined || v === '') return false
+  const n = Number(v)
+  return Number.isFinite(n) && n >= 9999
+}
+function quotaValue(v) {
+  if (v === null || v === undefined || v === '') return 0
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+function quotaText(v) {
+  if (isPlaceholderQuota(v)) return '占位数据'
+  return String(quotaValue(v))
+}
 const videoRemaining = computed(() =>
-  pools.value.reduce((sum, p) => sum + (p.preview_remaining === null || p.preview_remaining === undefined ? 0 : Number(p.preview_remaining) || 0), 0))
-const quotaUnknown = computed(() => pools.value.filter((p) => p.preview_remaining === null || p.preview_remaining === undefined).length)
+  pools.value.reduce((sum, p) => sum + (isPlaceholderQuota(p.preview_remaining) ? 0 : quotaValue(p.preview_remaining)), 0))
+const quotaUnknown = computed(() => pools.value.filter((p) => isPlaceholderQuota(p.preview_remaining)).length)
 const doneTasks = computed(() => tasks.value.filter((t) => t.status === 'done').length)
 const runningTasks = computed(() => tasks.value.filter((t) => t.status === 'running').length)
 const latestTask = computed(() => tasks.value[0] || null)
@@ -49,9 +63,9 @@ const stageCounts = computed(() => {
 
 const lowQuota = computed(() =>
   [...pools.value]
-    .filter((p) => p.preview_remaining !== null && p.preview_remaining !== undefined)
-    .filter((p) => (Number(p.preview_remaining) || 0) < 50)
-    .sort((a, b) => (Number(a.preview_remaining) || 0) - (Number(b.preview_remaining) || 0))
+    .filter((p) => !isPlaceholderQuota(p.preview_remaining))
+    .filter((p) => quotaValue(p.preview_remaining) < 50)
+    .sort((a, b) => quotaValue(a.preview_remaining) - quotaValue(b.preview_remaining))
     .slice(0, 4))
 
 const latestProgress = computed(() => latestTask.value ? pct(latestTask.value.done, latestTask.value.total) : 0)
@@ -83,9 +97,11 @@ async function load() {
 function renderChart() {
   if (!chartEl.value) return
   if (!chart) chart = echarts.init(chartEl.value)
-  const list = [...pools.value].sort((a, b) => (Number(b.preview_remaining) || 0) - (Number(a.preview_remaining) || 0)).slice(0, 8)
+  const list = [...pools.value]
+    .sort((a, b) => (isPlaceholderQuota(b.preview_remaining) ? -1 : quotaValue(b.preview_remaining))
+      - (isPlaceholderQuota(a.preview_remaining) ? -1 : quotaValue(a.preview_remaining))).slice(0, 8)
   const names = list.map((p) => p.shop_name || p.quota_key || '未知店铺')
-  const values = list.map((p) => Number(p.preview_remaining) || 0)
+  const values = list.map((p) => (isPlaceholderQuota(p.preview_remaining) ? 0 : quotaValue(p.preview_remaining)))
   chart.setOption({
     backgroundColor: 'transparent',
     tooltip: {
@@ -247,7 +263,7 @@ onBeforeUnmount(() => {
             <span class="muted small">低于 50：</span>
             <template v-if="lowQuota.length">
               <span v-for="p in lowQuota" :key="p.quota_key" class="pill danger">
-                {{ p.shop_name || p.quota_key }} · {{ p.preview_remaining }}
+                {{ p.shop_name || p.quota_key }} · {{ quotaText(p.preview_remaining) }}
               </span>
             </template>
             <span v-else class="pill ok">额度充足</span>
@@ -273,7 +289,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="row tight">
                 <span class="pill" :class="a.compass_logged_in ? 'ok' : 'warn'">{{ a.compass_logged_in ? '已登录' : '未登录' }}</span>
-                <span class="muted small nowrap">{{ a.preview_remaining ?? '-' }}</span>
+                <span class="muted small nowrap">{{ a.compass_logged_in ? quotaText(a.preview_remaining) : '未登录' }}</span>
               </div>
             </div>
           </div>
