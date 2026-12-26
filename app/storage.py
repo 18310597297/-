@@ -335,6 +335,50 @@ def init_db() -> None:
         for name, decl in _UPLOAD_TARGET_EXTRA_COLS.items():
             if name not in utcols:
                 c.execute(f"ALTER TABLE upload_targets ADD COLUMN {name} {decl}")
+        _migrate_legacy_existing_skip_records(c)
+
+
+def _migrate_legacy_existing_skip_records(c: sqlite3.Connection) -> None:
+    """迁移旧版“计划素材已存在就预跳过”的历史记录。
+
+    现行规则：计划素材已存在也必须真实上传；平台去重按 uploaded/已存在落账，不再预跳过。
+    旧版因此产生的 skipped_already_present 记录不再算成功，删除旧跳过素材记录并把对应
+    目标重置为 pending 等待补跑真实上传；计划暂停/删除/停止全域投放/授权失效等真正的
+    跳过（message 不含“已存在”）保持原样。
+    """
+    try:
+        rows = c.execute(
+            "SELECT id, task_id, product_id, advertiser_id, ad_id, video_id, message "
+            "FROM materials WHERE status='skipped_already_present' AND ("
+            " message LIKE '%计划素材列表已存在%' OR message LIKE '%同计划已存在该视频%'"
+            " OR message LIKE '%素材列表已存在%') "
+            "AND message NOT LIKE '%全域投放授权已失效%' "
+            "AND message NOT LIKE '%已暂停%' AND message NOT LIKE '%已删除%' "
+            "AND message NOT LIKE '%停止全域投放%'"
+        ).fetchall()
+        if not rows:
+            return
+        ids = []
+        keys = set()
+        for r in rows:
+            ids.append(int(r["id"]))
+            keys.add((
+                str(r["task_id"] or ""), str(r["product_id"] or ""),
+                str(r["advertiser_id"] or ""), str(r["ad_id"] or ""),
+                str(r["video_id"] or ""),
+            ))
+        c.executemany("DELETE FROM materials WHERE id=?", [(i,) for i in ids])
+        now = _now()
+        for tid, pid, adv, ad_id, vid in keys:
+            c.execute(
+                "UPDATE upload_targets SET status='pending', attempts=0, material_id='', "
+                "error='', updated_at=? WHERE task_id=? AND product_id=? AND advertiser_id=? "
+                "AND ad_id=? AND video_id=? AND status='skipped_already_present'",
+                (now, tid, pid, adv, ad_id, vid),
+            )
+    except Exception:
+        # 迁移失败不能影响服务启动；旧记录保留原样
+        pass
 
 
 # ---------- tasks ----------

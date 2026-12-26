@@ -766,6 +766,40 @@ class UploadQueueServiceTest(UploadTargetsTestBase):
         self.assertEqual(row["attempts"], 2)
 
 
+class LegacySkipMigrationTest(UploadTargetsTestBase):
+    def test_legacy_existing_material_skip_requeued_plan_unavailable_kept(self) -> None:
+        """旧版“素材已存在预跳过”迁移为待回传；计划不可用/授权失效的真跳过保留。"""
+        self.seed("t_leg")
+        storage.upsert_upload_targets([
+            {"task_id": "t_leg", "product_id": "P1", "advertiser_id": "A1",
+             "ad_id": "AD1", "video_id": "v1", "file_path": "/tmp/v1.mp4",
+             "status": "skipped_already_present"},
+            {"task_id": "t_leg", "product_id": "P1", "advertiser_id": "A1",
+             "ad_id": "AD2", "video_id": "v2", "file_path": "/tmp/v2.mp4",
+             "status": "skipped_already_present"},
+        ])
+        storage.record_uploaded_material(
+            "t_leg", "P1", "/tmp/v1.mp4", name="v1.mp4", video_id="v1",
+            advertiser_id="A1", status="skipped_already_present",
+            message="计划素材列表已存在 v1.mp4，跳过", ad_id="AD1")
+        storage.record_uploaded_material(
+            "t_leg", "P1", "/tmp/v2.mp4", name="v2.mp4", video_id="v2",
+            advertiser_id="A1", status="skipped_already_present",
+            message="全域投放授权已失效，跳过", ad_id="AD2")
+
+        storage.init_db()  # 启动迁移
+
+        rows = {r["video_id"]: r for r in storage.list_upload_targets("t_leg")}
+        self.assertEqual(rows["v1"]["status"], "pending")
+        self.assertEqual(rows["v2"]["status"], "skipped_already_present")
+        with storage.conn() as c:
+            mats = [dict(r) for r in c.execute(
+                "SELECT video_id, status, message FROM materials WHERE task_id='t_leg'"
+            ).fetchall()]
+        self.assertEqual(len(mats), 1)
+        self.assertEqual(mats[0]["video_id"], "v2")
+
+
 def tearDownModule() -> None:
     """全部测试类跑完后清理临时库目录。"""
     shutil.rmtree(_TMP_DIR, ignore_errors=True)
