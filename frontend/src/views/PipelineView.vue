@@ -330,6 +330,7 @@ const compassAccount = computed(() => {
 })
 const uploadMax = computed(() => Math.max(1, Number(status.value?.upload_max) || 20))
 const resettingIssues = ref(false)
+const rerunningIssues = ref(false)
 
 // 步骤条：只展示 3 个用户关心的阶段
 const stepItems = computed(() => [
@@ -974,6 +975,59 @@ async function resetUploadIssues() {
   }
 }
 
+// 异常项一键重跑：重置回传异常；损坏源视频标记为需重下并联动补跑下载，随后自动补跑回传
+async function rerunIssues() {
+  if (pipeline.running || resettingIssues.value || rerunningIssues.value) return
+  const tid = String(currentTask.value || pipeline.taskId || '')
+  if (!tid) {
+    err.value = '请先在下方结果区选择一个任务'
+    return
+  }
+  err.value = ''
+  msg.value = ''
+  rerunningIssues.value = true
+  const tdate = String(detail.value?.task?.date || '')
+  if (tdate) runDate.value = tdate
+  try {
+    const r = await jpost(`/api/tasks/${tid}/rerun-issues`, {})
+    await refreshResult(true)
+    const removed = Number(r.corrupt_videos_removed) || 0
+    const reset = Number(r.reset_uploads) || 0
+    if (!removed && !reset) {
+      msg.value = r.summary || '没有发现可重跑的异常项'
+      return
+    }
+    if (removed > 0) {
+      msg.value = `已移除 ${removed} 支损坏源视频并重置异常回传 ${reset} 项，开始补跑下载缺失视频…`
+      if (!compassAccount.value) {
+        msg.value += '；未配置罗盘账号，请到「账号分配」设置罗盘账号后手动点「补跑下载」'
+        return
+      }
+      if (!runAccount.value) {
+        msg.value += '；未选择巨量主账号，请先选择后手动点「补跑下载」'
+        return
+      }
+      rerunningIssues.value = false
+      await runPipeline('download')
+      await refreshResult(true)
+      if (err.value) return
+      // 补跑下载结束后尚未自动回传（停在确认阶段）时，继续自动补跑回传
+      if (pipeline.awaitUpload || pipeline.stage === 'confirm') {
+        msg.value = '损坏视频已补跑下载，继续补跑回传…'
+        await runPipeline('upload')
+      }
+      return
+    }
+    rerunningIssues.value = false
+    msg.value = `已重置异常回传 ${reset} 项，开始补跑回传…`
+    await runPipeline('upload')
+  } catch (e) {
+    err.value = e.message || String(e)
+  } finally {
+    rerunningIssues.value = false
+  }
+}
+
 async function reloadManageTasks() {
   try {
     const t = await jget('/api/tasks?limit=500')
@@ -1210,11 +1264,14 @@ onBeforeUnmount(() => {
           <button class="btn" @click="confirmUpload"><Icon name="upload" :size="15" />回传已下载的视频</button>
           <span class="small muted">仅回传当前任务已下载、尚未上传的视频</span>
         </div>
-        <div v-if="(stat.failed + stat.rejected) > 0 && !pipeline.running" class="row tight" style="margin-top: 8px">
-          <button class="btn" :disabled="resettingIssues" @click="resetUploadIssues">
+        <div v-if="(stat.failed + stat.rejected + stat.pending) > 0 && !pipeline.running" class="row tight" style="margin-top: 8px">
+          <button class="btn" :disabled="resettingIssues || rerunningIssues" @click="resetUploadIssues">
             <Icon name="refresh" :size="14" />{{ resettingIssues ? '重置中…' : `重置异常回传项（${stat.failed + stat.rejected}）` }}
           </button>
-          <span class="small muted">修好 ffmpeg / 启用计划后，把失败、规格不符、无计划项恢复为待回传再重试</span>
+          <button class="btn primary" :disabled="resettingIssues || rerunningIssues" @click="rerunIssues">
+            <Icon name="refresh" :size="14" />{{ rerunningIssues ? '重跑中…' : `重跑异常项（${stat.failed + stat.rejected + stat.pending}）` }}
+          </button>
+          <span class="small muted">自动重置异常回传；损坏源视频转入备份并联动补跑下载缺失视频，随后补跑回传（已成功项跳过）</span>
         </div>
       </div>
     </section>

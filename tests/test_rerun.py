@@ -409,6 +409,59 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         self.assertEqual(len(f2["upload"]["issues"]), 0)
         self.assertEqual(f2["videos"][0]["upload_status"], "pending")
 
+    def test_rerun_issues_marks_corrupt_video_for_redownload(self) -> None:
+        # 异常项一键重跑：损坏源视频转存备份并移出记录，对应商品重置为待下载；其它失败项重置为待回传
+        from unittest import mock
+        tid = "t_rerun_issues"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "orders": 2},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 2},
+        ])
+        f_bad = self._mkv("bad.mp4")
+        f_ok = self._mkv("ok.mp4")
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "bad", "file": f_bad},
+            {"product_id": "P1", "video_id": "ok", "file": f_ok},
+        ])
+        storage.upsert_download(tid, "P1", status="done", download_status="complete",
+                                video_count=2, downloaded_videos=2, target_videos=2)
+        storage.record_uploaded_material(
+            tid, "P1", f_bad, name="bad.mp4", video_id="bad", advertiser_id="A1",
+            status="rejected_spec", ad_id="AD1",
+            message="本地预处理失败，未上传：源视频文件不完整：标称 74.6s，实际仅能解码 2.5s",
+        )
+        storage.record_uploaded_material(
+            tid, "P1", f_ok, name="ok.mp4", video_id="ok", advertiser_id="A1",
+            status="failed", ad_id="AD1", message="当前为已暂停，请先启用计划",
+        )
+        backup_root = Path(self._vid_dir) / "data"
+        with mock.patch.object(self.main.config, "DATA_DIR", backup_root):
+            out = self.main.api_rerun_issues(tid)
+        self.assertEqual(out["corrupt_videos_removed"], 1)
+        self.assertTrue(out["redownload_required"])
+        self.assertEqual(out["redownload_pids"], ["P1"])
+        # 坏文件已移出下载目录（转存备份），好文件保留；videos 表只剩好视频
+        self.assertFalse(os.path.exists(f_bad))
+        self.assertTrue(os.path.exists(f_ok))
+        backups = list((backup_root / "corrupt_backup" / tid).rglob("bad.mp4"))
+        self.assertEqual(len(backups), 1)
+        rows = storage.list_videos(tid)
+        self.assertEqual([str(r["video_id"]) for r in rows], ["ok"])
+        # 对应商品下载状态重置为待下载，且仍保留目标数以便只补缺失的 1 支
+        d = storage.get_download(tid, "P1")
+        self.assertEqual(str(d.get("status") or ""), "pending")
+        self.assertEqual(str(d.get("download_status") or ""), "")
+        self.assertEqual(int(d.get("target_videos") or 0), 2)
+        self.assertEqual(int(d.get("video_count") or 0), 1)
+        # 其它失败项也被重置为待回传
+        flows = self.main._build_product_flows(tid)
+        vs = {v["video_id"]: v["upload_status"] for v in flows["products"][0]["videos"]}
+        self.assertEqual(vs.get("ok"), "pending")
+        self.assertNotIn("bad", vs)
+
 
 if __name__ == "__main__":
     unittest.main()
