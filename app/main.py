@@ -583,6 +583,7 @@ class CreateTaskBody(BaseModel):
     date: Optional[str] = None  # YYYY-MM-DD，默认昨天
     account: Optional[str] = None  # 用哪个账户(profile)的登录态取数；None=默认账户
     rerun: bool = False  # 补跑：复用该日期任务并重置未完成下载/异常回传（含 failed 任务）
+    rerun_mode: Optional[str] = None  # 补跑范围：all（默认）| download（只补下载）| upload（只补回传）
 
 
 class UploadBody(BaseModel):
@@ -1700,7 +1701,7 @@ def api_login_check(account: Optional[str] = None):
 
 
 @app.get("/api/env/verify")
-def api_env_verify(account: Optional[str] = None):
+def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
     """一键验证当前环境/账号：Chrome、profile、千川、罗盘店铺、额度。
 
     只读为主（会导航读取页面，不消耗视频地址额度）；任何未知值返回 None/空，
@@ -1801,23 +1802,24 @@ def api_env_verify(account: Optional[str] = None):
         except Exception:  # noqa: BLE001
             pass
 
-        from .browser.compass_identity import resolve_compass_identity, save_identity
-        try:
-            ident = resolve_compass_identity(session, force=True)
-            save_identity(chosen, ident)
-            compass["shop_id"] = ident.get("shop_id")
-            compass["shop_name"] = ident.get("shop_name")
-            compass["ok"] = bool(compass["ok"] or ident.get("ok"))
-        except Exception as e:  # noqa: BLE001
-            errors.append("罗盘身份: " + str(e)[:160])
+        if need_compass:
+            from .browser.compass_identity import resolve_compass_identity, save_identity
+            try:
+                ident = resolve_compass_identity(session, force=True)
+                save_identity(chosen, ident)
+                compass["shop_id"] = ident.get("shop_id")
+                compass["shop_name"] = ident.get("shop_name")
+                compass["ok"] = bool(compass["ok"] or ident.get("ok"))
+            except Exception as e:  # noqa: BLE001
+                errors.append("罗盘身份: " + str(e)[:160])
 
-        try:
-            from .browser.compass_accounts import read_preview_remaining
-            remaining = read_preview_remaining(session)
-            quota = {"remaining": remaining,
-                     "source": ("page" if remaining is not None else "unknown")}
-        except Exception as e:  # noqa: BLE001
-            errors.append("额度读取: " + str(e)[:160])
+            try:
+                from .browser.compass_accounts import read_preview_remaining
+                remaining = read_preview_remaining(session)
+                quota = {"remaining": remaining,
+                         "source": ("page" if remaining is not None else "unknown")}
+            except Exception as e:  # noqa: BLE001
+                errors.append("额度读取: " + str(e)[:160])
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
@@ -1855,7 +1857,7 @@ def api_env_verify(account: Optional[str] = None):
             qianchuan_candidates = []
 
     # 罗盘与千川账号隔离：若当前巨量账号没有罗盘登录态，从人工分类为「罗盘」的账号里找可用店铺。
-    if not (compass.get("ok") and (compass.get("shop_id") or compass.get("shop_name"))):
+    if need_compass and not (compass.get("ok") and (compass.get("shop_id") or compass.get("shop_name"))):
         try:
             from .browser.compass_accounts import build_profile_views
             views = {v.profile: v for v in build_profile_views()}
@@ -1902,28 +1904,31 @@ def api_env_verify(account: Optional[str] = None):
             _chk("千川主体", True, f"{len(_orgs)} 个：{_orgs_txt}")
         else:
             _chk("千川主体", False, "已登录但未自动识别到主体账号（组织/ebpid），无法确定取数主体")
-    if compass.get("ok"):
-        cp_name = compass.get("profile") or chosen
-        cp_shop = compass.get("shop_name") or compass.get("shop_id") or ""
-        _chk("罗盘登录", True, f"{cp_name} · {cp_shop}".strip(" ·"))
-    else:
-        _chk("罗盘登录", False, "未找到可用罗盘账号（请在「账号分配」把已登录罗盘的用户设为「罗盘」）")
-    if compass.get("shop_id") or compass.get("shop_name"):
-        _chk("罗盘店铺", True, f"{compass.get('shop_name') or ''} {compass.get('shop_id') or ''}".strip())
-    else:
-        _chk("罗盘店铺", False, "未从罗盘账号读取到店铺（请确认罗盘账号已登录并识别到店铺）")
-    if quota.get("remaining") is not None:
-        _chk("视频地址额度", True, f"剩余 {quota['remaining']}（{quota.get('source')}）")
-    else:
-        checks.append({"name": "视频地址额度", "ok": False,
-                       "detail": "页面未展示或未读取到，未知（不虚构）"})
+    if need_compass:
+        if compass.get("ok"):
+            cp_name = compass.get("profile") or chosen
+            cp_shop = compass.get("shop_name") or compass.get("shop_id") or ""
+            _chk("罗盘登录", True, f"{cp_name} · {cp_shop}".strip(" ·"))
+        else:
+            _chk("罗盘登录", False, "未找到可用罗盘账号（请在「账号分配」把已登录罗盘的用户设为「罗盘」）")
+        if compass.get("shop_id") or compass.get("shop_name"):
+            _chk("罗盘店铺", True,
+                 f"{compass.get('shop_name') or ''} {compass.get('shop_id') or ''}".strip())
+        else:
+            _chk("罗盘店铺", False, "未从罗盘账号读取到店铺（请确认罗盘账号已登录并识别到店铺）")
+        if quota.get("remaining") is not None:
+            _chk("视频地址额度", True, f"剩余 {quota['remaining']}（{quota.get('source')}）")
+        else:
+            checks.append({"name": "视频地址额度", "ok": False,
+                           "detail": "页面未展示或未读取到，未知（不虚构）"})
 
-    ok = bool(qianchuan.get("ok") and compass.get("ok")
-              and (compass.get("shop_id") or compass.get("shop_name"))
-              and (qianchuan.get("orgs") or []))
+    ok = bool(qianchuan.get("ok") and (qianchuan.get("orgs") or [])
+              and (not need_compass or (
+                  compass.get("ok") and (compass.get("shop_id") or compass.get("shop_name")))))
     return {
         "ok": ok,
         "account": chosen,
+        "need_compass": bool(need_compass),
         "compass_account": compass.get("profile") or "",
         "current_profile": current,
         "profiles": [{"name": r.get("name"), "display_name": r.get("display_name"),
@@ -3151,30 +3156,52 @@ def api_create_task(body: CreateTaskBody):
         )
     # 同一业务日期已有取数结果时复用已有任务：下载/回传按任务状态幂等跳过，
     # 避免当天已处理的数据被二次下载或二次上传。
-    # 补跑（rerun）：隔日额度刷新后，复用该日期任务（含 failed），重置未完成下载与异常回传，
-    # 重新下载缺失视频并补传；成功终态/已下载完成的商品仍幂等跳过。
+    # 补跑（rerun）：适用于任意日期（含今天/历史日期），复用该日期已有任务（含 failed），
+    # rerun_mode=download 只重置未完成下载；upload 只重置异常回传并直接补传；all 两者都重置。
+    # 已下载完成/已成功回传项仍幂等跳过。
     if body.rerun:
+        rerun_mode = str(body.rerun_mode or "all").strip().lower() or "all"
+        if rerun_mode not in ("all", "download", "upload"):
+            raise HTTPException(400, "rerun_mode 只能是 all / download / upload")
         existing_rerun = storage.find_rerun_task_by_date(biz_date)
-        if existing_rerun:
-            tid = existing_rerun["id"]
+        if not existing_rerun:
+            raise HTTPException(
+                404,
+                f"业务日期 {biz_date} 没有已有取数任务，无法补跑；请先点「一键开始」完成取数",
+            )
+        tid = existing_rerun["id"]
+        _dl_reset = 0
+        _other_reset = 0
+        _up_reset = 0
+        if rerun_mode in ("all", "download"):
             _dl_reset = storage.prepare_downloads_for_rerun(tid)
             _other_reset = storage.clear_same_date_blocking_downloads(biz_date, tid)
             try:
                 storage.reset_running_upload_targets(tid)
             except Exception:  # noqa: BLE001
                 pass
+        if rerun_mode in ("all", "upload"):
+            try:
+                storage.reset_running_upload_targets(tid)
+            except Exception:  # noqa: BLE001
+                pass
             _up_reset = storage.reset_upload_issue_targets(tid, include_failed=True)
             storage.reset_upload_issue_materials(tid)
-            storage.update_task(
-                tid, status="partial",
-                message=(f"补跑已重置：未完成下载 {_dl_reset} 项、异常回传 {_up_reset} 项，"
-                         f"等待重新下载缺失视频并补传"),
-            )
-            _LOG.info("补跑重置任务 task=%s date=%s downloads=%d uploads=%d same_date_other=%d",
-                      tid, biz_date, _dl_reset, _up_reset, _other_reset)
-            return {"task_id": tid, "date": biz_date, "account": body.account,
-                    "reused": True, "rerun": True,
-                    "reset_downloads": _dl_reset, "reset_uploads": _up_reset}
+        if rerun_mode == "upload":
+            _msg = (f"补跑回传已重置：异常回传 {_up_reset} 项，"
+                    f"等待重新上传已下载视频（已完成项跳过）")
+        elif rerun_mode == "download":
+            _msg = (f"补跑下载已重置：未完成下载 {_dl_reset} 项，"
+                    f"等待重新下载缺失视频")
+        else:
+            _msg = (f"补跑已重置：未完成下载 {_dl_reset} 项、异常回传 {_up_reset} 项，"
+                    f"等待重新下载缺失视频并补传")
+        storage.update_task(tid, status="partial", message=_msg)
+        _LOG.info("补跑重置任务 task=%s date=%s mode=%s downloads=%d uploads=%d same_date_other=%d",
+                  tid, biz_date, rerun_mode, _dl_reset, _up_reset, _other_reset)
+        return {"task_id": tid, "date": biz_date, "account": body.account,
+                "reused": True, "rerun": True, "rerun_mode": rerun_mode,
+                "reset_downloads": _dl_reset, "reset_uploads": _up_reset}
     existing = storage.find_task_by_date(biz_date, body.account or "")
     if existing:
         return {"task_id": existing["id"], "date": biz_date,
