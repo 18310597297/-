@@ -641,14 +641,50 @@ def _tab_permission_blocked(tab) -> str:
     return ""
 
 
+QUOTA_API_PATH = "/compass_api/shop/common/competition/get_view_quota"
+
+
+def _probe_remaining_by_quota_api(session, tab):
+    """用该标签所属用户(profile)自己的登录态直接查罗盘额度接口。
+
+    返回 (remaining, "quota_api")；接口失败/未返回剩余额度返回 (None, "")。
+    这是每个 Chrome 用户独立账号（即使同名/同 shop_id）自己的真实剩余额度，
+    不依赖任何视频 ref，不会串用其它账号的 ref，也不会消耗视频预览额度。
+    """
+    try:
+        j = session.fetch_json(QUOTA_API_PATH, method="GET", timeout=12000, tab=tab)
+    except Exception as e:  # noqa: BLE001
+        _LOG.info("额度 API 探测异常 err=%s", str(e).splitlines()[0][:120])
+        return None, ""
+    if not isinstance(j, dict):
+        return None, ""
+    data = j.get("data")
+    if isinstance(data, dict):
+        for k in ("remaining_cnt", "remaining_count", "remaining", "view_quota", "quota"):
+            v = data.get(k)
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)):
+                return int(v), "quota_api"
+            if isinstance(v, str) and v.strip().isdigit():
+                return int(v.strip()), "quota_api"
+    _LOG.info("额度 API 未返回剩余额度 st=%s msg=%s",
+              j.get("st"), str(j.get("msg") or "")[:100])
+    return None, ""
+
+
 def _probe_remaining_by_cached_ref(session, tab, shop_id):
     """真实接口探测店铺今日剩余额度，返回 (remaining, source)。
 
-    优先用该店铺当天已下载视频的 ref（当天同 ref 命中缓存，不扣次数）；
-    若该店铺当天没用过 ref，则依次用当天任意 ref、历史任意 ref 调
-    entity_by_ref 实时取 remaining_cnt（可能消耗 1 次额度，但可保证每个
-    已识别账号都经过接口实测，不靠旧台账猜 0）。
+    1) 先调用罗盘额度接口 get_view_quota（按当前用户自己的登录态，独立不串号）；
+    2) 接口不可用时再用该店铺当天已下载视频的 ref（当天同 ref 命中缓存，不扣次数）；
+    3) 若该店铺当天没用过 ref，则依次用当天任意 ref、历史任意 ref 调
+       entity_by_ref 实时取 remaining_cnt（可能消耗 1 次额度，但可保证每个
+       已识别账号都经过接口实测，不靠旧台账猜 0）。
     """
+    rem_api, src_api = _probe_remaining_by_quota_api(session, tab)
+    if rem_api is not None:
+        return rem_api, src_api
     try:
         from datetime import datetime
 
@@ -922,7 +958,8 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             if ch.remaining is not None and int(ch.remaining) <= 0:
                 # 已登录但本用户额度用尽：保留通道信息，但不参与分片
                 ch.usable = False
-                src_txt = {"page": "页面", "entity_ref": "接口", "entity_ref_live": "接口实测"}.get(
+                src_txt = {"page": "页面", "quota_api": "接口", "entity_ref": "接口",
+                           "entity_ref_live": "接口实测"}.get(
                     ch.remaining_source, "实时探测")
                 ch.reason = f"{src_txt}显示今日剩余额度为 0，本通道不参与分片"
             elif read_remaining and ch.remaining is None:
