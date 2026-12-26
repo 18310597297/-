@@ -1741,49 +1741,37 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-if="flows.length" class="result-list">
-            <div class="result-filters">
-              <div class="field grow">
-                <label>搜索</label>
-                <input
-                  v-model.trim="resultFilter.keyword"
-                  type="search"
-                  placeholder="商品名称/ID、子账号、上级千川账号"
-                />
-              </div>
-              <div class="field">
-                <label>上级千川账号</label>
-                <select v-model="resultFilter.org">
-                  <option value="">全部上级千川账号</option>
-                  <option v-for="o in filterOrgs" :key="'fo-' + o" :value="o">{{ o }}</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>子账号</label>
-                <select v-model="resultFilter.sub">
-                  <option value="">全部子账号</option>
-                  <option v-for="o in filterSubaccounts" :key="'fs-' + o.value" :value="o.value">{{ o.label }}</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>回传状态</label>
-                <select v-model="resultFilter.upload">
-                  <option value="">全部回传状态</option>
-                  <option v-for="o in filterUploadStatuses" :key="'fu-' + o" :value="o">{{ o }}</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>下载状态</label>
-                <select v-model="resultFilter.download">
-                  <option value="">全部下载状态</option>
-                  <option v-for="o in filterDownloadStatuses" :key="'fd-' + o.value" :value="o.value">{{ o.label }}</option>
-                </select>
-              </div>
-              <div class="field" style="flex: 0 0 auto">
-                <label>&nbsp;</label>
-                <button class="btn sm" :disabled="!resultFilterActive" @click="resetResultFilters">重置</button>
-              </div>
+          <div v-if="flows.length" class="list-toolbar result-toolbar">
+            <div class="row tight result-filter-controls">
+              <input
+                v-model.trim="resultFilter.keyword"
+                class="input result-search"
+                type="search"
+                placeholder="搜索商品名称 / ID / 子账号 / 上级千川账号"
+              />
+              <select v-model="resultFilter.org" class="result-filter-select" title="按上级千川账号筛选">
+                <option value="">全部上级千川账号</option>
+                <option v-for="o in filterOrgs" :key="'fo-' + o" :value="o">{{ o }}</option>
+              </select>
+              <select v-model="resultFilter.sub" class="result-filter-select" title="按子账号筛选">
+                <option value="">全部子账号</option>
+                <option v-for="o in filterSubaccounts" :key="'fs-' + o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+              <select v-model="resultFilter.upload" class="result-filter-select" title="按回传状态筛选">
+                <option value="">全部回传状态</option>
+                <option v-for="o in filterUploadStatuses" :key="'fu-' + o" :value="o">{{ o }}</option>
+              </select>
+              <select v-model="resultFilter.download" class="result-filter-select" title="按下载状态筛选">
+                <option value="">全部下载状态</option>
+                <option v-for="o in filterDownloadStatuses" :key="'fd-' + o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+              <button class="btn ghost sm" :disabled="!resultFilterActive" @click="resetResultFilters">
+                <Icon name="refresh" :size="13" />重置
+              </button>
             </div>
+            <span class="small muted">筛选结果 {{ filteredRows.length }} / {{ resultRows.length }} 行</span>
+          </div>
+          <div v-if="flows.length" class="result-list">
             <div v-if="filteredRows.length" class="result-row result-head">
               <div class="col-shop">主账号 / 子账号</div>
               <div class="col-product">商品</div>
@@ -2114,17 +2102,22 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background: var(--bg-soft);
 }
-.result-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  align-items: flex-end;
-  padding: 12px 22px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-2);
+.result-toolbar {
+  padding: 10px 14px;
 }
-.result-filters .field { min-width: 150px; }
-.result-filters .field.grow { flex: 1 1 220px; min-width: 220px; }
+.result-filter-controls {
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.result-search {
+  width: 260px;
+  max-width: 100%;
+}
+.result-filter-select {
+  width: 150px;
+  max-width: 100%;
+}
 .filter-empty {
   display: flex;
   align-items: center;
