@@ -4466,6 +4466,14 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
     upload_stats = {"total": 0, "uploaded": 0, "failed": 0, "skipped": 0,
                     "rejected_spec": 0, "no_plan": 0}
     upload_stats_lock = threading.Lock()
+    # 自动回传实时进度（前端 steps/message 轮询 job.upload_live 实时同步）
+    live_lock = threading.Lock()
+    upload_live = {
+        "active": False, "phase": "", "product_id": "", "advertiser_id": "",
+        "processed": 0, "uploaded": 0, "skipped": 0,
+        "rejected_spec": 0, "failed": 0, "no_plan": 0,
+    }
+    dl_ui = {"active": False, "txt": ""}
     upload_tab_box: Dict[str, object] = {"tab": None}
     upload_account_box = {"name": ""}
     try:
@@ -4490,8 +4498,17 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         for pid in pids:
             storage.upsert_download(task_id, pid, status="running", message="", mode="video")
+        with live_lock:
+            upload_live.update({
+                "active": False, "phase": "", "product_id": "", "advertiser_id": "",
+                "processed": 0, "uploaded": 0, "skipped": 0,
+                "rejected_spec": 0, "failed": 0, "no_plan": 0,
+            })
+        dl_ui["active"] = True
+        dl_ui["txt"] = ""
         _set_job(task_id, stage="download", running=True, total=len(targets), done=0,
                  progress=None, channels=[], source=src,
+                 upload_live=dict(upload_live), auto_upload=False, upload={},
                  message=f"{_src_txt}多标签并行下载：正在发现罗盘下载通道…（共 {len(targets)} 个"
                          f"（子账号×商品）目标，日期 {begin_date}~{end_date}）")
 
@@ -4731,6 +4748,48 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         progress_state: Dict[str, dict] = {}
         dl_stats = {"downloaded": 0, "failed": 0}
 
+        def _upload_live_snapshot() -> dict:
+            with live_lock:
+                return dict(upload_live)
+
+        def _compose_live_message() -> str:
+            """下载进度 + 逐商品回传进度合并为一条实时状态（两阶段并发时都可见）。"""
+            ul = _upload_live_snapshot()
+            dl_txt = str(dl_ui.get("txt") or "")
+            up_txt = ""
+            if ul.get("active") or int(ul.get("processed") or 0) > 0:
+                parts = [f"逐商品回传中：已处理 {int(ul.get('processed') or 0)} 条",
+                         f"成功 {int(ul.get('uploaded') or 0)}",
+                         f"跳过已存在 {int(ul.get('skipped') or 0)}"]
+                if int(ul.get("rejected_spec") or 0):
+                    parts.append(f"规格不符 {int(ul.get('rejected_spec') or 0)}")
+                if int(ul.get("failed") or 0):
+                    parts.append(f"失败 {int(ul.get('failed') or 0)}")
+                if int(ul.get("no_plan") or 0):
+                    parts.append(f"无计划 {int(ul.get('no_plan') or 0)}")
+                cur_pid = str(ul.get("product_id") or "")
+                if cur_pid:
+                    cur_adv = str(ul.get("advertiser_id") or "")
+                    cur = f"当前 商品 {cur_pid}" + (f"（子账号 {cur_adv}）" if cur_adv else "")
+                    parts.append(cur)
+                if ul.get("phase") == "preparing":
+                    parts.append("准备上传")
+                elif ul.get("phase") == "uploading":
+                    parts.append("上传中")
+                up_txt = "；".join(parts)
+            if dl_txt and up_txt:
+                return f"{dl_txt}；{up_txt}"
+            return dl_txt or up_txt
+
+        def _push_live(extra: Optional[dict] = None) -> None:
+            kw: Dict[str, object] = {"upload_live": _upload_live_snapshot()}
+            live_msg = _compose_live_message()
+            if live_msg:
+                kw["message"] = live_msg
+            if extra:
+                kw.update(extra)
+            _set_job(task_id, **kw)
+
         def _on_progress(ev):
             try:
                 if not isinstance(ev, dict):
@@ -4758,9 +4817,11 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 msg_now = (f"{_src_txt}多标签并行下载中：通道 {len(active_channels)}，并发 {conc}；"
                            f"已下载 {dl_stats['downloaded']}，失败/跳过 {dl_stats['failed']}；"
                            + (f"{who} " if who else "") + (detail_txt or "处理中"))
+                dl_ui["active"] = True
+                dl_ui["txt"] = msg_now
                 pstate = ({"multi": True, "accounts": dict(progress_state)} if who
                           else {"multi": False, "account": acc_name, **ev})
-                _set_job(task_id, progress=pstate, message=msg_now)
+                _push_live({"progress": pstate})
             except Exception:  # noqa: BLE001
                 pass
 
@@ -4886,7 +4947,22 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                           "total_plans": upload_stats["total"],
                           "done_plans": upload_stats["total"],
                           "auto": True}
-            _set_job(task_id, upload=up_now)
+                up_counts = {k: int(upload_stats[k]) for k in
+                             ("total", "uploaded", "failed", "skipped", "rejected_spec")}
+            with live_lock:
+                upload_live.update({
+                    "active": True, "phase": "uploading",
+                    "processed": up_counts["total"],
+                    "uploaded": up_counts["uploaded"],
+                    "skipped": up_counts["skipped"],
+                    "rejected_spec": up_counts["rejected_spec"],
+                    "failed": up_counts["failed"],
+                })
+                if not upload_live.get("product_id"):
+                    upload_live["product_id"] = pid
+                if adv:
+                    upload_live["advertiser_id"] = adv
+            _push_live({"upload": up_now})
 
         def _product_upload_owners(pid: str) -> List[dict]:
             """商品回传归属：取数 products 中该商品的有单子账号；多账号时全部保留。"""
@@ -4926,6 +5002,12 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 vids.append({"file": fp, "video_id": local_id})
             if not vids:
                 return
+            with live_lock:
+                upload_live.update({
+                    "active": True, "phase": "preparing",
+                    "product_id": pid, "advertiser_id": "",
+                })
+            _push_live()
             from .upload_queue import build_product_upload_targets, UploadQueueService
             ts = build_product_upload_targets(
                 task_id, pid, vids,
@@ -4938,6 +5020,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 for v in vids:
                     with upload_stats_lock:
                         upload_stats["no_plan"] += 1
+                    with live_lock:
+                        upload_live["no_plan"] = int(upload_live.get("no_plan") or 0) + 1
+                        upload_live["processed"] = int(upload_live.get("processed") or 0) + 1
                     _record_upload_result(
                         pid, "", "", v["file"], v["video_id"],
                         {"status": "failed", "message": msg},
@@ -4962,6 +5047,12 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         outs.append(r)
                     return outs
                 pairs: List[Tuple[dict, dict]] = []
+                with live_lock:
+                    upload_live.update({
+                        "active": True, "phase": "uploading",
+                        "product_id": pid, "advertiser_id": adv,
+                    })
+                _push_live()
                 if len(items) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
                     try:
                         brs = upload_plan_mod.upload_plan_batch(
@@ -4990,6 +5081,10 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     outs.append(rr)
                 return outs
 
+            with live_lock:
+                upload_live.update({"active": True, "phase": "uploading",
+                                    "product_id": pid})
+            _push_live()
             svc = UploadQueueService(
                 task_id, _batch_upload, max_workers=1, max_attempts=3)
             ust = svc.run_pending()
@@ -5036,6 +5131,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 if res.get("videos"):
                     nonlocal upload_thread
                     if upload_thread is None:
+                        with live_lock:
+                            upload_live.update({"active": True, "phase": "preparing"})
+                        _push_live()
                         upload_thread = threading.Thread(
                             target=_upload_worker, name=f"auto-upload-{task_id[:8]}", daemon=True)
                         upload_thread.start()
@@ -5175,6 +5273,12 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 if _need:
                     _pending_upload_items.append({"product_id": _pid0, "videos": _vids})
             if _pending_upload_items:
+                with live_lock:
+                    upload_live.update({
+                        "active": True, "phase": "preparing",
+                        "product_id": "", "advertiser_id": "",
+                    })
+                _push_live()
                 upload_thread = threading.Thread(
                     target=_upload_worker, name=f"auto-upload-{task_id[:8]}", daemon=True)
                 upload_thread.start()
@@ -5190,8 +5294,10 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         # 活跃罗盘窗口数始终不超过并发上限，不会一次打开全部用户。
         # 无可用下载额度/通道时跳过多轮下载，但保留上面的历史待回传队列继续执行。
         if no_channel_error:
-            _set_job(task_id, message=(
-                f"{_src_txt}下载额度不足/通道不可用，跳过下载，先检查并执行未完成的回传任务…"))
+            dl_ui["active"] = False
+            dl_ui["txt"] = (
+                f"{_src_txt}下载额度不足/通道不可用，跳过下载，先检查并执行未完成的回传任务…")
+            _push_live()
         round_targets = list(targets)
         active_channels = list(active_channels)
         round_details: List[dict] = []
@@ -5335,6 +5441,17 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
 
         # 下载结束：等待已入队的逐商品自动回传收尾
         if upload_thread is not None and upload_queue is not None:
+            dl_ui["active"] = False
+            dl_ui["txt"] = f"{_src_txt}下载阶段已完成"
+            if upload_thread.is_alive():
+                with live_lock:
+                    upload_live["active"] = True
+                    if not upload_live.get("phase"):
+                        upload_live["phase"] = "uploading"
+                # 下载阶段已完成，切换 job 阶段为 upload，前端步骤条实时显示「回传千川」进行中
+                _set_job(task_id, stage="upload", running=True,
+                         upload_live=_upload_live_snapshot(),
+                         message=_compose_live_message() or "下载完成，正在逐商品自动回传…")
             upload_queue.put(None)
             upload_thread.join(timeout=1200)
             if upload_thread.is_alive():
@@ -5345,6 +5462,9 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 _LOG.warning(
                     "自动回传线程未在等待时间内结束，已停止新增回传并保留剩余目标待补跑 task=%s",
                     task_id)
+            with live_lock:
+                upload_live["active"] = False
+                upload_live["phase"] = "done"
 
         # 额度台账：按用户(profile)分别记账（同名/同店铺的不同用户不合并）
         for ch in detail.get("channels") or []:
@@ -5452,7 +5572,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
             _set_job(task_id, stage=job_stage, running=False, message=summary_msg,
                      error=summary_msg[:1000], shops=len(usable), concurrency=conc,
                      source=src, channels=[], pending_targets=[],
-                     upload=up_summary, auto_upload=(upload_thread is not None))
+                     upload=up_summary, auto_upload=(upload_thread is not None),
+                     upload_live=_upload_live_snapshot())
             return
         storage.update_task(task_id, status=final_status, stage="upload_done"
                             if upload_thread is not None else "download_done",
@@ -5462,6 +5583,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                  channels=list(detail.get("channels") or []),
                  pending_targets=pending,
                  upload=up_summary, auto_upload=(upload_thread is not None),
+                 upload_live=_upload_live_snapshot(),
                  detail={k: detail.get(k) for k in ("done", "no_data", "failed", "skipped",
                                                      "videos_downloaded", "skipped_existing",
                                                      "bytes", "quota", "concurrency", "shops")})
@@ -6240,7 +6362,15 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                     }])
                 except Exception:  # noqa: BLE001
                     pass
-            _set_job(task_id, upload={
+            up_total = max(len(planned), len(results))
+            up_msg = (f"千川回传中：已处理 {len(results)}/{up_total} 条，"
+                      f"成功 {uploaded}，跳过已存在 {skipped}，"
+                      f"规格不符 {rejected}，失败 {failed}")
+            if r.get("product_id"):
+                up_msg += f"；当前 商品 {r.get('product_id')}"
+                if r.get("advertiser_id"):
+                    up_msg += f"（子账号 {r.get('advertiser_id')}）"
+            _set_job(task_id, message=up_msg, upload={
                 "target": "plan", "dry_run": False,
                 "total_plans": len(planned), "done_plans": len(results),
                 "uploaded": uploaded, "failed": failed, "skipped": skipped,
@@ -6504,11 +6634,14 @@ def api_upload(task_id: str, body: UploadBody):
     _set_job(
         task_id,
         stage="upload", running=True, error=None,
+        message="千川回传任务已提交，正在准备上传…",
         progress={"phase": "upload", "target": target, "dry_run": bool(body.dry_run),
                   "message": "上传任务已提交，后台执行中…"},
         upload={"target": target, "dry_run": bool(body.dry_run),
                 "total_plans": 0, "done_plans": 0, "uploaded": 0,
                 "failed": 0, "skipped": 0, "current": None},
+        upload_live={"active": True, "phase": "preparing", "processed": 0,
+                     "uploaded": 0, "skipped": 0, "rejected_spec": 0, "failed": 0},
     )
     storage.update_task(task_id, stage="upload", status="running")
 

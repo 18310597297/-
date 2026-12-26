@@ -154,14 +154,21 @@ function derivePipelineFromTask() {
 
 function applyRunningJob(j) {
   const s = String(j.stage || '')
+  const live = j.upload_live || {}
+  const uploadActive = !!live.active || Number(live.processed || 0) > 0
   restoringPipeline = true
   if (s === 'upload') {
     pipeline.stage = 'upload'
     pipeline.steps = { fetch: 'done', download: 'done', upload: 'running' }
   } else if (s.includes('download') || s === 'batch') {
     pipeline.stage = 'download'
-    pipeline.steps = { fetch: 'done', download: 'running', upload: 'idle' }
-  } else {
+    // 下载与逐商品自动回传可能并发：回传已开始时同时把回传步骤标为进行中
+    pipeline.steps = {
+      fetch: 'done',
+      download: 'running',
+      upload: uploadActive ? 'running' : 'idle',
+    }
+  } else if (s === 'fetch') {
     pipeline.stage = 'fetch'
     pipeline.steps = { fetch: 'running', download: 'idle', upload: 'idle' }
   }
@@ -180,7 +187,7 @@ function stopResumePoll() {
 function startResumePoll() {
   if (resumeTimer) return
   resumeTimer = setInterval(async () => {
-    await refreshDetail()
+    await refreshResult(true)
     const j = detail.value?.job || {}
     if (j.running) {
       applyRunningJob(j)
@@ -514,28 +521,32 @@ async function refreshDetail() {
   }
 }
 
-async function refreshResult() {
+async function refreshResult(quiet = false) {
   if (!currentTask.value) {
     detail.value = null
     flows.value = []
     pending.value = null
-    return
+    return false
   }
-  resultBusy.value = true
+  if (!quiet) resultBusy.value = true
+  let ok = true
   try {
     const [d, f, p] = await Promise.all([
       jget(`/api/tasks/${currentTask.value}`).catch(() => null),
       jget(`/api/tasks/${currentTask.value}/product-flows`).catch(() => null),
       jget(`/api/tasks/${currentTask.value}/pending-uploads`).catch(() => null),
     ])
+    if (!d) ok = false
     detail.value = d
     flows.value = f?.products || []
     pending.value = p
   } catch (e) {
-    err.value = e.message
+    ok = false
+    if (!quiet) err.value = e.message
   } finally {
-    resultBusy.value = false
+    if (!quiet) resultBusy.value = false
   }
+  return ok
 }
 
 async function onTaskChange() {
@@ -586,7 +597,8 @@ async function waitJob(label) {
   // 不设 30 分钟前端超时（86 个商品 × 单通道可能跑很久），避免误报“等待超时”但后端仍在跑。
   while (Date.now() - started < 12 * 60 * 60 * 1000) {
     await sleep(2000)
-    const ok = await refreshDetail()
+    // 轮询明细 + 商品流 + 待回传统计：下载/回传状态与右侧统计实时同步，不等整批结束
+    const ok = await refreshResult(true)
     if (!ok) {
       if (Date.now() - lastOkAt > 30000) {
         throw new Error(`${label}状态获取失败（后端可能已重启）；请点击「一键开始」补跑，已完成部分会自动跳过`)
@@ -598,6 +610,20 @@ async function waitJob(label) {
     if (j.running) {
       sawRunning = true
       missingSince = 0
+      const s = String(j.stage || '')
+      const live = j.upload_live || {}
+      const uploadActive = !!live.active || Number(live.processed || 0) > 0
+      if (s === 'upload') {
+        pipeline.stage = 'upload'
+        pipeline.steps.fetch = 'done'
+        pipeline.steps.download = 'done'
+        pipeline.steps.upload = 'running'
+      } else if (s.includes('download') || s === 'batch') {
+        pipeline.stage = 'download'
+        pipeline.steps.fetch = 'done'
+        pipeline.steps.download = 'running'
+        if (uploadActive) pipeline.steps.upload = 'running'
+      }
       if (j.message) pipeline.message = j.message
       continue
     }
