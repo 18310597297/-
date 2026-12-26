@@ -277,8 +277,8 @@ onMounted(async () => {
   await load()
   try {
     scan.value = await jget('/api/profiles/scan')
+    // 只恢复正在进行的扫描进度；绝不自动发起扫描（避免仅打开页面就自行启动 Chrome）
     if (scan.value?.running) pollScan()
-    else if (!(scan.value?.results || []).length) await startScan()
   } catch {
     /* 扫描状态可选 */
   }

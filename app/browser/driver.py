@@ -296,6 +296,20 @@ class BrowserSession:
             except Exception:
                 pass
 
+    def detach(self) -> None:
+        """释放本会话只断开连接，不关闭 Chrome 进程（只关本会话的工作标签）。
+
+        多 profile 窗口并存时切换会话/任务结束保留浏览器时使用，避免误关用户其它罗盘窗口。
+        """
+        with self._lock:
+            page, self._page = self._page, None
+            work, self._work_tab = self._work_tab, None
+        if work is not None:
+            try:
+                work.close()
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------ 页面动作
 
     def goto(self, url: str, timeout: int = 60000) -> bool:

@@ -30,6 +30,13 @@ _ctx_cache: dict[tuple[int, str], str] = {}
 _aux_page = None
 _aux_lock = threading.Lock()
 
+# 当前 9223 Chrome 是否由本程序启动：
+# - True：程序启动的 Chrome（没有用户原有窗口），探测/任务结束后可安全关闭；
+# - False：用户原本就在运行的 Chrome（可能开着其它罗盘窗口），任何收尾都不得自动关闭。
+# _owned_pid 记录程序启动的 Chrome 主进程 PID，用于识别“程序 Chrome 被手动关闭后用户又重开了新 Chrome”。
+_program_owned = False
+_owned_pid: int | None = None
+
 
 def _get_aux_page():
     """浏览器级辅助连接（attach 一次，复用；绝不 quit 用户浏览器）。"""
@@ -161,6 +168,66 @@ def _first_profile() -> str:
     if ps:
         return ps[0]["name"]
     return "Default"
+
+
+def set_program_owned(owned: bool) -> None:
+    """记录当前 9223 Chrome 是否由本程序启动（供任务/探测收尾判断能否自动关闭）。"""
+    global _program_owned, _owned_pid
+    _program_owned = bool(owned)
+    _owned_pid = None
+
+
+def _chrome_pid_9223() -> int | None:
+    """读取 9223 调试端口 Chrome 主进程 PID（读不到返回 None）。"""
+    try:
+        import subprocess
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"name='chrome.exe' OR name='msedge.exe'\" | "
+             f"Where-Object {{ $_.CommandLine -match 'remote-debugging-port={config.CHROME_PORT}' "
+             "-and $_.CommandLine -notmatch '--type=' } | "
+             "Select-Object -ExpandProperty ProcessId -First 1"],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=8,
+        )
+        lines = [x.strip() for x in (r.stdout or "").splitlines() if x.strip()]
+        return int(lines[0]) if lines and lines[0].isdigit() else None
+    except Exception:
+        return None
+
+
+def is_program_owned() -> bool:
+    """当前 9223 Chrome 是否由本程序启动且仍在运行。
+
+    用户原本就开着的 Chrome 返回 False（收尾禁止自动关闭，避免误关其它罗盘窗口）；
+    端口已无 Chrome、或端口上的 Chrome 已换成用户重新打开的进程（PID 变化）时复位为 False。
+    """
+    global _program_owned, _owned_pid
+    if not _program_owned:
+        return False
+    if not port_alive(config.CHROME_PORT):
+        _program_owned = False
+        _owned_pid = None
+        return False
+    if _owned_pid is None:
+        pid = None
+        try:
+            cur = _current
+            pg = getattr(cur, "_page", None) if cur is not None else None
+            pid = int(getattr(pg, "process_id", 0) or 0) or None
+        except Exception:
+            pid = None
+        if pid is None:
+            pid = _chrome_pid_9223()
+        if pid:
+            _owned_pid = int(pid)
+        return True
+    cur_pid = _chrome_pid_9223()
+    if cur_pid is not None and cur_pid != _owned_pid:
+        # 原程序启动的 Chrome 已退出，当前端口上是用户重新打开的 Chrome：不再是本次拥有
+        _program_owned = False
+        _owned_pid = None
+        return False
+    return True
 
 
 def port_alive(port: int | None = None, host: str | None = None) -> bool:
@@ -348,7 +415,8 @@ def _session_alive(session: "BrowserSession | None") -> bool:
 
 
 def get_session(profile_name: str | None = None, headless: bool | None = None,
-                prefer_attach: bool = True, allow_attach: bool = False) -> BrowserSession:
+                prefer_attach: bool = True, allow_attach: bool = False,
+                mark_owned: bool = True) -> BrowserSession:
     """取得会话，**确保 9223 Chrome 运行在指定账户(profile)上**。
 
     简单模型（已实测）：
@@ -368,6 +436,8 @@ def get_session(profile_name: str | None = None, headless: bool | None = None,
     key = f"{name}::{hl}"
 
     with _lock:
+        if not mark_owned:
+            set_program_owned(False)
         # 已按目标账户启动且活着 → 复用（校验 Chrome/标签仍存活，避免复用已失效会话）
         if (_current is not None and _current_key == key
                 and _current_profile == name and _current.started
@@ -392,17 +462,26 @@ def get_session(profile_name: str | None = None, headless: bool | None = None,
             _current_key = f"ATTACH@{config.CHROME_PORT}"
             _current_profile = None
             return s
-        # 关掉自己的旧会话（attach 的浏览器不会被关）
+        # 释放旧会话：Chrome 仍在运行时只断开/关工作标签，绝不顺手关掉整个浏览器
+        # （多 profile 窗口可能并存，关整个浏览器会误关其它罗盘窗口并导致反复重启）。
+        # 注意：此处已持有 _lock，不能调用 detach_current()/release_current()（会重复取锁）。
         if _current is not None:
             was_attach = bool(getattr(_current, "attach", False))
             try:
-                _current.quit()
+                if running:
+                    detach = getattr(_current, "detach", None)
+                    if callable(detach):
+                        detach()
+                    elif was_attach:
+                        _current.quit()  # attach 会话 quit 只关工作标签、不关浏览器
+                else:
+                    _current.quit()
             except Exception:
                 pass
             _current = None
             _current_key = None
             _current_profile = None
-            if not was_attach:
+            if not was_attach and not running:
                 running = port_alive(config.CHROME_PORT)
         # 端口上已有 Chrome：
         if running:
@@ -460,6 +539,9 @@ def get_session(profile_name: str | None = None, headless: bool | None = None,
                     "已尝试聚焦/打开目标 profile 窗口仍失败，请手动点一下该 profile 的窗口后重试。"
                 )
 
+        # 端口上没有 Chrome → 接下来会由本程序启动浏览器，登记拥有权；
+        # 用户主动「启动浏览器/登录」流程（mark_owned=False）则视为用户拥有，收尾不得自动关闭
+        set_program_owned(bool(mark_owned))
         s = BrowserSession(
             headless=hl,
             profile_dir=str(profiles.user_data_dir()),
@@ -521,7 +603,12 @@ def switch_to_profile(profile_name: str, verify_shop: str | None = None,
             and _current_profile == name and _session_alive(_current)
         )
         if not reuse_same:
-            release_current()
+            # Chrome 仍在运行时不关闭整个浏览器，只释放旧工作标签，避免误关其它罗盘窗口
+            if (_current is not None and not getattr(_current, "attach", False)
+                    and port_alive(config.CHROME_PORT)):
+                detach_current()
+            else:
+                release_current()
     except Exception:
         pass
     # 4a) 切换前清空端口身份缓存，避免拿到上一个店铺
@@ -622,6 +709,28 @@ def release_current() -> None:
         _current_profile = None
 
 
+def detach_current() -> None:
+    """释放当前会话引用但不关闭 9223 Chrome 浏览器（只关本会话的工作标签）。
+
+    用于多 profile 窗口并存时切换会话、以及任务结束时保留浏览器（不误关其它罗盘窗口）。
+    """
+    global _current, _current_key, _current_profile
+    with _lock:
+        cur = _current
+        if cur is not None:
+            try:
+                detach = getattr(cur, "detach", None)
+                if callable(detach):
+                    detach()
+                elif getattr(cur, "attach", False):
+                    cur.quit()  # attach 会话 quit 只关工作标签，不关浏览器
+            except Exception:
+                pass
+        _current = None
+        _current_key = None
+        _current_profile = None
+
+
 # ---- 兼容旧接口（部分代码历史上调用过这些名字） ----
 def get_account_session(account: str | None = None, headless: bool | None = None) -> BrowserSession:
     return get_session(account, headless=headless)
@@ -673,6 +782,8 @@ def close_chrome() -> dict:
     if was_running:
         _graceful_close_running(config.CHROME_PORT)
     alive = port_alive(config.CHROME_PORT)
+    # 浏览器已关闭：清除程序拥有标记（含 PID），下次使用需重新判定
+    set_program_owned(False)
     return {"ok": True, "was_running": was_running, "closed": not alive, "port_alive": alive}
 
 
@@ -687,7 +798,9 @@ def launch_visible(profile_name: str, start_url: str | None = None) -> dict:
     用户自行登录/操作；后台监控仅在后台只读 cookie。start_url 默认不导航（避免刷页面）。
     """
     # prefer_attach=False：确保真的切到目标账户，而不是连上别的账户的浏览器
-    s = get_session(profile_name, headless=False, prefer_attach=False)
+    # mark_owned=False：用户主动「启动浏览器」，后续任何任务/探测收尾都不得自动关闭它
+    set_program_owned(False)
+    s = get_session(profile_name, headless=False, prefer_attach=False, mark_owned=False)
     page = s.start().page  # 触发可见 Chrome
     # 默认不导航；仅当显式传 start_url 时才打开（一般不用）
     if start_url:

@@ -161,7 +161,7 @@ async function startScan() {
   msg.value = ''
   try {
     await jpost('/api/profiles/scan', {})
-    msg.value = '已开始获取全部用户资料（会依次切换 profile，完成后自动关闭 Chrome）'
+    msg.value = '已开始获取全部用户资料（会依次切换 profile；若由本次扫描启动 Chrome，完成后自动关闭）'
     pollScan()
   } catch (e) {
     err.value = e.message
@@ -187,14 +187,10 @@ function pollScan() {
       if (!scan.value?.running) {
         clearInterval(timer)
         timer = null
-        // 识别/配置完成后关闭 Chrome，释放 profile 与 9223 端口（登录态已持久化）
+        // Chrome 关闭由后端按“是否本次扫描启动”判断（用户原有窗口/其它罗盘窗口不会关闭），
+        // 前端不再无条件调用 /api/chrome/close，避免误关其它罗盘 Chrome。
         if (!scan.value?.stopped) {
-          try {
-            const r = await jpost('/api/chrome/close', {})
-            msg.value = `资料获取完成${r?.was_running ? '，已关闭 Chrome' : ''}`
-          } catch (e) {
-            msg.value = `资料获取完成（关闭 Chrome 失败：${e.message}）`
-          }
+          msg.value = '资料获取完成'
         }
         await load()
       }
@@ -319,8 +315,8 @@ onMounted(async () => {
   await load()
   try {
     scan.value = await jget('/api/profiles/scan')
+    // 只恢复正在进行的扫描进度；绝不自动发起扫描（避免仅打开页面就自行启动 Chrome）
     if (scan.value?.running) pollScan()
-    else if (!(scan.value?.results || []).length) await startScan()
   } catch {
     /* 扫描状态可选 */
   }

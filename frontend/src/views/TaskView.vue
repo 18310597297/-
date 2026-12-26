@@ -303,11 +303,14 @@ async function pickFolder() {
   }
 }
 
-async function verifyEnv() {
+async function verifyEnv(keepChrome = false) {
   envBusy.value = true
   err.value = ''
   try {
-    const q = form.account ? `?account=${encodeURIComponent(form.account)}` : ''
+    const params = []
+    if (form.account) params.push(`account=${encodeURIComponent(form.account)}`)
+    if (keepChrome) params.push('keep_chrome=true')
+    const q = params.length ? `?${params.join('&')}` : ''
     env.value = await jget(`/api/env/verify${q}`)
     if (env.value?.account && !form.account) form.account = env.value.account
     if (!env.value?.ok) {
@@ -366,7 +369,8 @@ async function verifyAll() {
 
 async function ensureEnv() {
   if (env.value?.ok && env.value.checked_at && Date.now() / 1000 - env.value.checked_at < 300) return env.value
-  const r = await verifyEnv()
+  // 一键流程中的环境验证保留 Chrome 给随后的取数/下载/回传复用，避免验证完关闭后又自动拉起
+  const r = await verifyEnv(true)
   if (!r?.ok) throw new Error('环境验证未通过，请先处理账号/登录/罗盘状态问题')
   return r
 }
@@ -883,7 +887,7 @@ onBeforeUnmount(() => {
             <span v-else class="small muted">执行前会自动检查账号和登录状态，一般无需手动操作</span>
           </div>
           <div class="row tight">
-            <button v-if="proMode" class="btn sm" :disabled="envBusy || auto.running || running" @click="verifyEnv">
+            <button v-if="proMode" class="btn sm" :disabled="envBusy || auto.running || running" @click="verifyEnv()">
               <Icon name="shield" :size="14" />{{ envBusy ? '验证中…' : '验证当前账号' }}
             </button>
             <button class="btn ghost sm" :disabled="envBusy || auto.running || running" @click="verifyAll">

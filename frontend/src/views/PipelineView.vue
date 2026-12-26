@@ -608,8 +608,9 @@ function markRunningFailed() {
   }
 }
 
-async function verifyEnv(account, needCompass = true) {
-  const qs = `account=${encodeURIComponent(account)}${needCompass ? '' : '&need_compass=false'}`
+async function verifyEnv(account, needCompass = true, keepChrome = false) {
+  const qs = `account=${encodeURIComponent(account)}${needCompass ? '' : '&need_compass=false'}${
+    keepChrome ? '&keep_chrome=true' : ''}`
   const r = await jget(`/api/env/verify?${qs}`)
   if (!r?.ok) {
     const detailMsg = (r?.errors || []).join('；')
@@ -723,8 +724,9 @@ async function runPipeline(mode = 'normal') {
   pipeline.steps = { fetch: 'idle', download: 'idle', upload: 'idle' }
 
   try {
-    // 补跑回传不涉及罗盘下载，只需校验千川登录与主体账号
-    await verifyEnv(runAccount.value, !uploadOnly)
+    // 补跑回传不涉及罗盘下载，只需校验千川登录与主体账号；
+    // keepChrome=true：验证完保留（本次启动的）Chrome 给随后的取数/下载/回传复用，避免结束后又自动拉起
+    await verifyEnv(runAccount.value, !uploadOnly, true)
 
     if (uploadOnly) {
       // 补跑回传：任意日期都可用，跳过取数/下载，直接把该日期任务未成功回传项重新上传
@@ -754,7 +756,7 @@ async function runPipeline(mode = 'normal') {
       pipeline.stage = 'done'
       pipeline.message = `补跑回传完成：已下载 ${stat.value.downloaded} 个视频，已回传 ${stat.value.uploaded} 条`
       msg.value = pipeline.message
-      try { await jpost('/api/chrome/close', {}) } catch { /* 关闭失败不影响流程结果 */ }
+      // 浏览器收尾由后端按所有权处理（用户原有 Chrome/其它罗盘窗口不关闭），前端不再强制关闭
       return
     }
 
@@ -974,8 +976,7 @@ async function confirmUpload() {
     pipeline.stage = 'done'
     pipeline.message = '全部流程完成'
     msg.value = `流程完成：已下载 ${stat.value.downloaded} 个视频，已回传 ${stat.value.uploaded} 条`
-    // 全流程完成后自动关闭 Chrome（登录态已持久化，下次运行会自动重新打开/复用）
-    try { await jpost('/api/chrome/close', {}) } catch { /* 关闭失败不影响流程结果 */ }
+    // 浏览器收尾由后端按所有权处理（用户原有 Chrome/其它罗盘窗口不关闭），前端不再强制关闭
   } catch (e) {
     err.value = e.message || String(e)
     pipeline.message = err.value

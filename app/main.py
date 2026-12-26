@@ -85,11 +85,17 @@ _BROWSER_BUSY = threading.Lock()
 
 
 def _close_chrome_after_probe(reason: str = "") -> None:
-    """账号/罗盘探测结束后关闭 Chrome（登录态已落盘保留），避免探测完残留浏览器窗口。"""
+    """账号/罗盘探测结束后关闭 Chrome（登录态已落盘保留），避免探测完残留浏览器窗口。
+
+    仅关闭本次由程序启动的 Chrome；用户原本就有 Chrome（可能开着其它罗盘窗口）时保留不关闭。
+    """
     try:
-        from .browser.session_factory import close_chrome
+        from .browser.session_factory import close_chrome, is_program_owned
+        if not is_program_owned():
+            _LOG.info("[探测收尾] %s 结束：Chrome 非本次启动（或用户原有），保留不关闭", reason)
+            return
         res = close_chrome()
-        _LOG.info("[探测收尾] %s 已关闭 Chrome: %s", reason, res)
+        _LOG.info("[探测收尾] %s 已关闭本次启动的 Chrome: %s", reason, res)
     except Exception as e:  # noqa: BLE001
         _LOG.warning("[探测收尾] %s 关闭 Chrome 失败: %s", reason, str(e)[:160])
 
@@ -1578,7 +1584,8 @@ def api_account_login(account: str, body: Optional[LoginBody] = None):
         raise HTTPException(409, "浏览器正被其它任务占用，请稍后再登录")
     try:
         release_current()
-        session = get_session(account, headless=False)
+        # 用户主动登录流程：后续任务/探测收尾不得自动关闭该浏览器
+        session = get_session(account, headless=False, mark_owned=False)
         from .workers_py.login_flow import login_account
         result = login_account(session, ebpid, timeout=300)
         release_current()
@@ -2004,7 +2011,8 @@ def api_login_check(account: Optional[str] = None):
 
 
 @app.get("/api/env/verify")
-def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
+def api_env_verify(account: Optional[str] = None, need_compass: bool = True,
+                   keep_chrome: bool = False):
     """一键验证当前环境/账号：Chrome、profile、千川、罗盘店铺、额度。
 
     只读为主（会导航读取页面，不消耗视频地址额度）；任何未知值返回 None/空，
@@ -2043,6 +2051,7 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
     port_was_alive = False
     switch_to_profile = None
     live_profile_now = chosen
+    probe_ok = False
     try:
         from .browser.session_factory import port_alive, switch_to_profile
         port_was_alive = bool(port_alive())
@@ -2130,6 +2139,10 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
             live_profile_now = current_live_profile() or chosen
         except Exception:  # noqa: BLE001
             live_profile_now = chosen
+        probe_ok = bool(qianchuan.get("ok") and (qianchuan.get("orgs") or [])
+                        and (not need_compass or (
+                            compass.get("ok")
+                            and (compass.get("shop_id") or compass.get("shop_name")))))
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
@@ -2137,8 +2150,9 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
     finally:
         if busy_acquired:
             try:
-                # 账号/罗盘探测完成：若本次验证拉起了 Chrome，验证后关闭避免残留
-                if not port_was_alive:
+                # 账号/罗盘探测完成：若本次验证拉起了 Chrome 则关闭避免残留；
+                # 但由后续任务串联调用（keep_chrome=True 且验证通过）时保留 Chrome，避免关闭后马上又自动拉起。
+                if not port_was_alive and not (keep_chrome and probe_ok):
                     _close_chrome_after_probe("env_verify")
             except Exception:  # noqa: BLE001
                 pass
@@ -2284,7 +2298,11 @@ def api_env_verify_all(restore: bool = True):
                 "error": "Chrome Local State 中没有读取到任何 profile",
                 "checked_at": int(time.time())}
     original = current_live_profile() or ""
-    was_running = bool(original)
+    try:
+        from .browser.session_factory import port_alive
+        port_was_alive = bool(port_alive())
+    except Exception:  # noqa: BLE001
+        port_was_alive = False
     results: list[dict] = []
     with _BROWSER_BUSY:
         for row in rows:
@@ -2322,13 +2340,14 @@ def api_env_verify_all(restore: bool = True):
                 item["error"] = str(e).splitlines()[0][:200]
             results.append(item)
 
-    if restore and original and was_running:
+    if restore and original and port_was_alive:
         try:
             switch_to_profile(original)
         except Exception:
             pass
-    elif not was_running:
-        # 罗盘/账号全部探测完成：本次拉起的 Chrome 自动关闭，不残留窗口
+    elif not port_was_alive:
+        # 罗盘/账号全部探测完成：仅当本次拉起了 Chrome（原本未运行）才自动关闭，不残留窗口；
+        # 用户原本开着 Chrome 时保留，避免误关其它罗盘窗口。
         _close_chrome_after_probe("env_verify_all")
 
     reliable = [r for r in results if r.get("ok") and r.get("quota", {}).get("remaining") is not None]
@@ -4994,6 +5013,65 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
     upload_tab_lock = threading.Lock()
     upload_ctx_box: Dict[str, object] = {"resolved": False, "ctx": "", "primary": False}
     upload_account_box = {"name": ""}
+    _cleanup_done = False
+
+    def _cleanup_browser() -> None:
+        """下载阶段收尾（幂等）：须在 job 标记 running=False 之前执行，避免前端看到完成
+        后立刻开始下一步时与这里的关闭/清理并发，出现“任务结束后又自动拉起 Chrome/误关窗口”。
+
+        - 停止自动回传线程并清理本次创建的罗盘临时标签；
+        - 仅当 Chrome 是本次由程序启动且无剩余待回传时才关闭整个浏览器；
+        - 用户原本开着 Chrome（可能还有其它罗盘窗口）时绝不自动关闭，只释放当前工作会话；
+        - 仍有待回传/失败目标时保留 Chrome 供后续回传复用，避免结束后又重新拉起。
+        """
+        nonlocal _cleanup_done
+        if _cleanup_done:
+            return
+        _cleanup_done = True
+        try:
+            try:
+                upload_stop.set()
+            except Exception:  # noqa: BLE001
+                pass
+            if upload_queue is not None:
+                upload_queue.put(None)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if upload_thread is not None and upload_thread.is_alive():
+                upload_thread.join(timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if session is not None and prepared_created_ids:
+                from .browser.shop_channels import close_compass_tabs
+                closed = close_compass_tabs(session, prepared_created_ids)
+                _LOG.info("清理罗盘下载临时窗口 task=%s closed=%d/%d",
+                          task_id, len(closed), len(prepared_created_ids))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from .browser import session_factory as _sf
+            try:
+                _ts_tail = storage.upload_targets_summary(task_id)
+                _remain_upload = sum(int(_ts_tail.get(k) or 0)
+                                     for k in ("pending", "running", "failed"))
+            except Exception:  # noqa: BLE001
+                _remain_upload = 0
+            if _sf.is_program_owned():
+                if _remain_upload <= 0:
+                    _sf.close_chrome()
+                    _LOG.info("下载阶段结束自动关闭本次启动的 Chrome task=%s", task_id)
+                else:
+                    _sf.detach_current()
+                    _LOG.info("下载阶段结束保留 Chrome 供后续回传复用 task=%s remaining=%d",
+                              task_id, _remain_upload)
+            else:
+                _sf.detach_current()
+                _LOG.info("下载阶段结束保留用户 Chrome（不自动关闭）task=%s", task_id)
+        except Exception:  # noqa: BLE001
+            pass
+
     try:
         task = storage.get_task(task_id)
         biz_date = task["date"] if task else (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -6241,6 +6319,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     final_status = "failed"
                 job_stage = "download"
             summary_msg = f"{_src_txt}下载未完成：{no_channel_error}；{upl_txt}"
+            _cleanup_browser()
             storage.update_task(task_id, status=final_status, stage=job_stage, done=0,
                                 message=summary_msg)
             _set_job(task_id, stage=job_stage, running=False, message=summary_msg,
@@ -6255,6 +6334,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                                and (_upload_left > 0 or _upload_reject > 0))
         _task_stage = ("upload" if _up_needs_retry else
                        ("upload_done" if upload_thread is not None else "download_done"))
+        _cleanup_browser()
         storage.update_task(task_id, status=final_status, stage=_task_stage,
                             done=int(detail.get("done") or 0), message=summary_msg)
         _set_job(task_id, stage="download_done", running=False, message=summary_msg,
@@ -6290,34 +6370,15 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         + str(e)[:280])
         except Exception:  # noqa: BLE001
             storage.update_task(task_id, status="failed", message=str(e)[:300])
+        _cleanup_browser()
         _set_job(task_id, stage="download", running=False,
                  message="多标签并行下载失败：" + str(e).splitlines()[0][:120],
                  error=str(e)[:500], trace=traceback.format_exc()[-1500:])
         write_upload_diagnostics(task_id, "auto_error")
     finally:
-        # 下载结束（成功/失败/不可用）自动关闭本次临时打开的罗盘标签，并关闭整个 9223 Chrome，
-        # 避免遗留大量 Chrome 弹窗或报错后浏览器仍在后台操作；后续回传阶段会按需自动重新打开 Chrome。
+        # 兜底：任何提前返回/异常都确保收尾只执行一次
         try:
-            if upload_queue is not None:
-                upload_queue.put(None)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if upload_thread is not None:
-                upload_thread.join(timeout=30)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if session is not None and prepared_created_ids:
-                closed = close_compass_tabs(session, prepared_created_ids)
-                _LOG.info("清理罗盘下载临时窗口 task=%s closed=%d/%d",
-                          task_id, len(closed), len(prepared_created_ids))
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            from .browser.session_factory import close_chrome
-            close_chrome()
-            _LOG.info("下载阶段结束自动关闭 Chrome task=%s", task_id)
+            _cleanup_browser()
         except Exception:  # noqa: BLE001
             pass
 
@@ -7389,6 +7450,36 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
     def _sync_upload() -> None:
         _set_job(task_id, upload=dict(upload))
 
+    _cleanup_done = False
+
+    def _cleanup_upload_browser() -> None:
+        """回传任务收尾（幂等）：在 job 标记 running=False 之前执行。
+
+        - 仅当 Chrome 是本次由程序启动且已无待回传/失败目标时关闭；
+        - 用户原本开着 Chrome（可能还有其它罗盘窗口）时保留，仅释放当前工作标签/会话；
+        - 仍有待补传目标时保留本次启动的 Chrome，避免任务结束后又自动重新拉起。
+        """
+        nonlocal _cleanup_done
+        if _cleanup_done:
+            return
+        _cleanup_done = True
+        try:
+            from .browser import session_factory as _sf
+            try:
+                _ts = storage.upload_targets_summary(task_id)
+                _remain = sum(int(_ts.get(k) or 0) for k in ("pending", "running", "failed"))
+            except Exception:  # noqa: BLE001
+                _remain = 0
+            if _sf.is_program_owned() and _remain <= 0:
+                _sf.close_chrome()
+                _LOG.info("回传任务结束自动关闭本次启动的 Chrome task=%s", task_id)
+            else:
+                _sf.detach_current()
+                _LOG.info("回传任务结束保留 Chrome task=%s owned=%s remaining=%d",
+                          task_id, _sf.is_program_owned(), _remain)
+        except Exception:  # noqa: BLE001
+            pass
+
     _LOG.info(
         "[手动回传开始] task=%s account=%s dry_run=%s limit=%s video_dir=%s",
         task_id, account, bool(body.dry_run), body.limit, video_dir,
@@ -7441,6 +7532,7 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
             summary.get("remaining_keys"), summary.get("pending_keys_total"),
             summary.get("batch_keys"),
         )
+        _cleanup_upload_browser()
         _set_job(task_id, stage="upload_done", running=False, upload=summary,
                  error=None, message=msg)
         storage.update_task(task_id, status=status, stage="upload_done", message=msg[:300])
@@ -7448,6 +7540,7 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
     except HTTPException as e:
         msg = f"HTTP {e.status_code}: {e.detail}"
         _LOG.warning("[手动回传异常] task=%s HTTP %s: %s", task_id, e.status_code, str(e.detail)[:500])
+        _cleanup_upload_browser()
         _set_job(task_id, stage="upload", running=False, error=msg[:500],
                  trace=traceback.format_exc()[:3000], upload=dict(upload))
         storage.update_task(task_id, status="failed", message=msg[:300])
@@ -7455,10 +7548,16 @@ def _run_upload_task(task_id: str, body: "UploadBody", account: str, video_dir: 
     except Exception as e:  # noqa: BLE001
         msg = f"{type(e).__name__}: {e}"
         _LOG.exception("[手动回传异常] task=%s err=%s", task_id, msg[:500])
+        _cleanup_upload_browser()
         _set_job(task_id, stage="upload", running=False, error=msg[:500],
                  trace=traceback.format_exc()[:3000], upload=dict(upload))
         storage.update_task(task_id, status="failed", message=msg[:300])
         write_upload_diagnostics(task_id, "manual_error")
+    finally:
+        try:
+            _cleanup_upload_browser()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _resolve_upload_account(account: Optional[str]) -> Tuple[str, str]:
@@ -8217,6 +8316,8 @@ class RecheckPlansBody(BaseModel):
     advertiser_id: Optional[str] = None
     ad_id: Optional[str] = None
     video_id: Optional[str] = None
+    # 由一键补跑串联调用时置 True：复查完保留（本次启动的）Chrome 给后续补跑流程复用，避免关闭后马上又拉起
+    keep_chrome: bool = False
 
 
 class DismissIssuesBody(BaseModel):
@@ -8355,8 +8456,8 @@ def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = Non
                 tab.close()
             except Exception:  # noqa: BLE001
                 pass
-    # 计划探测完成：若本次复查拉起了 Chrome，探测后关闭避免残留窗口
-    if not was_running:
+    # 计划探测完成：若本次复查拉起了 Chrome 且不是给后续补跑流程复用，则关闭避免残留窗口
+    if not was_running and not bool(getattr(body, "keep_chrome", False)):
         _close_chrome_after_probe("recheck_plans")
     unfrozen: List[dict] = []
     reset_materials = 0
@@ -8512,6 +8613,12 @@ def api_auto_rerun_issues(task_id: str):
     running_job = _get_job(task_id)
     if running_job and running_job.get("running"):
         raise HTTPException(409, "任务进行中，请等待当前任务完成后再一键补跑")
+    # 记录补跑前 Chrome 是否已在运行：用户原有 Chrome 任何情况下都不自动关闭
+    try:
+        from .browser.session_factory import port_alive as _port_alive
+        chrome_was_running = bool(_port_alive())
+    except Exception:  # noqa: BLE001
+        chrome_was_running = True  # 无法判断时按“已有 Chrome”保守处理，绝不自动关闭
     # 1) A/B 自愈 + 损坏视频补下准备（C/D 在此先被标记冻结）
     base = api_rerun_issues(task_id)
 
@@ -8527,7 +8634,8 @@ def api_auto_rerun_issues(task_id: str):
             for r in rows_now
         )
         if has_plan_frozen:
-            recheck = api_recheck_plan_issues(task_id, RecheckPlansBody())
+            # keep_chrome=True：若本次复查拉起 Chrome，先保留给前端随后的补跑下载/回传复用
+            recheck = api_recheck_plan_issues(task_id, RecheckPlansBody(keep_chrome=True))
             if recheck.get("ok"):
                 # 复查后仍冻结的计划项=仍不可用/已删除，自动归档，避免反复出现在需要处理里
                 dr = api_dismiss_upload_issues(
@@ -8590,6 +8698,19 @@ def api_auto_rerun_issues(task_id: str):
     if unfrozen_targets:
         parts.append(f"解除冻结并重试 {unfrozen_targets} 项")
     summary = "一键补跑已自动准备：" + "；".join(parts) if parts else "没有发现需要补跑的异常项"
+    # 是否有后续补跑工作（与前端 hasRetryWork 对齐）：有则保留 Chrome 给串联的补跑/回传复用；
+    # 没有且 Chrome 是本次补跑/复查拉起时，关闭浏览器避免残留（用户原有 Chrome 始终保留）。
+    try:
+        _ts_after = storage.upload_targets_summary(task_id)
+        _pending_after = sum(int(_ts_after.get(k) or 0)
+                             for k in ("pending", "running", "failed"))
+    except Exception:  # noqa: BLE001
+        _pending_after = 0
+    _recovered_targets = int((recheck or {}).get("recovered_targets") or 0)
+    _has_followup = bool(removed or reset_uploads or unfrozen_targets
+                         or _recovered_targets or _pending_after)
+    if not chrome_was_running and not _has_followup:
+        _close_chrome_after_probe("auto_rerun")
     try:
         storage.update_task(task_id, status="partial", message=summary)
     except Exception:  # noqa: BLE001
