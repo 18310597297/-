@@ -574,11 +574,11 @@ onMounted(async () => {
     <div class="stat-grid four">
       <StatCard label="商品数" :value="fmtInt(stat.products)" hint="每个商品ID一行" icon="box" tone="cyan" />
       <StatCard label="已下载视频" :value="fmtInt(stat.downloaded)" hint="按商品ID×视频ID去重（同商品多子账号复用只算一次）" icon="video" tone="violet" />
-      <StatCard label="已回传视频" :value="fmtInt(stat.uploaded)" :hint="`按子账号×计划×视频计，不去重（真实上传，不含计划不可用跳过 ${stat.skipped}）`" icon="upload" tone="green" />
+      <StatCard label="已回传视频" :value="fmtInt(stat.uploaded)" :hint="`真实上传成功，不含计划不可用跳过 ${stat.skipped}`" icon="upload" tone="green" />
       <StatCard
         label="待回传 / 异常"
         :value="`${stat.pending} / ${stat.rejected + stat.failed}`"
-        :hint="stat.missing > 0 ? `待回传视频条数 / 规格不符与失败；另有 ${stat.missing} 个视频缺少回传目标（需补跑）` : '待回传视频条数 / 规格不符与失败（原因见下方商品行）'"
+        :hint="stat.missing > 0 ? `待回传视频数 / 规格不符与失败；另有 ${stat.missing} 个视频缺少回传目标（需补跑）` : '待回传视频数 / 规格不符与失败（原因见下方商品行）'"
         icon="alert"
         tone="amber"
       />
