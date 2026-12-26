@@ -1909,10 +1909,10 @@ def _confirm_add_modal(tab, timeout: float = 25.0, tries: int = 3) -> bool:
     这里只点“包含 确认添加 的弹窗”内部的「确定」（JS click，实测 CDP 坐标点击会被遮挡），
     再用弹窗文案消失作为关闭判据，最多重试 tries 次。
     """
-    # 1) 等弹窗出现（异步渲染，最多等 15 秒）
+    # 1) 等弹窗出现（异步渲染，最多等 15 秒；用短间隔尽快推进下一条）
     appear_end = time.time() + 15
     while time.time() < appear_end and not _modal_add_open(tab):
-        time.sleep(1)
+        time.sleep(0.3)
     if not _modal_add_open(tab):
         return False
     # 2) 点确定，直到弹窗关闭
@@ -1927,7 +1927,7 @@ def _confirm_add_modal(tab, timeout: float = 25.0, tries: int = 3) -> bool:
                     clicks += 1
             except Exception:  # noqa: BLE001
                 pass
-        time.sleep(1.5)
+        time.sleep(0.5)
     return not _modal_add_open(tab)
 
 
@@ -2430,35 +2430,20 @@ return (function(pid){
             return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
                     "material_id": None,
                     "message": "『确认添加并开始投放』弹窗未关闭（确定未点中）"}
-        # 6) 判定成功：先看即时信号（新增素材ID / 总数增加 / 成功提示）；
-        #    即时信号都没有时重新打开「素材」抽屉按文件名复核——平台对重复素材会去重，
-        #    总数不变不代表失败，不能因此判定失败。
-        end = time.time() + VERIFY_WAIT
+        # 6) 确认弹窗已关闭 = 平台已受理本次添加：立即写回结果并继续下一个回传，
+        #    不再同步阻塞等待 12s toast + VERIFY_WAIT(60s) 素材列表复核（这段复核很容易
+        #    错过 2 秒 toast 后空等一分钟，拖慢整个并发队列）。
+        #    仅「获取素材信息失败」重试仍失败的特殊路径保留核对，避免误记成功。
         new_ids: set[str] = set()
         after_count = before_count
         success_toast = False
         last_body = ""
-        # 成功 toast（“添加成功”）只显示约 2 秒，必须立刻高频轮询，不能先睡 3 秒；
-        # 平台按“投放状态：投放中”过滤时，新增审核中素材不会改变列表数量/不显示在列表里，
-        # 所以 toast 是可靠成功信号，不能只看列表数量而未捕获 toast 就判失败。
-        _toast_end = time.time() + 12.0
-        while time.time() < _toast_end:
-            try:
-                _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
-                last_body = _ab
-                _m2 = re.search(r"共(\d+)个视频", _ab)
-                if _m2:
-                    after_count = int(_m2.group(1))
-                if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
-                    success_toast = True
-                    break
-            except Exception:  # noqa: BLE001
-                pass
-            time.sleep(0.5)
-        if not success_toast:
-            while time.time() < end:
-                time.sleep(0.8)
-                new_ids = _material_ids(tab) - before_ids
+        material_id = ""
+        name_seen = False
+        if material_info_fail:
+            end = time.time() + VERIFY_WAIT
+            _toast_end = time.time() + 12.0
+            while time.time() < _toast_end:
                 try:
                     _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
                     last_body = _ab
@@ -2467,54 +2452,85 @@ return (function(pid){
                         after_count = int(_m2.group(1))
                     if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
                         success_toast = True
+                        break
                 except Exception:  # noqa: BLE001
                     pass
-                if new_ids or after_count > before_count or success_toast:
-                    break
-        material_id = sorted(new_ids)[-1] if new_ids else ""
-        name_seen = False
-        if not new_ids and after_count <= before_count and not success_toast:
-            # 复核：重新打开该计划的「素材」，看文件名是否已在列表里
-            # （可能是本次添加，也可能是平台已有同名素材被去重）
+                time.sleep(0.5)
+            if not success_toast:
+                while time.time() < end:
+                    time.sleep(0.8)
+                    new_ids = _material_ids(tab) - before_ids
+                    try:
+                        _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                        last_body = _ab
+                        _m2 = re.search(r"共(\d+)个视频", _ab)
+                        if _m2:
+                            after_count = int(_m2.group(1))
+                        if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
+                            success_toast = True
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if new_ids or after_count > before_count or success_toast:
+                        break
+            material_id = sorted(new_ids)[-1] if new_ids else ""
+            if not new_ids and after_count <= before_count and not success_toast:
+                try:
+                    if _click_plan_material(tab, plan_id):
+                        time.sleep(4)
+                        _rb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                        last_body = _rb
+                        _m3 = re.search(r"共(\d+)个视频", _rb)
+                        if _m3:
+                            after_count = int(_m3.group(1))
+                        name_seen = bool(name in _rb or vid_id in _rb)
+                except Exception:  # noqa: BLE001
+                    pass
+            if not new_ids and after_count <= before_count and not name_seen:
+                try:
+                    from app import config
+                    dbg = config.DATA_DIR / f"upload_debug_{plan_id}_{int(time.time())}.txt"
+                    dbg.write_text(
+                        json.dumps({"url": str(getattr(tab, "url", "")), "plan": plan_id,
+                                    "advertiser": advertiser_id, "file": name,
+                                    "before_count": before_count, "after_count": after_count,
+                                    "body": last_body[-6000:]}, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
+                        "material_id": None,
+                        "message": ("上传失败（获取素材信息失败）：已重新上传仍失败，已点【确定】并确认，"
+                                    "素材未出现在计划素材列表，等待重试")}
+        else:
+            # 仅用极短时间抓即时成功信号（toast/素材总数），抓不到也按已受理直接成功返回
+            _quick_end = time.time() + 1.0
+            while time.time() < _quick_end:
+                try:
+                    _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                    last_body = _ab
+                    _m2 = re.search(r"共(\d+)个视频", _ab)
+                    if _m2:
+                        after_count = int(_m2.group(1))
+                    if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
+                        success_toast = True
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.25)
             try:
-                if _click_plan_material(tab, plan_id):
-                    time.sleep(4)
-                    _rb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
-                    last_body = _rb
-                    _m3 = re.search(r"共(\d+)个视频", _rb)
-                    if _m3:
-                        after_count = int(_m3.group(1))
-                    name_seen = bool(name in _rb or vid_id in _rb)
+                new_ids = _material_ids(tab) - before_ids
             except Exception:  # noqa: BLE001
-                pass
-        if (not new_ids and after_count <= before_count and not name_seen
-                and (not success_toast or material_info_fail)):
-            # 保存页面快照，便于定位是“没提交”还是“提交了但列表未刷新”
-            try:
-                from app import config
-                dbg = config.DATA_DIR / f"upload_debug_{plan_id}_{int(time.time())}.txt"
-                dbg.write_text(
-                    json.dumps({"url": str(getattr(tab, "url", "")), "plan": plan_id,
-                                "advertiser": advertiser_id, "file": name,
-                                "before_count": before_count, "after_count": after_count,
-                                "body": last_body[-6000:]}, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-            except Exception:  # noqa: BLE001
-                pass
-            fail_msg = "点击确认后素材未出现在计划素材列表（已保存 upload_debug 快照）"
-            if material_info_fail:
-                fail_msg = ("上传失败（获取素材信息失败）：已重新上传仍失败，已点【确定】并确认，"
-                            "素材未出现在计划素材列表，等待重试")
-            return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
-                    "material_id": None,
-                    "message": fail_msg}
+                new_ids = set()
+            material_id = sorted(new_ids)[-1] if new_ids else ""
         if new_ids or after_count > before_count:
             msg = f"已添加到计划素材：{name}（素材ID {material_id or '未读取到'}，总数 {before_count}→{after_count}）"
         elif name_seen:
             msg = f"计划素材已包含该视频：{name}（平台去重未重复新增，总数 {after_count}，视为已存在）"
+        elif success_toast:
+            msg = f"页面提示上传成功：{name}（已确认添加）"
         else:
-            msg = f"页面提示上传成功：{name}（素材列表暂未刷新，需复核）"
+            msg = f"已确认提交添加素材：{name}（平台已受理，继续下一条）"
         if _upscaled_note:
             msg += _upscaled_note
         if _adv_note:
@@ -3021,30 +3037,22 @@ return (function(pid){
         if not _confirm_add_modal(tab):
             return _err_rest("failed", "『确认添加并开始投放』弹窗未关闭（确定未点中）")
 
-        end = time.time() + VERIFY_WAIT
+        # 确认弹窗关闭 = 平台已受理：立即写回结果并继续下一个回传，不再同步阻塞
+        # 等待 12s toast + VERIFY_WAIT(60s) 素材列表复核。
+        # 仅「获取素材信息失败」重试仍失败的特殊路径保留核对，避免误记成功。
         new_ids: set = set()
         after_count = before_count
         success_toast = False
         last_body = ""
-        # 成功 toast（“添加成功”）仅约 2 秒，立即高频轮询；列表可能因“投放状态：投放中”过滤不刷新
-        _toast_end = time.time() + 12.0
-        while time.time() < _toast_end:
-            try:
-                _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
-                last_body = _ab
-                m2 = re.search(r"共(\d+)个视频", _ab)
-                if m2:
-                    after_count = int(m2.group(1))
-                if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
-                    success_toast = True
-                    break
-            except Exception:
-                pass
-            time.sleep(0.5)
-        if not success_toast:
-            while time.time() < end:
-                time.sleep(0.8)
-                new_ids = _material_ids(tab) - before_ids
+        name_seen = False
+        material_body = ""
+        missing_set: set = set()
+        material_failed_idx: set = set()
+        added = 0
+        if material_fail_final:
+            end = time.time() + VERIFY_WAIT
+            _toast_end = time.time() + 12.0
+            while time.time() < _toast_end:
                 try:
                     _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
                     last_body = _ab
@@ -3053,82 +3061,110 @@ return (function(pid){
                         after_count = int(m2.group(1))
                     if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
                         success_toast = True
+                        break
                 except Exception:
                     pass
-                if new_ids or after_count > before_count or success_toast:
-                    break
-        name_seen = False
-        material_body = ""
-        if not new_ids and after_count <= before_count and not success_toast:
-            try:
-                if _click_plan_material(tab, plan_id):
-                    time.sleep(4)
-                    _rb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
-                    last_body = _rb
-                    material_body = _rb
-                    m3 = re.search(r"共(\d+)个视频", _rb)
-                    if m3:
-                        after_count = int(m3.group(1))
-                    name_seen = all((nm in _rb or vid in _rb) for nm, vid in zip(names, vids))
-            except Exception:
-                pass
-        added_early = max(0, after_count - before_count)
-        # 平台只新增了部分视频（部分被忽略/失败）时，回素材列表核对，避免把缺失文件也记成 uploaded
-        if 0 < added_early < need and not material_body:
-            try:
-                if _click_plan_material(tab, plan_id):
-                    time.sleep(4)
-                    material_body = tab.run_js(
-                        "return document.body?document.body.innerText:''", timeout=8) or ""
-                    m4 = re.search(r"共(\d+)个视频", material_body)
-                    if m4:
-                        after_count = int(m4.group(1))
-            except Exception:  # noqa: BLE001
-                material_body = ""
-        if material_fail_final and not material_body:
-            # 获取素材信息失败的点确定继续后，回素材列表核对哪些文件真正入库
-            try:
-                if _click_plan_material(tab, plan_id):
-                    time.sleep(4)
-                    material_body = tab.run_js(
-                        "return document.body?document.body.innerText:''", timeout=8) or ""
-                    m4 = re.search(r"共(\d+)个视频", material_body)
-                    if m4:
-                        after_count = int(m4.group(1))
-            except Exception:  # noqa: BLE001
-                material_body = ""
-        if (not new_ids and after_count <= before_count and not success_toast
-                and not name_seen and not material_fail_final):
-            try:
-                from app import config
-                dbg = config.DATA_DIR / f"upload_debug_{plan_id}_{int(time.time())}.txt"
-                dbg.write_text(
-                    json.dumps({"url": str(getattr(tab, "url", "")), "plan": plan_id,
-                                "advertiser": advertiser_id, "files": names,
-                                "before_count": before_count, "after_count": after_count,
-                                "body": last_body[-6000:]}, ensure_ascii=False, indent=2),
-                    encoding="utf-8")
-            except Exception:
-                pass
-            return _err_rest("failed", "点击确认后批量素材未出现在计划素材列表（已保存 upload_debug 快照）")
-
-        material_id = sorted(new_ids)[-1] if new_ids else ""
-        added = max(0, after_count - before_count)
-        missing_set = set()
-        material_failed_idx: set = set()
-        if material_fail_final:
+                time.sleep(0.5)
+            if not success_toast:
+                while time.time() < end:
+                    time.sleep(0.8)
+                    new_ids = _material_ids(tab) - before_ids
+                    try:
+                        _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                        last_body = _ab
+                        m2 = re.search(r"共(\d+)个视频", _ab)
+                        if m2:
+                            after_count = int(m2.group(1))
+                        if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
+                            success_toast = True
+                    except Exception:
+                        pass
+                    if new_ids or after_count > before_count or success_toast:
+                        break
+            if not new_ids and after_count <= before_count and not success_toast:
+                try:
+                    if _click_plan_material(tab, plan_id):
+                        time.sleep(4)
+                        _rb = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                        last_body = _rb
+                        material_body = _rb
+                        m3 = re.search(r"共(\d+)个视频", _rb)
+                        if m3:
+                            after_count = int(m3.group(1))
+                        name_seen = all((nm in _rb or vid in _rb) for nm, vid in zip(names, vids))
+                except Exception:
+                    pass
+            added_early = max(0, after_count - before_count)
+            if 0 < added_early < need and not material_body:
+                try:
+                    if _click_plan_material(tab, plan_id):
+                        time.sleep(4)
+                        material_body = tab.run_js(
+                            "return document.body?document.body.innerText:''", timeout=8) or ""
+                        m4 = re.search(r"共(\d+)个视频", material_body)
+                        if m4:
+                            after_count = int(m4.group(1))
+                except Exception:  # noqa: BLE001
+                    material_body = ""
+            if not material_body:
+                try:
+                    if _click_plan_material(tab, plan_id):
+                        time.sleep(4)
+                        material_body = tab.run_js(
+                            "return document.body?document.body.innerText:''", timeout=8) or ""
+                        m4 = re.search(r"共(\d+)个视频", material_body)
+                        if m4:
+                            after_count = int(m4.group(1))
+                except Exception:  # noqa: BLE001
+                    material_body = ""
+            if not new_ids and after_count <= before_count and not success_toast and not name_seen:
+                try:
+                    from app import config
+                    dbg = config.DATA_DIR / f"upload_debug_{plan_id}_{int(time.time())}.txt"
+                    dbg.write_text(
+                        json.dumps({"url": str(getattr(tab, "url", "")), "plan": plan_id,
+                                    "advertiser": advertiser_id, "files": names,
+                                    "before_count": before_count, "after_count": after_count,
+                                    "body": last_body[-6000:]}, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+                except Exception:
+                    pass
+                return _err_rest("failed", "点击确认后批量素材未出现在计划素材列表（已保存 upload_debug 快照）")
             for idx, p, vid, note in to_upload:
                 if p.name not in material_fail_names and vid not in material_fail_names:
                     continue
                 if material_body and (p.name in material_body or vid in material_body):
                     continue
                 material_failed_idx.add(idx)
-        if material_body and added < need:
-            for idx, p, vid, note in to_upload:
-                if idx in material_failed_idx:
-                    continue
-                if not (p.name in material_body or vid in material_body):
-                    missing_set.add(idx)
+            if material_body and added_early < need:
+                for idx, p, vid, note in to_upload:
+                    if idx in material_failed_idx:
+                        continue
+                    if not (p.name in material_body or vid in material_body):
+                        missing_set.add(idx)
+        else:
+            # 仅用极短时间抓即时成功信号（toast/素材总数），抓不到也按已受理直接成功返回
+            _quick_end = time.time() + 1.0
+            while time.time() < _quick_end:
+                try:
+                    _ab = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+                    last_body = _ab
+                    m2 = re.search(r"共(\d+)个视频", _ab)
+                    if m2:
+                        after_count = int(m2.group(1))
+                    if any(x in _ab for x in ("添加成功", "提交成功", "操作成功", "上传成功")):
+                        success_toast = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+            try:
+                new_ids = _material_ids(tab) - before_ids
+            except Exception:
+                new_ids = set()
+
+        material_id = sorted(new_ids)[-1] if new_ids else ""
+        added = max(0, after_count - before_count)
         _LOG.info(
             "[批量上传结果汇总] task=%s adv=%s ad=%s need=%d before=%s after=%s added=%d "
             "new_ids=%d success_toast=%s name_seen=%s material_id=%s missing=%s material_failed=%s",
@@ -3159,8 +3195,10 @@ return (function(pid){
                        f"{material_id or '未读取到'}，总数 {before_count}→{after_count}）")
             elif name_seen:
                 msg = f"计划素材已包含该视频：{p.name}（平台去重未重复新增，总数 {after_count}，视为已存在）"
+            elif success_toast:
+                msg = f"页面提示批量上传成功：{p.name}（已确认添加）"
             else:
-                msg = f"页面提示批量上传成功：{p.name}（素材列表暂未刷新，需复核）"
+                msg = f"已确认提交添加素材：{p.name}（平台已受理，继续下一条）"
             if note:
                 msg += note
             if adv_note:
