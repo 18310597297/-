@@ -409,6 +409,46 @@ class UploadProgressConsistencyTest(unittest.TestCase):
                    if v.get("account_upload", {}).get(adv, {}).get("status") == "uploaded"]
             self.assertEqual(len(vst), 2)
 
+    def test_upload_skips_already_success_targets_in_pending_key(self) -> None:
+        """同一子账号×商品存在待回传时，已成功的目标不重复进入本批上传（计划条数=真实待回传）。"""
+        from app.workers_py import upload_plan as up_mod
+
+        tid = "t_pending_only"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "advertiser_name": "子1", "orders": 3},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 3},
+        ])
+        f1 = self._mkv("v1.mp4", "pending")
+        f2 = self._mkv("v2.mp4", "pending")
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v1", "file": f1, "advertiser_id": "A1"},
+            {"product_id": "P1", "video_id": "v2", "file": f2, "advertiser_id": "A1"},
+        ])
+        # v1 已成功（应跳过），v2 尚未上传（应进入本批）
+        storage.record_uploaded_material(
+            tid, "P1", f1, name="v1.mp4", video_id="v1", advertiser_id="A1",
+            status="uploaded", message="ok", ad_id="AD1")
+        calls = []
+
+        def fake_single(session, advertiser_id, plan_id, video_path, tab=None, task_id=""):
+            stem = Path(video_path).stem
+            calls.append(stem)
+            return {"status": "uploaded", "ad_id": str(plan_id), "video_id": stem,
+                    "material_id": "m_" + stem, "message": "ok"}
+
+        orig_single = up_mod.upload_plan_video
+        up_mod.upload_plan_video = fake_single
+        try:
+            body = self.main.UploadBody(confirmed=True, dry_run=False, limit=10, account="acc")
+            res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
+        finally:
+            up_mod.upload_plan_video = orig_single
+        self.assertEqual(calls, ["v2"])
+        self.assertEqual((res.get("planned_count") or 0), 1)
+
     def test_platform_duplicate_still_recorded_uploaded(self) -> None:
         """跨任务/跨商品同计划已有同名视频（平台去重）：当前任务仍记为已回传，不遗留待传。"""
         from app.workers_py import upload_plan as up_mod

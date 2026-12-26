@@ -711,7 +711,7 @@ const stat = computed(() => {
     products: productCount,
     subaccounts: resultRows.value.length,
     downloaded,
-    uploaded: uploadedOnly + skipped,
+    uploaded: uploadedOnly,
     uploaded_only: uploadedOnly,
     skipped,
     rejected,
@@ -1275,7 +1275,7 @@ async function runPipeline(mode = 'normal') {
       pipeline.stage = 'done'
       const parts = [
         `成功 ${up.uploaded || 0}`,
-        `跳过已存在 ${up.skipped || 0}`,
+        `计划不可用跳过 ${up.skipped || 0}`,
         `规格不符 ${up.rejected_spec || 0}`,
         `失败 ${up.failed || 0}`,
       ].join('，')
@@ -1754,7 +1754,7 @@ onBeforeUnmount(() => {
             <div class="simple-stat">
               <div class="simple-stat-label">已回传（条次 · 不去重）</div>
               <div class="simple-stat-value">{{ stat.uploaded }}</div>
-              <div class="simple-stat-hint">按子账号×计划×视频实际计（已传 {{ stat.uploaded_only }} · 跳过 {{ stat.skipped }}）</div>
+              <div class="simple-stat-hint">按子账号×计划×视频实际计（真实上传 {{ stat.uploaded_only }} · 计划不可用跳过 {{ stat.skipped }}）</div>
             </div>
             <div class="simple-stat" :class="{ warn: stat.pending > 0 }">
               <div class="simple-stat-label">待回传</div>

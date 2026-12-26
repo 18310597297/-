@@ -342,10 +342,11 @@ def _migrate_legacy_existing_skip_records(c: sqlite3.Connection) -> None:
     """迁移旧版“计划素材已存在就预跳过”的历史记录。
 
     现行规则：计划素材已存在也必须真实上传；平台去重按 uploaded/已存在落账，不再预跳过。
-    旧版因此产生的 skipped_already_present 记录不再算成功，删除旧跳过素材记录并把对应
-    目标重置为 pending 等待补跑真实上传；计划暂停/删除/停止全域投放/授权失效等真正的
-    跳过（message 不含“已存在”）保持原样。
+    但对旧版已经因此跳过的历史记录，不再制造新的“待回传”：当时已确认计划素材存在，
+    直接按现行“平台去重视为已存在”口径归为 uploaded，并保留说明；
+    计划暂停/删除/停止全域投放/授权失效等真正的跳过（message 不含“已存在”）保持原样。
     """
+    note = "旧版“计划素材已存在”跳过记录，按现行规则视为已存在上传："
     try:
         rows = c.execute(
             "SELECT id, task_id, product_id, advertiser_id, ad_id, video_id, message "
@@ -356,28 +357,65 @@ def _migrate_legacy_existing_skip_records(c: sqlite3.Connection) -> None:
             "AND message NOT LIKE '%已暂停%' AND message NOT LIKE '%已删除%' "
             "AND message NOT LIKE '%停止全域投放%'"
         ).fetchall()
-        if not rows:
-            return
-        ids = []
+        now = _now()
         keys = set()
         for r in rows:
-            ids.append(int(r["id"]))
+            orig = str(r["message"] or "")
+            c.execute(
+                "UPDATE materials SET status='uploaded', message=? WHERE id=?",
+                (note + orig, int(r["id"])),
+            )
             keys.add((
                 str(r["task_id"] or ""), str(r["product_id"] or ""),
                 str(r["advertiser_id"] or ""), str(r["ad_id"] or ""),
                 str(r["video_id"] or ""),
             ))
-        c.executemany("DELETE FROM materials WHERE id=?", [(i,) for i in ids])
-        now = _now()
         for tid, pid, adv, ad_id, vid in keys:
             c.execute(
-                "UPDATE upload_targets SET status='pending', attempts=0, material_id='', "
-                "error='', updated_at=? WHERE task_id=? AND product_id=? AND advertiser_id=? "
-                "AND ad_id=? AND video_id=? AND status='skipped_already_present'",
+                "UPDATE upload_targets SET status='uploaded', attempts=CASE WHEN attempts=0 THEN 1 "
+                "ELSE attempts END, error='', updated_at=? WHERE task_id=? AND product_id=? "
+                "AND advertiser_id=? AND ad_id=? AND video_id=? AND status='skipped_already_present'",
                 (now, tid, pid, adv, ad_id, vid),
             )
     except Exception:
         # 迁移失败不能影响服务启动；旧记录保留原样
+        pass
+    # 修复上一版迁移已经把历史预跳过记录重置为 pending 的任务（避免待回传无故增加）
+    try:
+        rows_p = c.execute(
+            "SELECT ut.*, t.updated_at AS task_updated_at FROM upload_targets ut "
+            "JOIN tasks t ON t.id=ut.task_id WHERE ut.status='pending' "
+            "AND COALESCE(ut.attempts,0)=0 AND COALESCE(ut.material_id,'')='' "
+            "AND COALESCE(ut.error,'')='' AND COALESCE(ut.ignored_at,0)<=0 "
+            "AND COALESCE(ut.frozen_at,0)<=0 AND COALESCE(ut.ad_id,'')!='' "
+            "AND COALESCE(t.status,'')='done' AND t.stage IN ('download_done','upload_done') "
+            "AND ut.updated_at > COALESCE(t.updated_at,0) + 5"
+        ).fetchall()
+        now = _now()
+        msg_fix = "旧版“计划素材已存在”跳过记录，按现行规则视为已存在上传"
+        for r in rows_p:
+            tid = str(r["task_id"] or "")
+            pid = str(r["product_id"] or "")
+            adv = str(r["advertiser_id"] or "")
+            ad_id = str(r["ad_id"] or "")
+            vid = str(r["video_id"] or "")
+            fp = str(r["file_path"] or "")
+            c.execute(
+                "UPDATE upload_targets SET status='uploaded', attempts=CASE WHEN attempts=0 THEN 1 "
+                "ELSE attempts END, error='', updated_at=? WHERE id=?",
+                (now, int(r["id"])),
+            )
+            c.execute(
+                "INSERT INTO materials(task_id,product_id,file_path,file_hash,source,created_at,"
+                "name,video_id,advertiser_id,status,message,ad_id,target_kind,profile) "
+                "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                " SELECT 1 FROM materials WHERE task_id=? AND product_id=? AND advertiser_id=? "
+                " AND ad_id=? AND video_id=? AND status IN ('uploaded','verified','skipped_already_present'))",
+                (tid, pid, fp, "", "legacy_migration", now, os.path.basename(fp), vid, adv,
+                 "uploaded", msg_fix, ad_id, "plan_creative", "",
+                 tid, pid, adv, ad_id, vid),
+            )
+    except Exception:
         pass
 
 

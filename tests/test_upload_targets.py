@@ -767,8 +767,8 @@ class UploadQueueServiceTest(UploadTargetsTestBase):
 
 
 class LegacySkipMigrationTest(UploadTargetsTestBase):
-    def test_legacy_existing_material_skip_requeued_plan_unavailable_kept(self) -> None:
-        """旧版“素材已存在预跳过”迁移为待回传；计划不可用/授权失效的真跳过保留。"""
+    def test_legacy_existing_material_skip_marked_uploaded_plan_unavailable_kept(self) -> None:
+        """旧版“素材已存在预跳过”归为已存在上传（不再增加待回传）；计划不可用/授权失效真跳过保留。"""
         self.seed("t_leg")
         storage.upsert_upload_targets([
             {"task_id": "t_leg", "product_id": "P1", "advertiser_id": "A1",
@@ -790,14 +790,42 @@ class LegacySkipMigrationTest(UploadTargetsTestBase):
         storage.init_db()  # 启动迁移
 
         rows = {r["video_id"]: r for r in storage.list_upload_targets("t_leg")}
-        self.assertEqual(rows["v1"]["status"], "pending")
+        self.assertEqual(rows["v1"]["status"], "uploaded")
         self.assertEqual(rows["v2"]["status"], "skipped_already_present")
         with storage.conn() as c:
-            mats = [dict(r) for r in c.execute(
+            mats = {r["video_id"]: dict(r) for r in c.execute(
                 "SELECT video_id, status, message FROM materials WHERE task_id='t_leg'"
+            ).fetchall()}
+        self.assertEqual(set(mats.keys()), {"v1", "v2"})
+        self.assertEqual(mats["v1"]["status"], "uploaded")
+        self.assertIn("视为已存在上传", mats["v1"]["message"])
+        self.assertEqual(mats["v2"]["status"], "skipped_already_present")
+
+    def test_repair_previous_migration_pending_targets(self) -> None:
+        """上一版迁移误重置为 pending 的历史目标修复为 uploaded，不增加待回传。"""
+        self.seed("t_fix")
+        storage.update_task("t_fix", status="done", stage="download_done")
+        with storage.conn() as c:
+            c.execute("UPDATE tasks SET updated_at=1000 WHERE id='t_fix'")
+        storage.upsert_upload_targets([{
+            "task_id": "t_fix", "product_id": "P1", "advertiser_id": "A1",
+            "ad_id": "AD1", "video_id": "v1", "file_path": "/tmp/v1.mp4",
+            "status": "pending",
+        }])
+        with storage.conn() as c:
+            c.execute(
+                "UPDATE upload_targets SET attempts=0, material_id='', error='', updated_at=2000 "
+                "WHERE task_id='t_fix'")
+        storage.init_db()
+        row = storage.list_upload_targets("t_fix")[0]
+        self.assertEqual(row["status"], "uploaded")
+        with storage.conn() as c:
+            mats = [dict(r) for r in c.execute(
+                "SELECT video_id, status, message FROM materials WHERE task_id='t_fix'"
             ).fetchall()]
         self.assertEqual(len(mats), 1)
-        self.assertEqual(mats[0]["video_id"], "v2")
+        self.assertEqual(mats[0]["status"], "uploaded")
+        self.assertIn("视为已存在上传", mats[0]["message"])
 
 
 def tearDownModule() -> None:

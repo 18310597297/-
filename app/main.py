@@ -7445,6 +7445,13 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
             # 冻结目标直接跳过（需人工「解除冻结并重试」后才重新进入队列）
             if _is_frozen_target(pid, advertiser_id, ad_id, v):
                 continue
+            # 该子账号×计划×视频已有成功终态（已上传/平台去重已存在/计划不可用跳过）：
+            # 不再重复提交，避免任务计划数量远超实际待回传目标（已传数据被重复尝试）。
+            if any(
+                storage.material_ok_for_target(task_id, pid, advertiser_id, ad_id, k, fp)
+                for k in _video_keys(v)
+            ):
+                continue
             item = {"product_id": pid, "ad_id": ad_id,
                     "advertiser_id": advertiser_id,
                     "advertiser_name": adv_names.get(advertiser_id, ""),
@@ -7575,7 +7582,7 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
             )
             up_total = max(len(planned), len(results))
             up_msg = (f"千川回传中：已处理 {len(results)}/{up_total} 条，"
-                      f"成功 {uploaded}，跳过已存在 {skipped}，"
+                      f"成功 {uploaded}，跳过 {skipped}（计划不可用/授权失效），"
                       f"规格不符 {rejected}，失败 {failed}")
             if r.get("product_id"):
                 up_msg += f"；当前 商品 {r.get('product_id')}"
