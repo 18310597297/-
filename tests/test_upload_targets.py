@@ -316,6 +316,49 @@ class UpsertAndStorageTest(UploadTargetsTestBase):
         self.assertEqual(flows["main_account"], "shopA")
         self.assertEqual(storage.get_task(tid)["account"], "shopA")
 
+    def test_old_task_main_account_prefers_task_video_evidence(self) -> None:
+        """存在多个巨量账号时，旧任务优先用本任务视频归属中的巨量账号，避免被最新 roster 误导。"""
+        import json
+        from unittest import mock
+        from app import main as main_mod
+
+        tid = "t_multi_qc"
+        storage.create_task(tid, "2026-12-24", "")
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v1", "file": "/tmp/v1.mp4", "account": "shopA"},
+        ])
+        cfg = Path(_TMP_DIR) / "qc_multi"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "account_roster.json").write_text(
+            json.dumps({"date": "2026-12-26", "account": "shopB", "accounts": []}),
+            encoding="utf-8",
+        )
+        (cfg / "account_classes.json").write_text(
+            json.dumps({"shopA": "qianchuan", "shopB": "qianchuan", "Profile 2": "compass"}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(main_mod.config, "DATA_DIR", cfg):
+            flows = main_mod._build_product_flows(tid)
+        self.assertEqual(flows["main_account"], "shopA")
+        self.assertEqual(storage.get_task(tid)["account"], "shopA")
+
+    def test_rerun_backfills_missing_task_account(self) -> None:
+        """补跑旧任务时把当前选中的巨量主账号写入任务，防止主账号继续丢失。"""
+        from app import main as main_mod
+
+        tid = "t_rerun_acct"
+        storage.create_task(tid, "2026-12-24", "")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "product_name": "商品1", "advertiser_id": "A1", "orders": 1},
+        ])
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v1", "file": "/tmp/v1.mp4"},
+        ])
+        res = main_mod.api_create_task(main_mod.CreateTaskBody(
+            date="2026-12-24", account="shopA", rerun=True, rerun_mode="upload"))
+        self.assertEqual(res["task_id"], tid)
+        self.assertEqual(storage.get_task(tid)["account"], "shopA")
+
     def _row(self, **kw) -> dict:
         base = {
             "task_id": "t1", "product_id": "P1", "advertiser_id": "A1",

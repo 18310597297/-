@@ -611,28 +611,61 @@ def _roster_path() -> Path:
     return (config.DATA_DIR / "account_roster.json").resolve()
 
 
-def _roster_account_for_date(biz_date: str) -> str:
-    """从取数落盘的 account_roster.json 回填任务主账号（旧任务未落库时兜底）。
-
-    优先同日记录；roster 只保存最近一次取数的主账号，历史任务日期与 roster 日期不一致时
-    仍以该主账号兜底，避免旧任务结果行主账号丢失显示成空。
-    """
-    raw = load_account_roster()
-    if isinstance(raw, dict):
-        acc = str(raw.get("account") or "").strip()
-        if acc:
-            return acc
-    # roster 缺失时退回人工分类为「巨量(qianchuan)」的账号
+def _qianchuan_profiles() -> List[str]:
+    """人工分类为「巨量(qianchuan)」的主账号 profile 名列表。"""
     try:
         cp = (config.DATA_DIR / "account_classes.json").resolve()
         if cp.exists():
             classes = json.loads(cp.read_text(encoding="utf-8"))
             if isinstance(classes, dict):
-                for name, kind in classes.items():
-                    if str(kind) == "qianchuan" and str(name or "").strip():
-                        return str(name).strip()
+                return [str(k).strip() for k, v in classes.items()
+                        if str(v) == "qianchuan" and str(k or "").strip()]
     except Exception:  # noqa: BLE001
         pass
+    return []
+
+
+def _infer_task_main_account(task_id: str, task_row: Optional[dict] = None,
+                             job: Optional[dict] = None) -> str:
+    """判断任务对应的巨量主账号，用于旧任务主账号丢失时的证据回填。
+
+    证据优先级：
+    1. tasks.account 已落库值 / 当前内存 job.account；
+    2. 同业务日期 account_roster.json 记录的主账号（最可靠）；
+    3. 本任务视频记录里出现过、且人工分类为「巨量(qianchuan)」的唯一账号
+       （videos.account 保存了执行下载时的账号，可还原历史任务）；
+    4. account_roster.json 最近一次主账号（roster 只保留最新一次，仅作兜底）；
+    5. 人工只配置了一个巨量账号时使用该账号。
+    多个巨量账号且无任何任务级证据时返回空串，不随意猜测。
+    """
+    row = task_row if isinstance(task_row, dict) else (storage.get_task(task_id) or {})
+    raw_acc = str((row or {}).get("account") or "").strip()
+    if raw_acc:
+        return raw_acc
+    if isinstance(job, dict):
+        jacc = str(job.get("account") or "").strip()
+        if jacc:
+            return jacc
+    task_date = str((row or {}).get("date") or "")
+    roster = load_account_roster()
+    roster_acc = str((roster or {}).get("account") or "").strip() if isinstance(roster, dict) else ""
+    if roster_acc and task_date and str((roster or {}).get("date") or "") == task_date:
+        return roster_acc
+    qc = _qianchuan_profiles()
+    qc_set = set(qc)
+    try:
+        seen = {str(v.get("account") or "").strip()
+                for v in storage.list_videos(task_id)
+                if str(v.get("account") or "").strip()}
+        hit = sorted(seen & qc_set)
+        if len(hit) == 1:
+            return hit[0]
+    except Exception:  # noqa: BLE001
+        pass
+    if roster_acc and (roster_acc in qc_set or not qc):
+        return roster_acc
+    if len(qc) == 1:
+        return qc[0]
     return ""
 
 
@@ -2616,14 +2649,9 @@ def _build_product_flows(task_id: str) -> dict:
     videos = _merge_product_video_rows(storage.list_videos(task_id))
     materials = storage.list_materials(task_id)
     job = _get_job(task_id) or {}
-    # 主账号：优先任务落库值，其次取数任务 job，再其次同日期取数落盘的 account_roster（旧任务兜底）
+    # 主账号：任务落库值 → job → 同日期 roster → 本任务视频归属中的巨量账号 → roster/唯一巨量账号兜底
     task_row = storage.get_task(task_id) or {}
-    main_account = str(
-        task_row.get("account")
-        or job.get("account")
-        or _roster_account_for_date(str(task_row.get("date") or ""))
-        or ""
-    )
+    main_account = _infer_task_main_account(task_id, task_row, job)
     if main_account and not str(task_row.get("account") or "").strip():
         try:
             storage.update_task(task_id, account=main_account)
@@ -3318,8 +3346,9 @@ def api_task(task_id: str):
     t = storage.get_task(task_id)
     if not t:
         raise HTTPException(404, "task not found")
+    job = _get_job(task_id)
     if not str(t.get("account") or "").strip():
-        _acc_fb = _roster_account_for_date(str(t.get("date") or ""))
+        _acc_fb = _infer_task_main_account(task_id, t, job)
         if _acc_fb:
             t["account"] = _acc_fb
             try:
@@ -3330,7 +3359,6 @@ def api_task(task_id: str):
         _recover_local_videos(task_id)
     except Exception as e:  # noqa: BLE001
         _LOG.warning("任务视频补录扫描失败 task=%s: %s", task_id, str(e)[:160])
-    job = _get_job(task_id)
     adv_products = storage.video_stats_by_advertiser(task_id)
     return {
         "task": t,
@@ -3852,6 +3880,12 @@ def api_create_task(body: CreateTaskBody):
                 f"业务日期 {biz_date} 没有已有取数任务，无法补跑；请先点「一键开始」完成取数",
             )
         tid = existing_rerun["id"]
+        # 旧任务可能未落库主账号：补跑时把当前选中的巨量主账号写入任务，避免再次丢失
+        if str(body.account or "").strip() and not str(existing_rerun.get("account") or "").strip():
+            try:
+                storage.update_task(tid, account=str(body.account).strip())
+            except Exception:  # noqa: BLE001
+                pass
         _dl_reset = 0
         _other_reset = 0
         _up_reset = 0
@@ -7875,6 +7909,12 @@ def api_upload(task_id: str, body: UploadBody):
     account, account_note = _resolve_upload_account(body.account)
     if not profiles.profile_exists(account):
         raise HTTPException(400, f"未知账号 {account}")
+    # 回传使用的巨量主账号落库（旧任务未记录时补齐，避免任务主账号信息丢失）
+    if str(account or "").strip() and not str(t.get("account") or "").strip():
+        try:
+            storage.update_task(task_id, account=str(account).strip())
+        except Exception:  # noqa: BLE001
+            pass
 
     # 同一任务已有后台任务在跑（取数/下载/上传）时拒绝，避免并发占用浏览器。
     running_job = _get_job(task_id)
@@ -8922,7 +8962,7 @@ def api_dismiss_upload_issues(task_id: str, body: Optional[DismissIssuesBody] = 
 
 
 @app.post("/api/tasks/{task_id}/auto-rerun")
-def api_auto_rerun_issues(task_id: str):
+def api_auto_rerun_issues(task_id: str, account: str = ""):
     """一键补跑（全自动整合）：A/B 自愈 + 自动复查/归档冻结计划 + D 类自动解冻重试。
 
     前端只需点一次：本接口完成全部库内准备，返回是否需要补下载；
@@ -8933,8 +8973,15 @@ def api_auto_rerun_issues(task_id: str):
       - D 其它冻结（页面入口/重试超限/坏片重下超限等）：自动解除冻结再重试一次；
       - 已成功/已忽略项保持不动。
     """
-    if not storage.get_task(task_id):
+    task_row_ar = storage.get_task(task_id)
+    if not task_row_ar:
         raise HTTPException(404, "task not found")
+    # 一键补跑由前端传入当前选中的巨量主账号：旧任务缺失主账号时补齐落库
+    if str(account or "").strip() and not str(task_row_ar.get("account") or "").strip():
+        try:
+            storage.update_task(task_id, account=str(account).strip())
+        except Exception:  # noqa: BLE001
+            pass
     running_job = _get_job(task_id)
     if running_job and running_job.get("running"):
         raise HTTPException(409, "任务进行中，请等待当前任务完成后再一键补跑")

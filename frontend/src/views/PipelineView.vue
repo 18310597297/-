@@ -1255,7 +1255,10 @@ async function rerunIssues() {
   const tdate = String(detail.value?.task?.date || '')
   if (tdate) runDate.value = tdate
   try {
-    const r = await jpost(`/api/tasks/${tid}/auto-rerun`, {})
+    const r = await jpost(
+      `/api/tasks/${tid}/auto-rerun?account=${encodeURIComponent(runAccount.value || '')}`,
+      {},
+    )
     await refreshResult(true)
     const removed = Number(r.corrupt_videos_removed) || 0
     const reset = Number(r.reset_uploads) || 0
@@ -1603,9 +1606,12 @@ onBeforeUnmount(() => {
             </div>
             <div v-for="row in pagedRows" :key="'row-' + row.key" class="result-row">
               <div class="col-shop">
-                <div class="shop-main-card">
+                <div class="shop-main-card" :class="{ unknown: !mainAccountLabel(row.main_account) }">
                   <span class="shop-role-tag">主账号</span>
-                  <span class="shop-main-name">{{ mainAccountLabel(row.main_account) || '未记录' }}</span>
+                  <span
+                    class="shop-main-name"
+                    :title="mainAccountLabel(row.main_account) ? '' : '历史任务创建时未保存主账号，且当前无 roster/视频记录可回填；补跑或回传一次会自动补写'"
+                  >{{ mainAccountLabel(row.main_account) || '主账号未知' }}</span>
                 </div>
                 <template v-if="row.account">
                   <div class="shop-sub-line">
@@ -1958,6 +1964,12 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   letter-spacing: 0.02em;
 }
+.shop-main-card.unknown {
+  border-color: rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.08);
+}
+.shop-main-card.unknown .shop-role-tag { background: var(--red); }
+.shop-main-card.unknown .shop-main-name { color: var(--red); font-weight: 650; }
 .shop-role-tag.sub {
   background: var(--surface-2);
   color: var(--muted);
