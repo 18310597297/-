@@ -4,7 +4,7 @@ import Icon from '../components/Icon.vue'
 import PageHeader from '../components/PageHeader.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { jget, jpost, fmtInt, fmtTime, fmtRelative } from '../api'
-import { accounts, refreshWorkspace } from '../store'
+import { accounts, applyQuotaPoolsToAccounts, refreshWorkspace } from '../store'
 
 const scan = ref(null)
 const pools = ref([])
@@ -17,6 +17,8 @@ const loginState = ref({})
 const shortcutExists = ref(false)
 const shortcutPath = ref('')
 let timer = null
+let quotaTimer = null
+let quotaPolling = false
 
 const accName = (a) => a?.account || a?.name || ''
 // 展示名：优先 Chrome 里改过的用户名（display_name），目录名仅作内部唯一键
@@ -156,6 +158,30 @@ function subAccounts(a) {
   return scanMap.value[name]?.accounts || []
 }
 
+function applyQuota(q) {
+  pools.value = q?.pools || []
+  applyQuotaPoolsToAccounts(pools.value)
+}
+
+// 下载期间动态刷新额度（每完成一次下载后端即时写台账，前端轮询同步显示）
+async function refreshQuotaPools() {
+  if (quotaPolling || document.hidden) return
+  quotaPolling = true
+  try {
+    const q = await jget('/api/quota')
+    applyQuota(q)
+  } catch {
+    /* 轮询偶发失败忽略 */
+  } finally {
+    quotaPolling = false
+  }
+}
+
+function startQuotaPoll() {
+  if (quotaTimer) clearInterval(quotaTimer)
+  quotaTimer = setInterval(refreshQuotaPools, 3000)
+}
+
 async function load() {
   err.value = ''
   try {
@@ -164,7 +190,7 @@ async function load() {
       jget('/api/quota').catch(() => ({ pools: [] })),
       jget('/api/accounts').catch(() => null),
     ])
-    pools.value = q.pools || []
+    applyQuota(q)
     shortcutExists.value = !!a?.shortcut_exists
     shortcutPath.value = a?.shortcut || ''
   } catch (e) {
@@ -334,6 +360,7 @@ async function createShortcut() {
 
 onMounted(async () => {
   await load()
+  startQuotaPoll()
   try {
     scan.value = await jget('/api/profiles/scan')
     // 只恢复正在进行的扫描进度；绝不自动发起扫描（避免仅打开页面就自行启动 Chrome）
@@ -345,6 +372,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer)
+  if (quotaTimer) clearInterval(quotaTimer)
 })
 </script>
 

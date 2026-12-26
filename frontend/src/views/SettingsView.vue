@@ -5,7 +5,7 @@ import Icon from '../components/Icon.vue'
 import PageHeader from '../components/PageHeader.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { jget, jpost, fmtInt, fmtTime, fmtRelative } from '../api'
-import { accounts, refreshWorkspace, setSelectedAccount, status } from '../store'
+import { accounts, applyQuotaPoolsToAccounts, refreshWorkspace, setSelectedAccount, status } from '../store'
 
 const router = useRouter()
 
@@ -30,6 +30,8 @@ const runDate = ref(ymd(new Date(Date.now() - 86400000)))
 const runAccount = ref('')
 const runBusy = ref(false)
 let timer = null
+let quotaTimer = null
+let quotaPolling = false
 
 function isPlaceholderQuota(v) {
   if (v === null || v === undefined || v === '') return false
@@ -86,6 +88,30 @@ const scanTimeText = computed(() => {
   return Number.isFinite(n) && n > 0 ? fmtTime(n) : String(v)
 })
 
+function applyQuota(q) {
+  pools.value = q?.pools || []
+  applyQuotaPoolsToAccounts(pools.value)
+}
+
+// 下载期间动态刷新额度（每完成一次下载后端即时写台账，前端轮询同步显示）
+async function refreshQuotaPools() {
+  if (quotaPolling || document.hidden) return
+  quotaPolling = true
+  try {
+    const q = await jget('/api/quota')
+    applyQuota(q)
+  } catch {
+    /* 轮询偶发失败忽略 */
+  } finally {
+    quotaPolling = false
+  }
+}
+
+function startQuotaPoll() {
+  if (quotaTimer) clearInterval(quotaTimer)
+  quotaTimer = setInterval(refreshQuotaPools, 3000)
+}
+
 async function load() {
   err.value = ''
   try {
@@ -94,7 +120,7 @@ async function load() {
       jget('/api/quota'),
       jget('/api/account-roster').catch(() => null),
     ])
-    pools.value = q.pools || []
+    applyQuota(q)
     roster.value = r?.roster || null
   } catch (e) {
     err.value = e.message
@@ -295,6 +321,7 @@ async function startRun() {
 
 onMounted(async () => {
   await load()
+  startQuotaPoll()
   try {
     scan.value = await jget('/api/profiles/scan')
     // 只恢复正在进行的扫描进度；绝不自动发起扫描（避免仅打开页面就自行启动 Chrome）
@@ -306,6 +333,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (timer) clearInterval(timer)
+  if (quotaTimer) clearInterval(quotaTimer)
 })
 </script>
 

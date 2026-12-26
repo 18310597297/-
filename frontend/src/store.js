@@ -18,6 +18,19 @@ export function setSelectedAccount(name) {
   localStorage.setItem('jl.account', selectedAccount.value)
 }
 
+// 把最新额度池快照同步回账号列表（账号卡片按 quota_key 取最新余量）
+export function applyQuotaPoolsToAccounts(pools) {
+  const byKey = {}
+  for (const p of (pools || [])) {
+    if (p && p.quota_key) byKey[p.quota_key] = p
+  }
+  for (const a of accounts.value) {
+    const p = a.quota_key ? byKey[a.quota_key] : null
+    if (!p) continue
+    if (p.preview_remaining !== undefined) a.preview_remaining = p.preview_remaining
+  }
+}
+
 export async function refreshWorkspace() {
   workspaceError.value = ''
   try {

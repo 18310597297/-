@@ -75,6 +75,17 @@ def _valid_remaining(v):
     return iv
 
 
+def event_remaining(ev) -> Optional[int]:
+    """从下载进度事件中取真实剩余额度（不合法/占位值返回 None）。"""
+    if not isinstance(ev, dict):
+        return None
+    for key in ("remaining", "remaining_after"):
+        rem = _valid_remaining(ev.get(key))
+        if rem is not None:
+            return rem
+    return None
+
+
 def _joinp(*parts: str) -> str:
     """正斜杠拼接路径（同 .mjs joinp）。落盘 file 字段与 .mjs 保持一致的斜杠风格。"""
     p = "/".join(str(x).replace("\\", "/") for x in parts)

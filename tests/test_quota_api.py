@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.browser import shop_channels  # noqa: E402
+from app.workers_py import download_shards  # noqa: E402
 from app.browser.compass_accounts import (  # noqa: E402
     _quota_source, build_profile_views, parse_preview_remaining, sanitize_preview_remaining,
 )
@@ -232,6 +233,39 @@ class QuotaActualValueAndSourceTest(unittest.TestCase):
             views = build_profile_views(profile_rows=[{"name": "p1"}], quota_by_key=qmap)
         self.assertTrue(views[0].compass_logged_in)
         self.assertEqual(views[0].preview_remaining, 199)
+
+
+class ShardProgressQuotaTest(unittest.TestCase):
+    """每完成一次下载就按进度事件里的真实剩余额度立即写入台账（动态更新）。"""
+
+    class _Ch:
+        key = "profile:P1"
+        profile = "Profile 1"
+        shop_id = "309413730"
+        shop_name = "店铺A"
+
+    def test_progress_event_records_actual_remaining_immediately(self) -> None:
+        seen = []
+        cb = download_shards._wrap_progress(seen.append, self._Ch())
+        with mock.patch("app.storage.record_quota") as rec:
+            cb({"phase": "video", "status": "done", "video_id": "v1", "remaining": 198})
+            cb({"phase": "video", "status": "done", "video_id": "v2", "remaining": 198})
+            cb({"phase": "video", "status": "done", "video_id": "v3", "remaining": 9999})
+            cb({"phase": "video", "status": "done", "video_id": "v4", "remaining": 197})
+        # 相同值不重复写；9999 占位值不入账；197 立即写入
+        self.assertEqual([c.args[1] for c in rec.call_args_list], [198, 197])
+        self.assertTrue(all(c.args[0] == "profile:P1" for c in rec.call_args_list))
+        # 原进度事件照常转发，并带上通道归属字段
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(seen[0]["profile"], "Profile 1")
+        self.assertEqual(seen[0]["channel"], "profile:P1")
+
+    def test_records_even_without_progress_cb(self) -> None:
+        cb = download_shards._wrap_progress(None, self._Ch())
+        with mock.patch("app.storage.record_quota") as rec:
+            cb({"phase": "video", "status": "done", "remaining": 0})
+        self.assertEqual(rec.call_count, 1)
+        self.assertEqual(rec.call_args.args[1], 0)
 
 
 if __name__ == "__main__":

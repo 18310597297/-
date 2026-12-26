@@ -9,7 +9,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 from app import config, storage
-from app.workers_py.download_videos import download_videos, item_key, normalize_targets
+from app.workers_py.download_videos import (
+    download_videos, event_remaining, item_key, normalize_targets,
+)
 
 from .browser import pool as _pool
 
@@ -103,13 +105,26 @@ def parallel_download(
     chunks, unassigned = _allocate(pids, accounts)
 
     def run(acc: dict, chunk: list[str], idx: int):
+        qkey_box = {"key": _account_quota_key(acc)}
+        last_quota = {"rem": None}
+
         def cb(ev):
-            if progress_cb is None:
-                return
             try:
-                e = dict(ev)
+                e = dict(ev or {})
                 e["account"] = acc.get("name")
-                progress_cb(e)
+                rem = event_remaining(e)
+                if rem is not None and rem != last_quota["rem"]:
+                    last_quota["rem"] = rem
+                    try:
+                        storage.record_quota(
+                            qkey_box["key"], rem, kind="preview",
+                            note=(f"account={acc.get('name')} multi task={task_id} "
+                                  f"video={e.get('video_id') or ''} status={e.get('status') or ''}"),
+                        )
+                    except Exception:
+                        pass
+                if progress_cb is not None:
+                    progress_cb(e)
             except Exception:
                 pass
 
@@ -119,6 +134,7 @@ def parallel_download(
             try:
                 from app.browser.compass_identity import resolve_compass_identity, save_identity
                 save_identity(str(acc.get("name")), resolve_compass_identity(sess))
+                qkey_box["key"] = _account_quota_key(acc)
             except Exception:
                 pass
             out_json = str((config.DATA_DIR / f"download_{task_id}_{acc.get('name')}_{idx}.json").resolve())

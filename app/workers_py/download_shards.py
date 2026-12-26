@@ -26,7 +26,7 @@ from typing import Callable, List, Optional
 
 from app import config
 
-from .download_videos import date_type_for, download_videos
+from .download_videos import date_type_for, download_videos, event_remaining
 
 
 def _pair_key(item) -> tuple:
@@ -99,9 +99,14 @@ def _channel_json_path(out_json: str, channel) -> str:
 
 
 def _wrap_progress(progress_cb, channel):
-    """给通道的进度回调补上用户/店铺标识（前端可显示「哪个用户、哪个文件」）。"""
-    if progress_cb is None:
-        return None
+    """给通道的进度回调补上用户/店铺标识，并实时写入实际剩余额度台账。
+
+    每完成一次视频地址获取/视频下载，进度事件会带上接口返回的真实剩余额度
+    （remaining / remaining_after）；这里立即写入 quota_ledger，前端轮询即可动态更新，
+    不必等到整轮下载或自动回传结束。
+    """
+    qkey = str(getattr(channel, "key", "") or "")
+    last_written = {"rem": None}
 
     def cb(ev):
         try:
@@ -110,7 +115,23 @@ def _wrap_progress(progress_cb, channel):
             e["shop_id"] = getattr(channel, "shop_id", None)
             e["shop_name"] = getattr(channel, "shop_name", None)
             e["channel"] = getattr(channel, "key", "")
-            progress_cb(e)
+            if qkey:
+                rem = event_remaining(e)
+                if rem is not None and rem != last_written["rem"]:
+                    last_written["rem"] = rem
+                    try:
+                        from app import storage
+                        storage.record_quota(
+                            qkey, rem, kind="preview",
+                            note=(f"source=shards account={e.get('profile') or ''} "
+                                  f"shop={e.get('shop_name') or e.get('shop_id') or ''} "
+                                  f"video={e.get('video_id') or ''} "
+                                  f"status={e.get('status') or ''}"),
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+            if progress_cb is not None:
+                progress_cb(e)
         except Exception:  # noqa: BLE001
             pass
 

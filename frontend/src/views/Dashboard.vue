@@ -8,7 +8,7 @@ import StatCard from '../components/StatCard.vue'
 import StatusPill from '../components/StatusPill.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { jget, fmtDate, fmtInt, pct } from '../api'
-import { accounts, refreshWorkspace, status, selectedAccount, workspaceError } from '../store'
+import { accounts, applyQuotaPoolsToAccounts, refreshWorkspace, status, selectedAccount, workspaceError } from '../store'
 
 const router = useRouter()
 const pools = ref([])
@@ -17,6 +17,8 @@ const err = ref('')
 const loading = ref(false)
 const chartEl = ref(null)
 let chart = null
+let quotaTimer = null
+let quotaPolling = false
 
 const STAGES = [
   { key: 'fetch', title: '千川取数', desc: '出单商品 / 消耗 / 成交', icon: 'database', tone: 'tone-cyan' },
@@ -84,6 +86,7 @@ async function load() {
     await refreshWorkspace()
     const [q, t] = await Promise.all([jget('/api/quota'), jget('/api/tasks')])
     pools.value = q.pools || []
+    applyQuotaPoolsToAccounts(pools.value)
     tasks.value = Array.isArray(t) ? t : (t.tasks || [])
     await nextTick()
     renderChart()
@@ -91,6 +94,23 @@ async function load() {
     err.value = e.message
   } finally {
     loading.value = false
+  }
+}
+
+// 下载期间动态刷新额度（每完成一次下载后端即时写台账，前端轮询同步显示）
+async function refreshQuotaPools() {
+  if (quotaPolling || document.hidden || !chartEl.value) return
+  quotaPolling = true
+  try {
+    const q = await jget('/api/quota')
+    pools.value = q.pools || []
+    applyQuotaPoolsToAccounts(pools.value)
+    await nextTick()
+    renderChart()
+  } catch {
+    /* 轮询偶发失败忽略 */
+  } finally {
+    quotaPolling = false
   }
 }
 
@@ -155,9 +175,11 @@ function goSettings() {
 
 onMounted(() => {
   load()
+  quotaTimer = setInterval(refreshQuotaPools, 3000)
   window.addEventListener('resize', onResize)
 })
 onBeforeUnmount(() => {
+  if (quotaTimer) clearInterval(quotaTimer)
   window.removeEventListener('resize', onResize)
   if (chart) { chart.dispose(); chart = null }
 })

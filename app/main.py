@@ -4084,6 +4084,8 @@ def _run_download_single(task_id: str, account: Optional[str] = None,
         # 前端「正在处理哪个商品/文件」：worker 每处理一步回调一次，写入内存 job。
         # multi=True 时按账号分别保存（多账号并行各有自己的当前文件）。
         progress_state: Dict[str, dict] = {}
+        _event_qkey = _quota_key(acc_name)
+        _event_quota_last = {"rem": None}
 
         def _on_progress(ev):
             try:
@@ -4095,6 +4097,20 @@ def _run_download_single(task_id: str, account: Optional[str] = None,
                     _set_job(task_id, progress={"multi": True,
                                                 "accounts": dict(progress_state)})
                 else:
+                    # 每完成一次视频地址获取/下载就按真实剩余额度立即记账（动态更新）
+                    from .workers_py.download_videos import event_remaining
+                    rem = event_remaining(ev)
+                    if rem is not None and rem != _event_quota_last["rem"]:
+                        _event_quota_last["rem"] = rem
+                        try:
+                            storage.record_quota(
+                                _event_qkey, rem, kind="preview",
+                                note=(f"source=entity_ref_live account={acc_name} task={task_id} "
+                                      f"video={ev.get('video_id') or ''} "
+                                      f"status={ev.get('status') or ''}"),
+                            )
+                        except Exception:
+                            pass
                     _set_job(task_id, progress={"multi": False,
                                                 "account": acc_name, **ev})
             except Exception:
@@ -4890,11 +4906,27 @@ def _run_download_auto(task_id: str, account: Optional[str],
         begin_date = end_date  # 默认单日（不再用固定 N 天）
 
     progress_state: Dict[str, dict] = {}
+    _quota_ctx = {"qkey": "", "last": None}
 
     def _on_progress(ev):
         try:
             if not isinstance(ev, dict):
                 return
+            # 每完成一次视频地址获取/下载就按真实剩余额度立即记账（动态更新）
+            from .workers_py.download_videos import event_remaining
+            rem = event_remaining(ev)
+            qk = _quota_ctx["qkey"]
+            if qk and rem is not None and rem != _quota_ctx["last"]:
+                _quota_ctx["last"] = rem
+                try:
+                    storage.record_quota(
+                        qk, rem, kind="preview",
+                        note=(f"source=entity_ref_live account={current_profile_name or account} "
+                              f"task={task_id} video={ev.get('video_id') or ''} "
+                              f"status={ev.get('status') or ''}"),
+                    )
+                except Exception:
+                    pass
             progress_state["auto"] = ev
             _set_job(task_id, progress={"multi": False,
                                         "account": current_profile_name or account, **ev})
@@ -4980,6 +5012,8 @@ def _run_download_auto(task_id: str, account: Optional[str],
                                "not_logged_in_or_store_unknown", prev_remaining, False,
                                "切换后未识别到罗盘店铺，跳过（不猜测账号/店铺）")
                 continue
+            _quota_ctx["qkey"] = qkey
+            _quota_ctx["last"] = None
 
             # 该用户本轮已使用过 → 跳过（不重复消耗视频地址额度）；不同用户即使同名/同店也照常判定
             if qkey in processed_pools:
@@ -6394,6 +6428,21 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 per_product=_per, source=src, date_from=begin_date, date_to=end_date,
                 quota_limited=_ql,
             )
+            # 每轮分片下载完成即把各通道实际剩余额度写入台账（不等自动回传结束）
+            for _ch in (detail.get("channels") or []):
+                _last = (_ch.get("quota") or {}).get("last_remaining")
+                _qk = str(_ch.get("quota_key") or "")
+                if _last is None or not _qk:
+                    continue
+                try:
+                    storage.record_quota(
+                        _qk, int(_last), kind="preview",
+                        note=(f"source=shards account={acc_name} task={task_id} "
+                              f"shop={_ch.get('shop_name') or _ch.get('shop_id')} "
+                              f"videos={_ch.get('videos')}"),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             _finalize_download_statuses(
                 task_id, pids, _per, src, begin_date, end_date, quota_limited=_ql,
             )

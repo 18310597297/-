@@ -5,7 +5,7 @@ import Icon from '../components/Icon.vue'
 import PageHeader from '../components/PageHeader.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { jget, jpost, fmtDate, fmtInt, fmtNum, fmtBytes, fmtRelative } from '../api'
-import { accounts, refreshWorkspace, setSelectedAccount, status, workspaceError } from '../store'
+import { accounts, applyQuotaPoolsToAccounts, refreshWorkspace, setSelectedAccount, status, workspaceError } from '../store'
 
 const router = useRouter()
 
@@ -99,6 +99,8 @@ const pipeline = reactive({
 // 刷新后恢复流水线状态：本地快照 + 后端 job 状态共同恢复
 const PIPELINE_KEY = 'jl.pipeline_state'
 let resumeTimer = null
+let quotaTimer = null
+let quotaPolling = false
 let restoringPipeline = false
 
 function persistPipeline() {
@@ -986,6 +988,25 @@ function closePreview() {
   previewVideo.value = null
 }
 
+function applyQuota(q) {
+  pools.value = q?.pools || []
+  applyQuotaPoolsToAccounts(pools.value)
+}
+
+// 下载期间动态刷新额度（每完成一次下载后端即时写台账，前端轮询同步显示）
+async function refreshQuotaPools() {
+  if (quotaPolling || document.hidden) return
+  quotaPolling = true
+  try {
+    const q = await jget('/api/quota')
+    applyQuota(q)
+  } catch {
+    /* 轮询偶发失败忽略 */
+  } finally {
+    quotaPolling = false
+  }
+}
+
 async function load() {
   err.value = ''
   try {
@@ -994,7 +1015,7 @@ async function load() {
       jget('/api/quota').catch(() => ({ pools: [] })),
       jget('/api/settings').catch(() => null),
     ])
-    pools.value = q.pools || []
+    applyQuota(q)
     if (s) {
       settings.value = {
         upload_concurrency: Number(s.upload_concurrency) || 2,
@@ -1068,15 +1089,17 @@ async function refreshResult(quiet = false) {
   if (!quiet) resultBusy.value = true
   let ok = true
   try {
-    const [d, f, p] = await Promise.all([
+    const [d, f, p, q] = await Promise.all([
       jget(`/api/tasks/${currentTask.value}`).catch(() => null),
       jget(`/api/tasks/${currentTask.value}/product-flows`).catch(() => null),
       jget(`/api/tasks/${currentTask.value}/pending-uploads`).catch(() => null),
+      jget('/api/quota').catch(() => null),
     ])
     if (!d) ok = false
     detail.value = d
     flows.value = f?.products || []
     pending.value = p
+    if (q) applyQuota(q)
   } catch (e) {
     ok = false
     if (!quiet) err.value = e.message
@@ -1632,6 +1655,7 @@ function openVideos() {
 
 onMounted(async () => {
   await load()
+  quotaTimer = setInterval(refreshQuotaPools, 3000)
   await loadTasks()
   if (currentTask.value) {
     pipeline.taskId = currentTask.value
@@ -1642,6 +1666,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopResumePoll()
+  if (quotaTimer) clearInterval(quotaTimer)
 })
 </script>
 
