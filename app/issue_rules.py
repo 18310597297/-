@@ -28,7 +28,7 @@ ACTION_CHECK_SUBACCOUNT = "check_subaccount"
 ACTION_MANUAL = "manual"
 
 ACTION_TEXT = {
-    ACTION_REDOWNLOAD: "补跑下载该视频后回传",
+    ACTION_REDOWNLOAD: "自动备份坏片/移出缺失记录并补跑下载后回传",
     ACTION_RETRY: "自动重试回传",
     ACTION_FIX_PLAN: "到千川启用/恢复或重建计划后解除冻结再重试",
     ACTION_FIX_PERMISSION: "到千川确认账号权限/登录态后解除冻结再重试",

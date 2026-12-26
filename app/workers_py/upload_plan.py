@@ -312,7 +312,7 @@ def _normalized_copy(src: Path, *, width: int | None = None, height: int | None 
                f"{okbps:.0f}kbps，{out.stat().st_size / 1048576:.1f}MB）")
         if dur > 0 and od > 0 and od < max(4.0, dur * 0.5):
             msg += (f"；源视频文件不完整：标称 {dur:.1f}s，实际仅能解码 {od:.1f}s，"
-                    f"请删除该视频后点「补跑下载」重新下载")
+                    f"需重新下载该视频（可点「异常自愈重跑」自动备份坏片并补下）")
         return None, msg
     return out, ""
 
