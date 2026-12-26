@@ -64,9 +64,9 @@ class CompassIdentityKeyTests(unittest.TestCase):
 
 
 class DiscoveryProbeGateTests(unittest.TestCase):
-    """按需单用户探测：只用权威 profile→tab 映射，未知额度不能当可用通道。"""
+    """按需单用户探测：只用权威 profile→tab 映射，额度未知时保留通道由下载接口实测。"""
 
-    def _discover(self, probe_ret):
+    def _discover(self, probe_ret, ident=None):
         sess = mock.Mock()
         sess.page = object()
         targets = [
@@ -75,7 +75,7 @@ class DiscoveryProbeGateTests(unittest.TestCase):
             {"tab_id": "tab2", "url": "https://compass.jinritemai.com/y",
              "browserContextId": "ctx-ignored"},
         ]
-        ident = {"ok": True, "shop_id": "309413730", "shop_name": "同名店铺"}
+        ident = ident or {"ok": True, "shop_id": "309413730", "shop_name": "同名店铺"}
         with mock.patch.object(sc, "list_page_targets", return_value=targets), \
                 mock.patch.object(sc, "_get_tab_retry", return_value=object()), \
                 mock.patch.object(sc, "identify_tab_shop", return_value=ident), \
@@ -88,15 +88,21 @@ class DiscoveryProbeGateTests(unittest.TestCase):
                 sess, only_tab_ids=["tab1"],
                 profile_by_tab={"tab1": "Profile 3"})
 
-    def test_failed_probe_marked_unusable_not_unknown_usable(self):
+    def test_failed_probe_kept_usable_for_live_download_probe(self):
         res = self._discover((None, ""))
         self.assertEqual(res.total_tabs, 1)
         self.assertEqual(len(res.channels), 1)
         ch = res.channels[0]
         self.assertEqual(ch.profile, "Profile 3")
-        self.assertFalse(ch.usable)
-        self.assertIn("额度探测失败", ch.reason)
-        self.assertEqual(res.usable, [])
+        self.assertIsNone(ch.remaining)
+        self.assertTrue(ch.usable)
+        self.assertIn("下载接口首次实测", ch.reason)
+        self.assertEqual([c.profile for c in res.usable], ["Profile 3"])
+
+    def test_not_logged_in_tab_skipped_silently(self):
+        res = self._discover((None, ""), ident={"ok": False, "error": "未登录罗盘"})
+        self.assertEqual(res.channels, [])
+        self.assertEqual(res.ignored, [])
 
     def test_probe_success_keeps_channel_usable_with_known_quota(self):
         res = self._discover((150, "entity_ref"))

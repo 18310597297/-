@@ -5468,7 +5468,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 _remember_ids([tid])
             if not info.get("ok") or not tid:
                 why = str(info.get("error") or "准备罗盘标签失败（未返回可用标签）")
-                ignored_all.append({"profile": name, "reason": "未登录罗盘/准备标签失败：" + why})
+                ignored_all.append({"profile": name, "reason": "准备罗盘标签失败：" + why})
                 if tid and created:
                     _cleanup_ids([tid])
                 return []

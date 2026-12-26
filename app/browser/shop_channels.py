@@ -663,15 +663,18 @@ def _probe_remaining_by_quota_api(session, tab):
         return None, ""
     data = j.get("data")
     if isinstance(data, dict):
-        for k in ("remaining_cnt", "remaining_count", "remaining", "remain_cnt", "left_cnt"):
+        for k in ("remaining_cnt", "remaining_count", "remaining", "remain_cnt", "left_cnt",
+                  "view_quota", "quota", "view_remaining"):
             if k not in data:
                 continue
             raw = data.get(k)
+            # 9999 等平台占位/哨兵值按未知处理；其余数值（含旧版可用的 view_quota/quota 字段）
+            # 正常作为该用户自己的剩余额度返回，避免接口字段改名后全部误判为探测失败。
             v = sanitize_preview_remaining(raw)
             if v is not None:
                 return v, "quota_api"
             if raw is not None:
-                _LOG.info("额度 API 返回异常占位值 key=%s raw=%s，按未知处理", k, raw)
+                _LOG.info("额度 API 返回异常占位值 key=%s raw=%s，按未知处理", k, str(raw)[:80])
         # 兜底：接口只给总量/已用量时自行相减
         total = None
         used = None
@@ -689,8 +692,9 @@ def _probe_remaining_by_quota_api(session, tab):
             v = sanitize_preview_remaining(max(0, total - used))
             if v is not None:
                 return v, "quota_api"
-    _LOG.info("额度 API 未返回剩余额度 st=%s msg=%s",
-              j.get("st"), str(j.get("msg") or "")[:100])
+    _LOG.info("额度 API 未返回剩余额度 st=%s msg=%s keys=%s",
+              j.get("st"), str(j.get("msg") or "")[:100],
+              ",".join(str(x) for x in list(data.keys())[:10]) if isinstance(data, dict) else "")
     return None, ""
 
 
@@ -902,11 +906,10 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             except Exception:  # noqa: BLE001
                 pass
         if not ident.get("ok"):
-            item["shop_id"] = ident.get("shop_id")
-            item["shop_name"] = ident.get("shop_name")
+            # 未登录罗盘/识别不到店铺的账号直接跳过，不计入错误摘要，也不参与下载分片
             why = ident.get("msg") or ident.get("error") or "未登录罗盘"
-            item["reason"] = "未登录罗盘/识别店铺失败：" + str(why)[:120]
-            res.ignored.append(item)
+            _LOG.info("跳过未登录/未识别罗盘标签 profile=%s tab=%s why=%s",
+                      item.get("profile") or "-", tid_now[:8], str(why)[:120])
             continue
 
         blocked = _tab_permission_blocked(tab)
@@ -989,16 +992,16 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
                     ch.remaining_source, "实时探测")
                 ch.reason = f"{src_txt}显示今日剩余额度为 0，本通道不参与分片"
             elif read_remaining and ch.remaining is None:
+                # 额度探测失败/接口返回占位值或暂无历史 ref 时，不能把已登录账号直接判死：
+                # 保留通道由下载接口首次实测（拿到真实 remaining_cnt / 耗尽信号后再决定是否继续）。
+                ch.usable = True
                 if c.get("_probe_no_ref"):
-                    # 空库/无任何历史 ref：无法接口实测，但也不能判 0，保留通道由下载接口首次实测
-                    ch.usable = True
+                    ch.reason = "暂无历史额度记录，保留通道由下载接口首次实测"
                     _LOG.info("通道无历史 ref 可探测，保留通道由下载接口实测 user=%s shop=%s(%s)",
                               ch.profile or ch.tab_id[:8], ch.shop_name, ch.shop_id)
                 else:
-                    # 未知额度不能当可用通道并发，否则会在实际无额度时空跑并撑爆内存
-                    ch.usable = False
-                    ch.reason = "额度探测失败（页面未显示余量且接口未返回剩余额度），本通道不参与分片"
-                    _LOG.info("通道额度探测失败 user=%s shop=%s(%s)",
+                    ch.reason = "额度暂未取到，保留通道由下载接口首次实测"
+                    _LOG.info("通道额度未取到，保留通道由下载接口实测 user=%s shop=%s(%s)",
                               ch.profile or ch.tab_id[:8], ch.shop_name, ch.shop_id)
             res.channels.append(ch)
             continue

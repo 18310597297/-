@@ -94,7 +94,7 @@ class QuotaSentinelAndSourceTest(unittest.TestCase):
         self.assertIsNone(parse_preview_remaining("页面没有额度文案"))
         self.assertIsNone(parse_preview_remaining(""))
 
-    def test_quota_api_ignores_sentinel_and_generic_quota_keys(self) -> None:
+    def test_quota_api_accepts_view_quota_and_ignores_sentinel(self) -> None:
         class _S:
             def __init__(self, payload):
                 self.payload = payload
@@ -107,11 +107,15 @@ class QuotaSentinelAndSourceTest(unittest.TestCase):
             shop_channels._probe_remaining_by_quota_api(
                 _S({"data": {"remaining_cnt": 9999}, "st": 0}), _FakeTab("x", 0)),
             (None, ""))
-        # 只有含义不明的 quota 字段（可能是总量/占位）不能当余量
+        # 旧版可用的 view_quota / quota 字段仍作为该用户自己的剩余额度接收
+        self.assertEqual(
+            shop_channels._probe_remaining_by_quota_api(
+                _S({"data": {"view_quota": 77}, "st": 0}), _FakeTab("x", 0)),
+            (77, "quota_api"))
         self.assertEqual(
             shop_channels._probe_remaining_by_quota_api(
                 _S({"data": {"quota": 888}, "st": 0}), _FakeTab("x", 0)),
-            (None, ""))
+            (888, "quota_api"))
         self.assertEqual(
             shop_channels._probe_remaining_by_quota_api(
                 _S({"data": {"total_cnt": 200, "used_cnt": 20}, "st": 0}), _FakeTab("x", 0)),
