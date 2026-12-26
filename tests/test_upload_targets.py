@@ -338,6 +338,37 @@ class UploadQueueServiceTest(UploadTargetsTestBase):
         self.assertEqual(stats2["claimed"], 0)
         self.assertEqual(len(state["calls"]), 2)
 
+    def test_single_plan_many_videos_split_to_fill_workers(self) -> None:
+        """只有 1 个计划 6 个视频、并发 3：拆任务填满 3 槽并发，全部成功。"""
+        self._targets([("A1", "ad1", f"v{i}") for i in range(1, 7)])
+        lock = threading.Lock()
+        state = {"active": 0, "max_active": 0, "calls": 0}
+        done = {"n": 0}
+
+        def fake_batch(advertiser_id, ad_id, items):
+            with lock:
+                state["active"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+                state["calls"] += 1
+            time.sleep(0.25)
+            with lock:
+                state["active"] -= 1
+                done["n"] += len(items)
+            return [{"video_id": it["video_id"], "status": "uploaded",
+                     "message": "ok"} for it in items]
+
+        svc = UploadQueueService("t1", fake_batch, max_workers=3, max_attempts=3)
+        stats = svc.run_pending()
+        self.assertEqual(stats["claimed"], 6)
+        self.assertEqual(stats["uploaded"], 6)
+        self.assertEqual(stats["failed"], 0)
+        # 拆成 >=3 个任务，峰值并发应达到 3（不会因为只有 1 个计划退化为单并发）
+        self.assertGreaterEqual(state["calls"], 3)
+        self.assertEqual(state["max_active"], 3)
+        self.assertEqual(done["n"], 6)
+        rows = storage.list_upload_targets("t1")
+        self.assertTrue(all(r["status"] == "uploaded" for r in rows))
+
     def test_failed_retry_and_max_attempts(self) -> None:
         self._targets([("A1", "ad1", "v1")])
         calls = {"n": 0}

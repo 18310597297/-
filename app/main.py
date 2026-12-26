@@ -5009,7 +5009,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         "rejected_spec": 0, "failed": 0, "no_plan": 0,
     }
     dl_ui = {"active": False, "txt": ""}
-    upload_tab_box: Dict[str, object] = {"tabs": {}, "created": set(), "used_existing": False}
+    upload_tab_box: Dict[str, object] = {"created": set(), "used_existing": False}
     upload_tab_lock = threading.Lock()
     upload_ctx_box: Dict[str, object] = {"resolved": False, "ctx": "", "primary": False}
     upload_account_box = {"name": ""}
@@ -5426,23 +5426,15 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         upload_queue = queue.Queue()
         upload_stop = threading.Event()
 
-        def _upload_tab(adv: str = ""):
-            """取得/创建指定子账号专用的上传标签。
+        # 自动回传并发标签池：固定并发槽数量，任务动态分配、标签跨任务/子账号/计划复用，
+        # 不再按子账号绑定标签（避免某子账号完成后标签闲置导致实际并发下降）。
+        upload_create_lock = threading.Lock()
+        upload_pool_cond = threading.Condition()
+        upload_pool_state: Dict[str, object] = {"idle": [], "all": [], "creating": 0}
 
-            同子账号内复用同一标签（串行）；不同子账号各自一个独立标签，才能并发上传。
-            标签都建在回传账号（已登录千川的巨量账号）所在的 browserContext 内。
-            """
-            key = str(adv or "")
-            with upload_tab_lock:
-                tabs = upload_tab_box["tabs"]
-                cur = tabs.get(key)
-                if cur is not None:
-                    try:
-                        if not getattr(cur, "closed", False):
-                            return cur
-                    except Exception:  # noqa: BLE001
-                        pass
-                    tabs.pop(key, None)
+        def _create_upload_tab():
+            """在回传账号所在 browserContext 内新建（或首次复用）一个上传标签。"""
+            with upload_create_lock:
                 try:
                     from .browser.session_factory import (
                         _map_contexts, _open_profile_window, _running_profile, _target_infos)
@@ -5489,8 +5481,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                                                "primary": is_primary})
                     want_ctx = str(upload_ctx_box.get("ctx") or "") or None
                     tid = ""
-                    # 仅首次复用已打开的千川工作标签；后续子账号并发必须各自新建独立标签
-                    if not tabs and not upload_tab_box.get("used_existing"):
+                    # 仅首次复用已打开的千川工作标签；后续并发槽各自新建独立标签
+                    if not upload_tab_box.get("used_existing"):
                         for tinfo in (_target_infos(page_obj) or []):
                             if str(tinfo.get("type") or "") != "page":
                                 continue
@@ -5518,15 +5510,75 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     tab_obj = page_obj.get_tab(tid)
                     if tab_obj is None:
                         return None
-                    tabs[key] = tab_obj
-                    _LOG.info("[自动回传-并发标签] task=%s adv=%s tab=%s 当前标签数=%d 并发上限=%d",
-                              task_id, key, tid[:10], len(tabs), _auto_upload_concurrency())
                     time.sleep(0.6)
                     return tab_obj
                 except Exception as e:  # noqa: BLE001
-                    _LOG.warning("自动回传打开千川标签失败 task=%s adv=%s: %s",
-                                 task_id, key, str(e)[:160])
+                    _LOG.warning("自动回传打开千川标签失败 task=%s: %s",
+                                 task_id, str(e)[:160])
                     return None
+
+        def _acquire_upload_tab():
+            """从并发标签池领取一个标签：优先复用空闲标签，不足并发槽则新建一个。"""
+            while True:
+                do_create = False
+                with upload_pool_cond:
+                    idle = upload_pool_state["idle"]
+                    while idle:
+                        cur = idle.pop()
+                        try:
+                            if not getattr(cur, "closed", False):
+                                return cur
+                        except Exception:  # noqa: BLE001
+                            pass
+                    total = len(upload_pool_state["all"]) + int(upload_pool_state["creating"])
+                    if total < _auto_upload_concurrency():
+                        upload_pool_state["creating"] = int(upload_pool_state["creating"]) + 1
+                        do_create = True
+                    else:
+                        if upload_stop.is_set():
+                            return None
+                        upload_pool_cond.wait(timeout=1.0)
+                        continue
+                if do_create:
+                    tab_obj = None
+                    try:
+                        for _try in (1, 2):
+                            tab_obj = _create_upload_tab()
+                            if tab_obj is not None:
+                                break
+                            time.sleep(0.4)
+                    except Exception:  # noqa: BLE001
+                        tab_obj = None
+                    with upload_pool_cond:
+                        upload_pool_state["creating"] = max(
+                            0, int(upload_pool_state["creating"]) - 1)
+                        if tab_obj is not None:
+                            upload_pool_state["all"].append(tab_obj)
+                        upload_pool_cond.notify_all()
+                    if tab_obj is None:
+                        return None
+                    _LOG.info(
+                        "[自动回传-并发标签池] task=%s 领取标签=%s 池大小=%d 并发上限=%d",
+                        task_id, str(getattr(tab_obj, "tab_id", ""))[:10],
+                        len(upload_pool_state["all"]), _auto_upload_concurrency())
+                    return tab_obj
+
+        def _release_upload_tab(tab_obj) -> None:
+            """归还标签到池中复用；标签若已关闭则从池中移除，下次自动补建。"""
+            if tab_obj is None:
+                return
+            closed = False
+            try:
+                closed = bool(getattr(tab_obj, "closed", False))
+            except Exception:  # noqa: BLE001
+                closed = True
+            with upload_pool_cond:
+                if closed:
+                    upload_pool_state["all"] = [
+                        x for x in upload_pool_state["all"] if x is not tab_obj]
+                elif not any(x is tab_obj for x in upload_pool_state["idle"]):
+                    upload_pool_state["idle"].append(tab_obj)
+                upload_pool_cond.notify_all()
 
         def _record_upload_result(pid: str, adv: str, ad_id: str, fp: str,
                                   local_id: str, r: dict) -> None:
@@ -5685,12 +5737,8 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         from .workers_py.upload_plan import upload_plan_video
 
         def _batch_upload(adv: str, ad_id: str, items: List[dict]) -> List[dict]:
-            """同子账号、同计划的多视频一次批量上传，并逐条记录素材状态。
-
-            UploadQueueService 按子账号并发调用本函数：每个子账号取自己的专用标签，
-            不同子账号互不抢占页面；同子账号内仍串行。
-            """
-            tab_obj = _upload_tab(adv)
+            """同计划多视频批量上传；从并发标签池动态借用/归还标签（各并发槽全程复用）。"""
+            tab_obj = _acquire_upload_tab()
             if tab_obj is None:
                 msg = "无法打开已登录千川的回传账号标签（请检查巨量账号千川登录态）"
                 outs: List[dict] = []
@@ -5702,59 +5750,63 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         it["file_path"], it["video_id"], r)
                     outs.append(r)
                 return outs
-            pairs: List[Tuple[dict, dict]] = []
-            with live_lock:
-                upload_live.update({
-                    "active": True, "phase": "uploading",
-                    "product_id": str(items[0].get("product_id") or "") if items else "",
-                    "advertiser_id": adv,
-                })
-            _push_live()
-            if len(items) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
-                try:
-                    brs = upload_plan_mod.upload_plan_batch(
-                        session, adv, ad_id, [x["file_path"] for x in items],
-                        tab=tab_obj, task_id=task_id)
-                except Exception as e:  # noqa: BLE001
-                    _LOG.exception(
-                        "[自动批量上传异常] task=%s adv=%s ad=%s files=%d err=%s",
-                        task_id, adv, ad_id, len(items), str(e)[:300])
-                    brs = None
-                if isinstance(brs, list) and len(brs) == len(items):
-                    pairs = list(zip(items, brs))
-                else:
-                    _LOG.warning(
-                        "[自动批量上传结果不符回退单条] task=%s adv=%s ad=%s want=%d got=%s",
-                        task_id, adv, ad_id, len(items),
-                        (len(brs) if isinstance(brs, list) else type(brs).__name__))
-            if not pairs:
-                plan_fail_r: dict = {}
-                for it in items:
-                    if plan_fail_r:
-                        # 计划已判定不可用：整计划一次判定，其余视频直接复用失败结果并冻结
-                        r = _skip_plan_result(it, plan_fail_r)
+            try:
+                pairs: List[Tuple[dict, dict]] = []
+                with live_lock:
+                    upload_live.update({
+                        "active": True, "phase": "uploading",
+                        "product_id": str(items[0].get("product_id") or "") if items else "",
+                        "advertiser_id": adv,
+                    })
+                _push_live()
+                if len(items) > 1 and hasattr(upload_plan_mod, "upload_plan_batch"):
+                    try:
+                        brs = upload_plan_mod.upload_plan_batch(
+                            session, adv, ad_id, [x["file_path"] for x in items],
+                            tab=tab_obj, task_id=task_id)
+                    except Exception as e:  # noqa: BLE001
+                        _LOG.exception(
+                            "[自动批量上传异常] task=%s adv=%s ad=%s files=%d err=%s",
+                            task_id, adv, ad_id, len(items), str(e)[:300])
+                        brs = None
+                    if isinstance(brs, list) and len(brs) == len(items):
+                        pairs = list(zip(items, brs))
                     else:
-                        try:
-                            r = upload_plan_video(
-                                session, adv, ad_id, it["file_path"], tab=tab_obj,
-                                task_id=task_id)
-                        except Exception as e:  # noqa: BLE001
-                            r = {"status": "failed", "ad_id": ad_id,
-                                 "video_id": it["video_id"],
-                                 "message": f"上传异常：{type(e).__name__}: "
-                                            f"{str(e).splitlines()[0][:160]}"}
-                        if _plan_unavailable_message(r):
-                            plan_fail_r = r
-                    pairs.append((it, r))
-            outs = []
-            for it, r in pairs:
-                rr = dict(r or {})
-                rr["video_id"] = str(rr.get("video_id") or it["video_id"])
-                _record_upload_result(
-                    str(it.get("product_id") or ""), adv, ad_id,
-                    it["file_path"], it["video_id"], rr)
-                outs.append(rr)
-            return outs
+                        _LOG.warning(
+                            "[自动批量上传结果不符回退单条] task=%s adv=%s ad=%s want=%d got=%s",
+                            task_id, adv, ad_id, len(items),
+                            (len(brs) if isinstance(brs, list) else type(brs).__name__))
+                if not pairs:
+                    plan_fail_r: dict = {}
+                    for it in items:
+                        if plan_fail_r:
+                            # 计划已判定不可用：整计划一次判定，其余视频直接复用失败结果并冻结
+                            r = _skip_plan_result(it, plan_fail_r)
+                        else:
+                            try:
+                                r = upload_plan_video(
+                                    session, adv, ad_id, it["file_path"], tab=tab_obj,
+                                    task_id=task_id)
+                            except Exception as e:  # noqa: BLE001
+                                r = {"status": "failed", "ad_id": ad_id,
+                                     "video_id": it["video_id"],
+                                     "message": f"上传异常：{type(e).__name__}: "
+                                                f"{str(e).splitlines()[0][:160]}"}
+                            if _plan_unavailable_message(r):
+                                plan_fail_r = r
+                        pairs.append((it, r))
+                outs = []
+                for it, r in pairs:
+                    rr = dict(r or {})
+                    rr["video_id"] = str(rr.get("video_id") or it["video_id"])
+                    _record_upload_result(
+                        str(it.get("product_id") or ""), adv, ad_id,
+                        it["file_path"], it["video_id"], rr)
+                    outs.append(rr)
+                return outs
+            finally:
+                # 任务完成立即归还标签，供下一个任务复用（不关闭/不重建）
+                _release_upload_tab(tab_obj)
 
         def _upload_scheduler_loop() -> None:
             """单一回传调度循环：有新目标即领取并按子账号并发（各用独立标签）上传。"""
@@ -5781,7 +5833,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                         task_id, int(ust.get("claimed") or 0),
                         int(ust.get("uploaded") or 0), int(ust.get("skipped") or 0),
                         int(ust.get("rejected_spec") or 0), int(ust.get("failed") or 0),
-                        _auto_upload_concurrency(), len(upload_tab_box.get("tabs") or {}),
+                        _auto_upload_concurrency(), len(upload_pool_state.get("all") or []),
                     )
                 except Exception as e:  # noqa: BLE001
                     _LOG.exception("自动回传调度异常 task=%s: %s", task_id, str(e)[:300])
@@ -6819,8 +6871,9 @@ def _skip_plan_result(j: dict, src_r: dict) -> dict:
 def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_dir: str) -> dict:
     """按 docx 回传到计划素材：uni-prom → 计划 → 素材 → 添加视频 → 上传视频。
 
-    按「子账号 × 计划」并发（config.UPLOAD_CONCURRENCY）：一个并发槽 = 一个计划任务，
-    各自开专用标签，同一计划内多视频批量上传，用完即关；不同计划/子账号之间并发。
+    动态并发（config.UPLOAD_CONCURRENCY）：固定并发槽数量，每个槽一个专用标签并跨任务复用，
+    任务从共享队列动态领取；同一计划内多视频默认合并批量上传，计划任务不足并发槽时拆成
+    更小任务（直到单视频）填满所有槽，整批结束才关闭标签。
     上传前先用运行时动态枚举的子账号清单对账，清单里没有的户不执行（逐条 failed）。
 
     归属匹配（关键）：视频只回传到**它自己那个子账号**的计划上——
@@ -7213,14 +7266,24 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                 (dropped if j["advertiser_id"] in missing else kept).append(j)
             jobs = kept
 
-    # 按「子账号 × 计划」拆分成并发任务：同一计划的多视频合并为一次批量上传（仍是一个任务），
-    # 不同计划/子账号各自独立标签并发。并发槽始终按实际任务数用满——
-    # 不会因为后续批次只剩同一子账号的计划就退化成单标签逐个串行。
+    # 按「子账号 × 计划」先分组：同一计划多视频默认合并一次批量上传；
+    # 若计划任务数少于并发槽，则把多视频计划拆分成更小任务（直到单视频），
+    # 确保并发=3 时 3 个槽都有任务可做，不会出现只用 2 个标签、1 个空闲。
     plan_tasks_map: Dict[Tuple[str, str], List[dict]] = {}
     for j in jobs:
         plan_tasks_map.setdefault(
             (str(j.get("advertiser_id") or ""), str(j.get("ad_id") or "")), []).append(j)
     plan_tasks: List[List[dict]] = list(plan_tasks_map.values())
+    _conc = max(1, int(getattr(config, "UPLOAD_CONCURRENCY", 2)))
+    _want_workers = max(1, min(_conc, len(jobs))) if jobs else 0
+    while len(plan_tasks) < _want_workers:
+        _idx = max(range(len(plan_tasks)), key=lambda i: len(plan_tasks[i]))
+        _arr = plan_tasks[_idx]
+        if len(_arr) <= 1:
+            break
+        _mid = len(_arr) // 2
+        plan_tasks[_idx:_idx + 1] = [_arr[:_mid], _arr[_mid:]]
+    _workers = min(_want_workers, len(plan_tasks)) if plan_tasks else 0
 
     # 计数器 / results / 任务进度被多个上传线程共用，统一用一把锁保护，避免竞态丢结果。
     stats_lock = threading.Lock()
@@ -7303,35 +7366,16 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
         _record(j, {"status": "failed", "ad_id": j["ad_id"], "video_id": j["video_id"],
                     "message": f"当前主账号下未找到子账号 {label}，该计划未执行回传"})
 
-    def _run_plan_task(plan_jobs: List[dict]) -> None:
-        """一个并发槽 = 一个「子账号×计划」任务：开 1 个专用上传标签，用完即关。
+    def _run_plan_task(plan_jobs: List[dict], my_tab) -> None:
+        """执行一个任务（同一计划的一组视频），复用调用方传入的专用标签。
 
-        - 同一计划内的多个视频仍优先一次批量提交（单次打开上传抽屉，多文件一起上传确认）；
-        - 不同计划/子账号各自独立标签并发，保证设置并发为 3 时后续批次也能开满 3 个标签，
-          不会因为只剩同一子账号而退化成单标签逐个上传；
+        - 同一计划多个视频一次性批量提交；单视频或测试替换单条上传函数时走单条；
+        - 任务由固定数量 worker 从共享队列动态领取，每个 worker 全程复用同一个标签，
+          完成一个任务立即接下一个，不再每个任务开关标签导致并发掉槽；
         - 上传只操作自己的标签、不调用 session.fetch_json，因此**不套 _BROWSER_BUSY 全局锁**，
           否则并发会退化为串行。
         """
-        my_tab = None
         try:
-            try:
-                # 必须建在目标 profile 的 browserContext 内，避免落进其它未登录千川的 profile；
-                # 并发建标签偶发失败时重试一次，避免静默退回共享工作标签导致串行/互踩。
-                for _try in (1, 2):
-                    try:
-                        my_tab = (session.new_tab() if hasattr(session, "new_tab")
-                                  else session.page.new_tab())
-                    except Exception:  # noqa: BLE001
-                        my_tab = None
-                    if my_tab is not None:
-                        break
-                    time.sleep(0.5)
-                if my_tab is None:
-                    _LOG.warning("手动回传新建上传标签失败，退回共享工作标签 task=%s adv=%s ad=%s",
-                                 task_id, plan_jobs[0].get("advertiser_id") if plan_jobs else "",
-                                 plan_jobs[0].get("ad_id") if plan_jobs else "")
-            except Exception:  # noqa: BLE001
-                my_tab = None
             # 同一计划多个视频时优先一次性批量提交（单次打开上传抽屉，多文件一起上传确认）；
             # 单视频或测试替换了单条上传函数时仍走原路径，保持兼容。
             batch_fn = getattr(upload_plan_mod, "upload_plan_batch", None)
@@ -7399,24 +7443,78 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                     if _plan_unavailable_message(r):
                         plan_fail_r = r
                 _record(j, r)
-        finally:
-            # 并发槽结束（正常或异常）都关闭自己的标签，不在 9223 里留后台标签占资源。
-            if my_tab is not None:
-                try:
-                    my_tab.close()
-                except Exception:  # noqa: BLE001
-                    pass
+        except Exception as e:  # noqa: BLE001
+            # 单任务异常兜底：记录日志，worker 线程继续处理下一个任务；
+            # 未落账视频保持待回传，下次补跑继续。
+            _LOG.exception(
+                "[手动回传任务异常] task=%s adv=%s ad=%s files=%d err=%s",
+                task_id, plan_jobs[0].get("advertiser_id") if plan_jobs else "",
+                plan_jobs[0].get("ad_id") if plan_jobs else "", len(plan_jobs), str(e)[:300])
 
-    if plan_tasks:
-        # 并发度取运行期配置（/api/settings 可即时修改），且不超过本批实际计划任务数；
-        # 并发度 1 时线程池等价于串行。
-        workers = max(1, min(int(getattr(config, "UPLOAD_CONCURRENCY", 2)), len(plan_tasks)))
-        with ThreadPoolExecutor(max_workers=workers,
-                                thread_name_prefix="upload-plan") as pool:
-            futures = [pool.submit(_run_plan_task, task) for task in plan_tasks]
-            # result() 让 worker 内未捕获异常不被静默吞掉。
-            for f in futures:
-                f.result()
+    if plan_tasks and session is not None:
+        # 固定并发槽的标签池：每个 worker 启动时建 1 个标签，整批任务期间持续复用；
+        # 任务放在共享队列里动态领取（谁先做完谁接下一个），标签只在整批结束时统一关闭。
+        task_queue: "queue.Queue" = queue.Queue()
+        for _task in plan_tasks:
+            task_queue.put(_task)
+        tabs_guard = threading.Lock()
+        created_tabs: List[object] = []
+
+        def _tab_worker() -> None:
+            my_tab = None
+            # 必须建在目标 profile 的 browserContext 内；偶发失败重试，避免默认共用工作标签
+            for _try in (1, 2, 3):
+                try:
+                    my_tab = (session.new_tab() if hasattr(session, "new_tab")
+                              else session.page.new_tab())
+                except Exception:  # noqa: BLE001
+                    my_tab = None
+                if my_tab is not None:
+                    break
+                time.sleep(0.5)
+            if my_tab is None:
+                _LOG.warning("手动回传新建上传标签失败，退回共享工作标签 task=%s", task_id)
+            else:
+                with tabs_guard:
+                    created_tabs.append(my_tab)
+                _LOG.info("手动回传并发池 task=%s 新建标签 tab=%s 并发槽=%d 任务数=%d",
+                          task_id, str(getattr(my_tab, "tab_id", ""))[:10], _workers,
+                          len(plan_tasks))
+            try:
+                while True:
+                    try:
+                        task = task_queue.get_nowait()
+                    except queue.Empty:
+                        return
+                    # 标签意外关闭时重建，保证该并发槽不掉线
+                    try:
+                        if my_tab is not None and getattr(my_tab, "closed", False):
+                            my_tab = (session.new_tab() if hasattr(session, "new_tab")
+                                      else session.page.new_tab())
+                            with tabs_guard:
+                                created_tabs.append(my_tab)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        _run_plan_task(task, my_tab)
+                    except Exception as e:  # noqa: BLE001
+                        _LOG.exception("手动回传 worker 任务异常 task=%s: %s", task_id, str(e)[:300])
+            finally:
+                # 整批结束才关闭本 worker 的标签，避免任务之间反复关闭/重开
+                if my_tab is not None:
+                    try:
+                        my_tab.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        _tab_threads = [
+            threading.Thread(target=_tab_worker, name=f"upload-tab-{task_id[:8]}-{i}", daemon=True)
+            for i in range(_workers)
+        ]
+        for _th in _tab_threads:
+            _th.start()
+        for _th in _tab_threads:
+            _th.join()
 
     summary = {
         "ok": failed == 0,

@@ -2,8 +2,9 @@
 
 目标模型：「商品ID一次下载」→ 每个 (子账号 × 计划 × 视频) 一条 upload_targets 记录。
 - build_product_upload_targets：把已下载视频展开成目标行（幂等 upsert）；
-- UploadQueueService.run_pending：重新领取 pending/failed 目标，按子账号并行、同计划批量上传，
-  结果落回 upload_targets，进程重启后不丢队列（running 恢复为 pending）。
+- UploadQueueService.run_pending：重新领取 pending/failed 目标，按「子账号×计划」动态并行、
+  同计划批量上传（任务不足并发槽时拆分多视频计划填满槽位），结果落回 upload_targets，
+  进程重启后不丢队列（running 恢复为 pending）。
 """
 from __future__ import annotations
 
@@ -163,8 +164,10 @@ class UploadQueueService:
     执行模型：
     - run_pending 先把 running 重置为 pending（重启恢复），再原子领取
       pending / failed(attempts < max_attempts) 的目标并置 running、attempts+1；
-    - 按 advertiser_id 分组，不同子账号用线程池并行，同一子账号内串行；
-    - 同一 ad_id 下多视频合并为一次 batch_upload_fn 调用；
+    - 按「子账号 × 计划」拆成任务，用线程池动态并行（不再同一子账号内串行）；
+    - 同一 ad_id 下多视频默认合并为一次 batch_upload_fn 调用；当任务数少于并发槽时，
+      会把多视频计划拆成更小任务（直到单视频），保证每个并发槽都有工作可做；
+    - 任务从线程池队列动态领取，谁先完成谁接下一个，并发度全程保持；
     - rejected_spec 为终态不再重试；failed 由下次 run_pending 重试，最多 max_attempts 次。
     """
 
@@ -294,21 +297,50 @@ class UploadQueueService:
                 adv = str(r.get("advertiser_id") or "")
                 ad = str(r.get("ad_id") or "")
                 groups.setdefault(adv, {}).setdefault(ad, []).append(r)
+            # 任务粒度=「子账号 × 计划」：不同计划/子账号可并发，不再同一子账号串行
+            tasks: list[tuple[str, str, list[dict]]] = []
+            for adv, ad_groups in groups.items():
+                for ad_id, ad_rows in ad_groups.items():
+                    tasks.append((adv, ad_id, list(ad_rows)))
+            # 任务数少于并发槽时拆分多视频计划（直到单视频），保证所有并发槽都用上
+            if self.max_workers > 1:
+                while len(tasks) < self.max_workers:
+                    idx = max(range(len(tasks)), key=lambda i: len(tasks[i][2]))
+                    adv_i, ad_i, rr_i = tasks[idx]
+                    if len(rr_i) <= 1:
+                        break
+                    mid = len(rr_i) // 2
+                    tasks[idx:idx + 1] = [
+                        (adv_i, ad_i, rr_i[:mid]), (adv_i, ad_i, rr_i[mid:]),
+                    ]
+
+            def _run_task(adv: str, ad_id: str, rr_i: list[dict]) -> dict:
+                try:
+                    return self._run_ad_id(adv, ad_id, rr_i)
+                except Exception as e:  # noqa: BLE001 - 兜底：整任务记 failed
+                    msg = f"回传处理异常: {e}"[:300]
+                    for r in rr_i:
+                        self._mark(r["id"], STATUS_FAILED, error=msg)
+                    return {"uploaded": 0, "skipped": 0,
+                            "rejected_spec": 0, "failed": len(rr_i)}
 
             results: list[dict] = []
-            if len(groups) <= 1 or self.max_workers <= 1:
-                for adv, ad_groups in groups.items():
-                    results.append(self._run_advertiser(adv, ad_groups))
+            if not tasks:
+                pass
+            elif len(tasks) == 1 or self.max_workers <= 1:
+                for adv, ad_id, rr_i in tasks:
+                    results.append(_run_task(adv, ad_id, rr_i))
             else:
-                with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                workers = max(1, min(self.max_workers, len(tasks)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
                     futures = [
-                        pool.submit(self._run_advertiser, adv, ad_groups)
-                        for adv, ad_groups in groups.items()
+                        pool.submit(_run_task, adv, ad_id, rr_i)
+                        for adv, ad_id, rr_i in tasks
                     ]
                     for f in futures:
                         try:
                             results.append(f.result())
-                        except Exception:  # noqa: BLE001 - 线程异常不影响其它子账号
+                        except Exception:  # noqa: BLE001 - 线程异常不影响其它任务
                             continue
             for cnt in results:
                 for k in ("uploaded", "skipped", "rejected_spec", "failed"):

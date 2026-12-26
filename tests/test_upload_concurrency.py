@@ -106,8 +106,9 @@ class UploadPlanConcurrencyTest(unittest.TestCase):
             time.sleep(0.35)
             with active_lock:
                 active["n"] -= 1
-            return {"status": "uploaded", "ad_id": str(plan_id), "video_id": "v1",
-                    "material_id": "m_" + str(plan_id), "message": "ok"}
+            return {"status": "uploaded", "ad_id": str(plan_id),
+                    "video_id": Path(video_path).stem,
+                    "material_id": "m_" + Path(video_path).stem, "message": "ok"}
 
         body = self.main.UploadBody(confirmed=True, dry_run=False, limit=20, account="acc")
         orig_video = up_mod.upload_plan_video
@@ -119,10 +120,74 @@ class UploadPlanConcurrencyTest(unittest.TestCase):
 
         self.assertEqual(int(res.get("uploaded") or 0), 6)
         self.assertEqual(int(res.get("failed") or 0), 0)
-        # 并发 3：6 个计划任务同时在池中，峰值并发应为 3，打开标签数 6、同时最多 3 个
+        # 并发 3：固定 3 个标签槽复用跑完 6 个任务（只开 3 个标签，不在任务间反复开关）
         self.assertEqual(active["max"], 3)
-        self.assertEqual(tracker["opened"], 6)
+        self.assertEqual(tracker["opened"], 3)
         self.assertEqual(tracker["max_open"], 3)
+        self.assertEqual(tracker["open_now"], 0)
+
+    def test_single_plan_many_videos_split_tasks_use_all_tabs(self) -> None:
+        """只有 1 个计划但视频多：拆任务填满 3 个并发槽，并复用 3 个标签完成。"""
+        tid = "t_conc_single_plan"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "product_name": "商品1", "advertiser_id": "A1",
+             "advertiser_name": "子账号1", "orders": 6},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "ad_name": "计划1", "advertiser_id": "A1",
+             "product_id": "P1", "orders": 6},
+        ])
+        vids = []
+        for i in range(1, 7):
+            fp = self._mkv(f"v{i}.mp4")
+            vids.append({"product_id": "P1", "video_id": f"v{i}", "file": fp})
+        storage.replace_videos(tid, vids)
+
+        tracker = {"lock": threading.Lock(), "opened": 0, "open_now": 0, "max_open": 0}
+        active = {"n": 0, "max": 0}
+        active_lock = threading.Lock()
+        fake_session = _FakeSession(tracker)
+        self.main._get_session = lambda account=None: fake_session
+        self.main._live_subaccounts = lambda session: (set(), {}, "")
+        self.main.config.UPLOAD_CONCURRENCY = 3
+
+        from app.workers_py import upload_plan as up_mod
+
+        def _track():
+            with active_lock:
+                active["n"] += 1
+                active["max"] = max(active["max"], active["n"])
+            time.sleep(0.3)
+            with active_lock:
+                active["n"] -= 1
+
+        def fake_single(session, advertiser_id, plan_id, video_path, tab=None, task_id=""):
+            _track()
+            stem = Path(video_path).stem
+            return {"status": "uploaded", "ad_id": str(plan_id), "video_id": stem,
+                    "material_id": "m_" + stem, "message": "ok"}
+
+        def fake_batch(session, advertiser_id, plan_id, video_paths, tab=None, task_id=""):
+            _track()
+            return [{"status": "uploaded", "ad_id": str(plan_id),
+                     "video_id": Path(p).stem, "material_id": "m_" + Path(p).stem,
+                     "message": "ok"} for p in video_paths]
+
+        body = self.main.UploadBody(confirmed=True, dry_run=False, limit=20, account="acc")
+        orig_video, orig_batch = up_mod.upload_plan_video, up_mod.upload_plan_batch
+        up_mod.upload_plan_video, up_mod.upload_plan_batch = fake_single, fake_batch
+        try:
+            res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
+        finally:
+            up_mod.upload_plan_video, up_mod.upload_plan_batch = orig_video, orig_batch
+
+        self.assertEqual(int(res.get("uploaded") or 0), 6)
+        self.assertEqual(int(res.get("failed") or 0), 0)
+        # 任务数被拆分到 3 槽；标签只开 3 个并复用，峰值并发 3
+        self.assertEqual(tracker["opened"], 3)
+        self.assertEqual(tracker["max_open"], 3)
+        self.assertEqual(active["max"], 3)
         self.assertEqual(tracker["open_now"], 0)
 
 
