@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import threading
 import time
 import traceback
@@ -23,6 +24,8 @@ from typing import List, Optional
 
 from app import chrome_profiles as profiles
 from app import config
+
+_LOG = logging.getLogger("juliang")
 
 _LOCK = threading.Lock()
 _STATE: dict = {
@@ -333,6 +336,15 @@ def _runner(names: List[str], capture: bool, on_done=None, trigger: str = "manua
             json.dump(report, f, ensure_ascii=False, indent=1)
     except Exception:
         pass
+    # 罗盘/账号探测完成：关闭 9223 Chrome（登录态已落盘保留），避免扫描结束后残留浏览器窗口。
+    # 用户主动中止扫描时不关闭，便于接管当前页面手动处理登录。
+    if not stopped:
+        try:
+            from app.browser.session_factory import close_chrome
+            closed = close_chrome()
+            _LOG.info("[账号扫描] 探测完成已关闭 Chrome: %s", closed)
+        except Exception as e:  # noqa: BLE001
+            _LOG.warning("[账号扫描] 探测完成关闭 Chrome 失败: %s", str(e)[:160])
     with _LOCK:
         _STATE.update(running=False, current="", finished_at=_now(), stopped=stopped,
                       results=[_summary(x) for x in results],

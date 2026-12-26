@@ -201,6 +201,11 @@ def _probe_loop(targets: List[str], interval: int) -> None:
         identities = compass_identity.load_map() or {}
     except Exception:
         identities = {}
+    # 探测前 Chrome 是否已运行：仅关闭本次探测拉起的 Chrome，不误关用户已开的窗口
+    try:
+        was_running = bool(session_factory.port_alive())
+    except Exception:  # noqa: BLE001
+        was_running = False
 
     for idx, name in enumerate(targets):
         if idx and interval:
@@ -220,6 +225,12 @@ def _probe_loop(targets: List[str], interval: int) -> None:
             with _probe_lock:
                 _probe_state["done"] = idx + 1
 
+    # 罗盘账号额度探测完成：关闭本次拉起的 Chrome，避免后台残留窗口
+    if not was_running:
+        try:
+            session_factory.close_chrome()
+        except Exception:  # noqa: BLE001
+            pass
     with _probe_lock:
         _probe_state.update({"running": False, "finished_at": int(time.time())})
         _probe_thread = None

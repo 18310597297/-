@@ -84,6 +84,16 @@ _SESSION_LOCK = threading.Lock()
 _BROWSER_BUSY = threading.Lock()
 
 
+def _close_chrome_after_probe(reason: str = "") -> None:
+    """账号/罗盘探测结束后关闭 Chrome（登录态已落盘保留），避免探测完残留浏览器窗口。"""
+    try:
+        from .browser.session_factory import close_chrome
+        res = close_chrome()
+        _LOG.info("[探测收尾] %s 已关闭 Chrome: %s", reason, res)
+    except Exception as e:  # noqa: BLE001
+        _LOG.warning("[探测收尾] %s 关闭 Chrome 失败: %s", reason, str(e)[:160])
+
+
 def write_upload_diagnostics(task_id: str, stage: str = "") -> str:
     """写出某任务回传诊断文件并把失败分组/明细摘要写入 app.log。
 
@@ -1589,6 +1599,8 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
 
     - preview（视频地址 200/天）：导航到罗盘榜单页读取“今日剩余可预览视频数量”，不打开详情、不调 entity_by_ref。
     """
+    was_running = False
+    probe_started = False
     if not _BROWSER_BUSY.acquire(timeout=1):
         raise HTTPException(409, "浏览器正被其它任务占用，请稍后再刷新")
     try:
@@ -1599,6 +1611,11 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
             profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
         if not profiles.profile_exists(account):
             raise HTTPException(400, f"未知账号 {account}")
+        try:
+            was_running = bool(session_factory.port_alive())
+        except Exception:  # noqa: BLE001
+            was_running = False
+        probe_started = True
         session = session_factory.get_session(account, prefer_attach=False)
         ident = {}
         try:
@@ -1675,6 +1692,12 @@ def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
             "message": msg,
         }
     finally:
+        try:
+            # 仅为本次探测拉起 Chrome 时，探测结束自动关闭；原本已运行的 Chrome 保留
+            if probe_started and not was_running:
+                _close_chrome_after_probe("quota_refresh")
+        except Exception:  # noqa: BLE001
+            pass
         _BROWSER_BUSY.release()
 
 
@@ -1913,10 +1936,17 @@ def api_login_check(account: Optional[str] = None):
     if not profiles.profile_exists(account):
         raise HTTPException(404, f"账号 {account} 不存在")
     out_json = str((config.DATA_DIR / f"login_check_{account}.json").resolve())
+    was_running = False
+    probe_started = False
     if not _BROWSER_BUSY.acquire(timeout=25):
         raise HTTPException(409, "浏览器正被其它任务占用，请等待任务完成后再点实时检测")
     try:
-        from .browser.session_factory import switch_to_profile
+        from .browser.session_factory import switch_to_profile, port_alive
+        try:
+            was_running = bool(port_alive())
+        except Exception:  # noqa: BLE001
+            was_running = False
+        probe_started = True
         # 先确保工作标签真正切到目标 profile（require_identity=False：仅检测登录，不要求罗盘已登录）
         session = switch_to_profile(account, require_identity=False)
         ebpid = _ebpid_for(session)
@@ -1958,6 +1988,12 @@ def api_login_check(account: Optional[str] = None):
     except Exception as e:
         raise HTTPException(500, "登录检测失败：" + str(e).splitlines()[0][:200])
     finally:
+        try:
+            # 本次检测若由系统拉起 Chrome，检测完成后关闭；用户原本打开的 Chrome 保留
+            if probe_started and not was_running:
+                _close_chrome_after_probe("login_check")
+        except Exception:  # noqa: BLE001
+            pass
         try:
             _BROWSER_BUSY.release()
         except Exception:  # noqa: BLE001
@@ -2003,6 +2039,7 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
 
     port_was_alive = False
     switch_to_profile = None
+    live_profile_now = chosen
     try:
         from .browser.session_factory import port_alive, switch_to_profile
         port_was_alive = bool(port_alive())
@@ -2085,12 +2122,23 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
                          "source": ("page" if remaining is not None else "unknown")}
             except Exception as e:  # noqa: BLE001
                 errors.append("额度读取: " + str(e)[:160])
+        # 关闭 Chrome 前先记下当前 profile，避免关闭后 current_live_profile 读不到
+        try:
+            live_profile_now = current_live_profile() or chosen
+        except Exception:  # noqa: BLE001
+            live_profile_now = chosen
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
         errors.append("Chrome/会话: " + str(e).splitlines()[0][:200])
     finally:
         if busy_acquired:
+            try:
+                # 账号/罗盘探测完成：若本次验证拉起了 Chrome，验证后关闭避免残留
+                if not port_was_alive:
+                    _close_chrome_after_probe("env_verify")
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 _BROWSER_BUSY.release()
             except Exception:  # noqa: BLE001
@@ -2141,7 +2189,7 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True):
         except Exception as e:  # noqa: BLE001
             errors.append("罗盘账号检查: " + str(e)[:160])
 
-    current = current_live_profile() or ""
+    current = live_profile_now or chosen
     _chk("Chrome 会话", bool(current or chosen), f"当前 profile: {current or chosen}")
     qc_detail = qianchuan.get("user") or ""
     if not qianchuan.get("ok"):
@@ -2233,6 +2281,7 @@ def api_env_verify_all(restore: bool = True):
                 "error": "Chrome Local State 中没有读取到任何 profile",
                 "checked_at": int(time.time())}
     original = current_live_profile() or ""
+    was_running = bool(original)
     results: list[dict] = []
     with _BROWSER_BUSY:
         for row in rows:
@@ -2270,11 +2319,14 @@ def api_env_verify_all(restore: bool = True):
                 item["error"] = str(e).splitlines()[0][:200]
             results.append(item)
 
-    if restore and original:
+    if restore and original and was_running:
         try:
             switch_to_profile(original)
         except Exception:
             pass
+    elif not was_running:
+        # 罗盘/账号全部探测完成：本次拉起的 Chrome 自动关闭，不残留窗口
+        _close_chrome_after_probe("env_verify_all")
 
     reliable = [r for r in results if r.get("ok") and r.get("quota", {}).get("remaining") is not None]
     best = reliable[0] if reliable else next((r for r in results if r.get("ok")), None)
