@@ -2948,10 +2948,12 @@ def _build_product_flows(task_id: str) -> dict:
             vid = str(v.get("video_id") or "")
             fp = str(v.get("file_path") or "")
             base = os.path.basename(fp)
-            shared = (not adv) and len(owner_advs) > 0
+            # 同一商品只下载一份视频：商品有多个有单子账号时，全部视频共享给所有归属子账号；
+            # 历史数据里视频行即使带了某个子账号 advertiser_id，也按商品共享统计。
+            shared = ((not adv and len(owner_advs) > 0) or len(owner_advs) > 1)
             if not adv and len(known_advs) == 1:
                 adv = known_advs[0]
-            # 目标子账号：共享视频 = 该商品全部有单子账号；普通视频 = 视频归属子账号。
+            # 目标子账号：共享视频 = 该商品全部有单子账号；单账号商品 = 视频归属子账号。
             # 按真实目标计划（有单计划）逐计划校验 materials，失败优先，避免一个成功掩盖其它失败。
             target_advs = list(owner_advs) if shared else ([adv] if adv else [])
             ms_all: list = []
@@ -7121,9 +7123,8 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
     更小任务（直到单视频）填满所有槽，整批结束才关闭标签。
     上传前先用运行时动态枚举的子账号清单对账，清单里没有的户不执行（逐条 failed）。
 
-    归属匹配（关键）：视频只回传到**它自己那个子账号**的计划上——
-    `videos.advertiser_id` 必须与 `plans.advertiser_id` 相同（再加 product_id 定位），
-    避免同一商品在多个子账号下时视频串户。
+    归属匹配（关键）：同一商品只下载一份视频；回传时按商品把全部视频分发给该商品的
+    全部归属子账号（跨组织/多子账号均覆盖，各自上传到自己的有单计划），避免跨户漏传。
     """
     # 回传前先修复下载根目录迁移导致的失效路径/重复失效行，避免有效视频被当成缺文件跳过
     try:
@@ -7190,12 +7191,11 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
             )
             continue
         adv = str(v.get("advertiser_id") or "")
+        # 同一商品只下载一份视频，属于该商品的全部有单子账号（跨组织也一样）都要回传全部视频；
+        # 历史视频即使带某个子账号归属，也按商品共享分发给该商品的所有归属子账号，避免跨户漏传。
+        cand = set(product_adv_ordered.get(pid) or product_adv.get(pid) or set())
         if adv:
-            _add_upload_video(adv, pid, v)
-            continue
-        # 商品级下载的视频（advertiser_id 为空）：子账号归属取 products.orders>0（无有单子账号时
-        # 才退回该商品全部归属子账号），分别上传到各自有单计划；不再按“多归属不猜”跳过。
-        cand = product_adv_ordered.get(pid) or product_adv.get(pid) or set()
+            cand.add(adv)
         if not cand:
             # 商品没有取数归属子账号：保留占位组合，回传时明确记录失败原因，避免静默滞留待回传
             _add_upload_video("", pid, v)
