@@ -46,6 +46,14 @@ class UploadSpecPreprocessTest(unittest.TestCase):
             "-f", "lavfi", "-i", "testsrc=size=720x1280:rate=12:duration=7",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-b:v", "3000k",
         ])
+        # 720x1280 + 2s + 音频：时长不足时需同时补齐音轨，避免平台判时长不合规
+        cls.short_audio = cls.tmp / "short_audio.mp4"
+        _gen(cls.short_audio, [
+            "-f", "lavfi", "-i", "testsrc=size=720x1280:rate=12:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-b:v", "1200k",
+            "-c:a", "aac", "-b:a", "128k", "-shortest",
+        ])
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -80,9 +88,20 @@ class UploadSpecPreprocessTest(unittest.TestCase):
         self.assertEqual(str(out2), str(out))
         self.assertEqual(note2, "")
 
+    def test_short_with_audio_pads_audio_too(self) -> None:
+        out, note, err = up._prepare_upload_source(self.short_audio)
+        self.assertEqual(err, "")
+        self.assertIsNotNone(out)
+        meta = up._probe_media_meta(out)
+        self.assertGreaterEqual(float(meta.get("duration") or 0), 4.0)
+        self.assertTrue(meta.get("has_audio"))
+        self.assertIn("时长", note)
+        # 产物保持原文件名，平台侧素材名不变
+        self.assertEqual(out.name, self.short_audio.name)
+
     def test_overlong_trimmed_to_limit(self) -> None:
         old = up.SPEC_MAX_SECONDS
-        up.SPEC_MAX_SECONDS = 5.5  # 临时上限 5.5s → 裁剪到 4.5s（仍满足 ≥4s）
+        up.SPEC_MAX_SECONDS = 6.5  # 临时上限 6.5s → 裁剪到 4.5s（仍满足 ≥4s）
         try:
             out, note, err = up._prepare_upload_source(self.long_video)
         finally:
@@ -90,7 +109,7 @@ class UploadSpecPreprocessTest(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertIsNotNone(out)
         dur = up._mp4_duration(str(out))
-        self.assertLessEqual(dur, 5.6)
+        self.assertLessEqual(dur, 6.6)
         self.assertGreaterEqual(dur, 4.0)
         self.assertIn("裁剪", note)
 

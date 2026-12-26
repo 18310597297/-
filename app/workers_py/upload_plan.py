@@ -41,8 +41,8 @@ SPEC_HORIZONTAL = (1280, 720, 2560, 1440)
 # 不足 4s 的同样会被拒绝，需本地补够时长（克隆末帧延长）后再上传。
 SPEC_MAX_SECONDS = 300.0
 SPEC_MIN_SECONDS = 4.0
-SPEC_TRIM_MARGIN = 1.0
-SPEC_PAD_MARGIN = 0.5
+SPEC_TRIM_MARGIN = 2.0  # 裁剪到 298s，给容器/音轨留余量
+SPEC_PAD_MARGIN = 1.0   # 不足 4s 补到 5s，避免临界值被判不合规
 # 千川要求视频码率 ≥516kbps、大小 ≤1000M：不达标时本地重编码为 1500kbps CBR
 # （CBR + HRD 填充保证实际视频流码率稳定高于下限，同时 300s 体积仅约 60MB 远小于上限）。
 SPEC_MIN_KBPS = 516
@@ -170,26 +170,41 @@ def _trimmed_copy(src: Path, max_secs: float) -> tuple:
     return out, ""
 
 
-def _probe_video_bitrate_kbps(path) -> int | None:
-    """用 ffmpeg -i 读取视频流实际码率（kbps）；读不到返回 None（不触发安装）。"""
+def _probe_media_meta(path) -> dict:
+    """用 ffmpeg -i 读取实际时长/视频流码率/是否含音轨（不自动安装 ffmpeg）。
+
+    平台按实际媒体时长校验（可能与本机 mvhd 解析值不一致，或音轨短于时长），
+    因此上传前用 ffmpeg 实测结果做判断最可靠。
+    """
+    meta = {"duration": 0.0, "video_kbps": None, "has_audio": False}
     exe = _ffmpeg_lookup()
     if not exe:
-        return None
+        return meta
     try:
         r = subprocess.run([exe, "-hide_banner", "-i", str(path)],
                            capture_output=True, timeout=30)
         txt = (r.stderr or b"").decode("utf-8", "ignore")
-        m = re.search(r"Video:[^\n]*?(\d+)\s*kb/s", txt)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", txt)
         if m:
-            return int(m.group(1))
+            meta["duration"] = (int(m.group(1)) * 3600 + int(m.group(2)) * 60
+                                + float(m.group(3)))
+        mv = re.search(r"Video:[^\n]*?(\d+)\s*kb/s", txt)
+        if mv:
+            meta["video_kbps"] = int(mv.group(1))
+        meta["has_audio"] = bool(re.search(r"Stream[^\n]*Audio:", txt))
     except Exception:  # noqa: BLE001
         pass
-    return None
+    return meta
 
 
-def _effective_bitrate_kbps(path: Path, dur: float) -> float:
+def _probe_video_bitrate_kbps(path) -> int | None:
+    """视频流实际码率（kbps）；读不到返回 None（不触发安装）。"""
+    return _probe_media_meta(path).get("video_kbps")
+
+
+def _effective_bitrate_kbps(path: Path, dur: float, meta: dict | None = None) -> float:
     """视频流码率优先；ffmpeg 探测不到时用 文件大小/时长 估算整体码率。"""
-    vp = _probe_video_bitrate_kbps(path)
+    vp = (meta.get("video_kbps") if meta else _probe_video_bitrate_kbps(path))
     if vp is not None:
         return float(vp)
     try:
@@ -206,16 +221,10 @@ def _normalized_copy(src: Path, *, width: int | None = None, height: int | None 
     返回 (新路径, 错误信息)。产物按源文件指纹缓存，避免重复转码。
     """
     cache = _cache_dir_for(src)
-    parts = ["fix"]
-    if width and height:
-        parts.append(f"{int(width)}x{int(height)}")
-    if pad_to:
-        parts.append(f"pad{int(round(pad_to * 10))}")
-    if max_secs:
-        parts.append(f"trim{int(round(max_secs))}")
-    if len(parts) == 1:
-        parts.append("reencode")
-    out = cache / f"{src.stem}_{'_'.join(parts)}.mp4"
+    # 产物沿用原文件名（平台侧素材名保持一致），缓存目录已按源文件指纹分桶
+    out = cache / src.name
+    src_meta = _probe_media_meta(src)
+    src_audio = bool(src_meta.get("has_audio"))
 
     def _cache_ok(p: Path) -> bool:
         try:
@@ -229,14 +238,15 @@ def _normalized_copy(src: Path, *, width: int | None = None, height: int | None 
                 fs = _mp4_frame_size(str(p)) or (0, 0)
                 if fs != (int(width), int(height)) or _spec_problem(fs[0], fs[1]):
                     return False
-            pdur = _mp4_duration(str(p))
-            if pad_to and pdur and pdur < SPEC_MIN_SECONDS - 0.05:
+            pmeta = _probe_media_meta(p)
+            pdur = float(pmeta.get("duration") or 0) or _mp4_duration(str(p))
+            if pdur and pdur < SPEC_MIN_SECONDS - 0.05:
                 return False
             if max_secs and pdur and pdur > max_secs + 0.8:
                 return False
-            if pdur and pdur < SPEC_MIN_SECONDS - 0.05:
+            if pdur and pmeta.get("has_audio") != src_audio:
                 return False
-            if pdur and _effective_bitrate_kbps(p, pdur) < SPEC_MIN_KBPS:
+            if pdur and _effective_bitrate_kbps(p, pdur, pmeta) < SPEC_MIN_KBPS:
                 return False
             return True
         except Exception:  # noqa: BLE001
@@ -247,7 +257,7 @@ def _normalized_copy(src: Path, *, width: int | None = None, height: int | None 
     exe = _ffmpeg_exe()
     if not exe:
         return None, _ffmpeg_missing_msg()
-    dur = _mp4_duration(str(src)) or 0.0
+    dur = float(src_meta.get("duration") or 0) or _mp4_duration(str(src)) or 0.0
     filters = []
     if width and height:
         # force_original_aspect_ratio=increase + crop 保证精确目标宽高与 1:1 采样比
@@ -255,14 +265,20 @@ def _normalized_copy(src: Path, *, width: int | None = None, height: int | None 
             f"scale={int(width)}:{int(height)}:flags=lanczos:"
             f"force_original_aspect_ratio=increase,crop={int(width)}:{int(height)},setsar=1"
         )
+    audio_filter = ""
     if pad_to and dur > 0 and dur < pad_to:
         pad_dur = max(0.2, pad_to - dur + 0.2)
         filters.append(f"tpad=stop_mode=clone:stop_duration={pad_dur:.3f}")
+        # 音轨也补静音到同样时长，避免平台按时长校验时因音轨过短判不合规
+        if src_audio:
+            audio_filter = f"apad=whole_dur={pad_to + 0.2:.3f}"
     cmd = [exe, "-y", "-i", str(src)]
     if max_secs:
         cmd += ["-t", f"{max_secs:.3f}"]
     if filters:
         cmd += ["-vf", ",".join(filters)]
+    if audio_filter:
+        cmd += ["-af", audio_filter]
     cmd += [
         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-b:v", f"{SPEC_TARGET_KBPS}k", "-minrate", f"{SPEC_TARGET_KBPS}k",
@@ -317,7 +333,8 @@ def _prepare_upload_source(path: Path):
                 tw, th = SPEC_VERTICAL[2], SPEC_VERTICAL[3]
         notes.append(f"分辨率/比例 {width}x{height}→{tw}x{th}")
 
-    dur = _mp4_duration(str(path)) or 0.0
+    meta = _probe_media_meta(path)
+    dur = float(meta.get("duration") or 0) or _mp4_duration(str(path)) or 0.0
     max_secs = None
     if dur and dur > SPEC_MAX_SECONDS:
         max_secs = max(1.0, SPEC_MAX_SECONDS - SPEC_TRIM_MARGIN)
@@ -331,7 +348,7 @@ def _prepare_upload_source(path: Path):
         file_bytes = path.stat().st_size
     except Exception:  # noqa: BLE001
         file_bytes = 0
-    kbps = _effective_bitrate_kbps(path, dur) if dur > 0 else 0.0
+    kbps = _effective_bitrate_kbps(path, dur, meta) if dur > 0 else 0.0
     low_bitrate = bool(kbps and kbps < SPEC_MIN_KBPS)
     oversize = bool(file_bytes > SPEC_MAX_BYTES)
     if low_bitrate:
@@ -348,9 +365,12 @@ def _prepare_upload_source(path: Path):
     out_size = _mp4_frame_size(str(out)) or (0, 0)
     if _spec_problem(out_size[0], out_size[1]):
         return None, "", f"处理后仍不合规：{path.name}（{out_size[0]}x{out_size[1]}）"
-    out_dur = _mp4_duration(str(out))
+    out_meta = _probe_media_meta(out)
+    out_dur = float(out_meta.get("duration") or 0) or _mp4_duration(str(out))
     if out_dur and out_dur < SPEC_MIN_SECONDS - 0.05:
         return None, "", f"处理后时长仍不足 {int(SPEC_MIN_SECONDS)}s：{path.name}（{out_dur:.1f}s）"
+    if out_dur and out_dur > SPEC_MAX_SECONDS + 0.05:
+        return None, "", f"处理后时长仍超限：{path.name}（{out_dur:.1f}s）"
     return out, f"（{'；'.join(notes)} 后上传）", ""
 
 
