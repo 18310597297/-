@@ -1603,9 +1603,15 @@ onBeforeUnmount(() => {
             </div>
             <div v-for="row in pagedRows" :key="'row-' + row.key" class="result-row">
               <div class="col-shop">
-                <div class="cell-strong">{{ mainAccountLabel(row.main_account) || '-' }}</div>
+                <div class="shop-main-card">
+                  <span class="shop-role-tag">主账号</span>
+                  <span class="shop-main-name">{{ mainAccountLabel(row.main_account) || '未记录' }}</span>
+                </div>
                 <template v-if="row.account">
-                  <div class="cell-sub">子账号：{{ row.account.advertiser_name || row.account.account || row.account.advertiser_id || '未归属' }}</div>
+                  <div class="shop-sub-line">
+                    <span class="shop-role-tag sub">子账号</span>
+                    <span class="shop-sub-name">{{ row.account.advertiser_name || row.account.account || row.account.advertiser_id || '未归属' }}</span>
+                  </div>
                   <div v-if="row.account.advertiser_id" class="cell-sub mono">{{ row.account.advertiser_id }}</div>
                 </template>
                 <div v-else class="cell-sub faint">无子账号</div>
@@ -1928,7 +1934,54 @@ onBeforeUnmount(() => {
   color: var(--muted);
   letter-spacing: 0.02em;
 }
-.result-row .col-shop { flex: 0 0 180px; min-width: 0; }
+.result-row .col-shop { flex: 0 0 205px; min-width: 0; }
+/* 主账号置顶高亮：用蓝底卡片 + 角色标签，和子账号层级区分开 */
+.shop-main-card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 7px;
+  padding: 6px 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: 8px;
+  background: var(--accent-soft);
+}
+.shop-role-tag {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+}
+.shop-role-tag.sub {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.shop-main-name {
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  word-break: break-all;
+}
+.shop-sub-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.shop-sub-name {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 560;
+  line-height: 1.4;
+  word-break: break-all;
+}
 .result-row .col-product { flex: 1.15; min-width: 190px; }
 .result-row .col-fetch { flex: 0 0 145px; }
 .result-row .col-video { flex: 0 0 200px; }
