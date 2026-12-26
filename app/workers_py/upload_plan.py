@@ -37,9 +37,17 @@ UPSCALE_ENABLED = os.environ.get("JULIANG_UPLOAD_UPSCALE", "1").strip().lower() 
 #   横版 1280*720 ≤ 分辨率 ≤ 2560*1440（宽高比 16:9）
 SPEC_VERTICAL = (720, 1280, 1440, 2560)
 SPEC_HORIZONTAL = (1280, 720, 2560, 1440)
-# 千川视频时长上限 5 分钟；超长会被平台以「不符合规范」拒绝，需本地上传前裁剪。
+# 千川视频时长 4s~300s：超长会被平台以「不符合规范」拒绝，需本地上传前裁剪；
+# 不足 4s 的同样会被拒绝，需本地补够时长（克隆末帧延长）后再上传。
 SPEC_MAX_SECONDS = 300.0
+SPEC_MIN_SECONDS = 4.0
 SPEC_TRIM_MARGIN = 1.0
+SPEC_PAD_MARGIN = 0.5
+# 千川要求视频码率 ≥516kbps、大小 ≤1000M：不达标时本地重编码为 1500kbps CBR
+# （CBR + HRD 填充保证实际视频流码率稳定高于下限，同时 300s 体积仅约 60MB 远小于上限）。
+SPEC_MIN_KBPS = 516
+SPEC_TARGET_KBPS = 1500
+SPEC_MAX_BYTES = 1000 * 1024 * 1024
 
 
 def _mp4_duration(path: str) -> float:
@@ -162,47 +170,188 @@ def _trimmed_copy(src: Path, max_secs: float) -> tuple:
     return out, ""
 
 
+def _probe_video_bitrate_kbps(path) -> int | None:
+    """用 ffmpeg -i 读取视频流实际码率（kbps）；读不到返回 None（不触发安装）。"""
+    exe = _ffmpeg_lookup()
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-hide_banner", "-i", str(path)],
+                           capture_output=True, timeout=30)
+        txt = (r.stderr or b"").decode("utf-8", "ignore")
+        m = re.search(r"Video:[^\n]*?(\d+)\s*kb/s", txt)
+        if m:
+            return int(m.group(1))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _effective_bitrate_kbps(path: Path, dur: float) -> float:
+    """视频流码率优先；ffmpeg 探测不到时用 文件大小/时长 估算整体码率。"""
+    vp = _probe_video_bitrate_kbps(path)
+    if vp is not None:
+        return float(vp)
+    try:
+        size = path.stat().st_size
+    except Exception:  # noqa: BLE001
+        return 0.0
+    return (size * 8.0 / dur / 1000.0) if dur > 0 else 0.0
+
+
+def _normalized_copy(src: Path, *, width: int | None = None, height: int | None = None,
+                     pad_to: float | None = None, max_secs: float | None = None) -> tuple:
+    """一次 ffmpeg 转码同时修分辨率/比例、时长不足或超长、码率不足、体积超限。
+
+    返回 (新路径, 错误信息)。产物按源文件指纹缓存，避免重复转码。
+    """
+    cache = _cache_dir_for(src)
+    parts = ["fix"]
+    if width and height:
+        parts.append(f"{int(width)}x{int(height)}")
+    if pad_to:
+        parts.append(f"pad{int(round(pad_to * 10))}")
+    if max_secs:
+        parts.append(f"trim{int(round(max_secs))}")
+    if len(parts) == 1:
+        parts.append("reencode")
+    out = cache / f"{src.stem}_{'_'.join(parts)}.mp4"
+
+    def _cache_ok(p: Path) -> bool:
+        try:
+            if not (p.exists() and p.stat().st_size > 0):
+                return False
+            if p.stat().st_mtime < src.stat().st_mtime:
+                return False
+            if p.stat().st_size > SPEC_MAX_BYTES:
+                return False
+            if width and height:
+                fs = _mp4_frame_size(str(p)) or (0, 0)
+                if fs != (int(width), int(height)) or _spec_problem(fs[0], fs[1]):
+                    return False
+            pdur = _mp4_duration(str(p))
+            if pad_to and pdur and pdur < SPEC_MIN_SECONDS - 0.05:
+                return False
+            if max_secs and pdur and pdur > max_secs + 0.8:
+                return False
+            if pdur and pdur < SPEC_MIN_SECONDS - 0.05:
+                return False
+            if pdur and _effective_bitrate_kbps(p, pdur) < SPEC_MIN_KBPS:
+                return False
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    if _cache_ok(out):
+        return out, ""
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None, _ffmpeg_missing_msg()
+    dur = _mp4_duration(str(src)) or 0.0
+    filters = []
+    if width and height:
+        # force_original_aspect_ratio=increase + crop 保证精确目标宽高与 1:1 采样比
+        filters.append(
+            f"scale={int(width)}:{int(height)}:flags=lanczos:"
+            f"force_original_aspect_ratio=increase,crop={int(width)}:{int(height)},setsar=1"
+        )
+    if pad_to and dur > 0 and dur < pad_to:
+        pad_dur = max(0.2, pad_to - dur + 0.2)
+        filters.append(f"tpad=stop_mode=clone:stop_duration={pad_dur:.3f}")
+    cmd = [exe, "-y", "-i", str(src)]
+    if max_secs:
+        cmd += ["-t", f"{max_secs:.3f}"]
+    if filters:
+        cmd += ["-vf", ",".join(filters)]
+    cmd += [
+        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-b:v", f"{SPEC_TARGET_KBPS}k", "-minrate", f"{SPEC_TARGET_KBPS}k",
+        "-maxrate", f"{SPEC_TARGET_KBPS}k", "-bufsize", f"{SPEC_TARGET_KBPS * 2}k",
+        "-x264-params", "nal-hrd=cbr",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart", str(out),
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=900)
+    except Exception as e:  # noqa: BLE001
+        return None, f"转码失败：{str(e)[:120]}"
+    if r.returncode != 0 or not out.exists() or out.stat().st_size <= 0:
+        tail = (r.stderr or b"").decode("utf-8", "ignore")[-240:]
+        return None, f"转码失败(rc={r.returncode})：{tail}"
+    if not _cache_ok(out):
+        fs = _mp4_frame_size(str(out)) or (0, 0)
+        od = _mp4_duration(str(out))
+        okbps = _effective_bitrate_kbps(out, od)
+        return None, (f"转码产物仍不合规（{fs[0]}x{fs[1]}，{od:.1f}s，"
+                      f"{okbps:.0f}kbps，{out.stat().st_size / 1048576:.1f}MB）")
+    return out, ""
+
+
 def _prepare_upload_source(path: Path):
-    """上传前统一本地兼容处理：低清/比例不符→精确放大；超时长→裁剪。
+    """上传前统一本地兼容处理：
+
+    - 分辨率/比例不符 → 按竖版 9:16 / 横版 16:9 与分辨率范围转码；
+    - 时长 >300s → 裁剪；时长 <4s → 克隆末帧补足到 4s 以上；
+    - 视频码率 <516kbps 或大小 >1000MB → 重编码为 1500kbps CBR。
 
     返回 (可上传路径, 处理说明, 错误信息)。错误信息非空表示本地处理失败，不应上传。
     """
     path = Path(path)
     if not path.exists():
         return None, "", f"本地视频不存在：{path}"
-    note = ""
+    notes: list[str] = []
     size = _mp4_frame_size(str(path)) or (0, 0)
-    problem = _spec_problem(size[0], size[1])
+    width, height = size[0], size[1]
+    tw = th = None
+    problem = _spec_problem(width, height)
     if problem:
         if not UPSCALE_ENABLED:
             return None, "", f"本地素材不合规，未上传：{path.name}（{problem}）"
-        if size[0] >= size[1]:  # 横版
+        if width >= height:  # 横版
             tw, th = SPEC_HORIZONTAL[0], SPEC_HORIZONTAL[1]
-            if size[0] > SPEC_HORIZONTAL[2] or size[1] > SPEC_HORIZONTAL[3]:
+            if width > SPEC_HORIZONTAL[2] or height > SPEC_HORIZONTAL[3]:
                 tw, th = SPEC_HORIZONTAL[2], SPEC_HORIZONTAL[3]
         else:  # 竖版
             tw, th = SPEC_VERTICAL[0], SPEC_VERTICAL[1]
-            if size[0] > SPEC_VERTICAL[2] or size[1] > SPEC_VERTICAL[3]:
+            if width > SPEC_VERTICAL[2] or height > SPEC_VERTICAL[3]:
                 tw, th = SPEC_VERTICAL[2], SPEC_VERTICAL[3]
-        up, err = _upscaled_copy(path, tw, th)
-        if up is None:
-            return None, "", f"本地素材不合规且放大失败：{path.name}（{problem}；{err}）"
-        up_size = _mp4_frame_size(str(up)) or (0, 0)
-        if _spec_problem(up_size[0], up_size[1]):
-            return None, "", f"放大后仍不合规：{path.name}（{up_size[0]}x{up_size[1]}）"
-        note += f"（{size[0]}x{size[1]} 已放大到 {up_size[0]}x{up_size[1]} 后上传）"
-        path = up
-    dur = _mp4_duration(str(path))
+        notes.append(f"分辨率/比例 {width}x{height}→{tw}x{th}")
+
+    dur = _mp4_duration(str(path)) or 0.0
+    max_secs = None
     if dur and dur > SPEC_MAX_SECONDS:
-        limit = max(1.0, SPEC_MAX_SECONDS - SPEC_TRIM_MARGIN)
-        trimmed, err = _trimmed_copy(path, limit)
-        if trimmed is None:
-            return None, "", (f"本地素材时长 {dur:.1f}s 超出千川 {int(SPEC_MAX_SECONDS)}s 上限，"
-                              f"裁剪失败：{path.name}（{err}）")
-        note += (f"（时长 {dur:.1f}s 超过千川 {int(SPEC_MAX_SECONDS)}s 上限，"
-                 f"已本地裁剪到 {limit:.0f}s 后上传）")
-        path = trimmed
-    return path, note, ""
+        max_secs = max(1.0, SPEC_MAX_SECONDS - SPEC_TRIM_MARGIN)
+        notes.append(f"时长 {dur:.1f}s 超出 {int(SPEC_MAX_SECONDS)}s→裁剪到 {max_secs:.0f}s")
+    pad_to = None
+    if dur and dur < SPEC_MIN_SECONDS:
+        pad_to = SPEC_MIN_SECONDS + SPEC_PAD_MARGIN
+        notes.append(f"时长 {dur:.1f}s 不足 {int(SPEC_MIN_SECONDS)}s→补到 {pad_to:.1f}s")
+
+    try:
+        file_bytes = path.stat().st_size
+    except Exception:  # noqa: BLE001
+        file_bytes = 0
+    kbps = _effective_bitrate_kbps(path, dur) if dur > 0 else 0.0
+    low_bitrate = bool(kbps and kbps < SPEC_MIN_KBPS)
+    oversize = bool(file_bytes > SPEC_MAX_BYTES)
+    if low_bitrate:
+        notes.append(f"码率 {kbps:.0f}kbps 低于 {SPEC_MIN_KBPS}kbps→重编码")
+    if oversize:
+        notes.append(f"大小 {file_bytes / 1048576:.0f}MB 超过 1000MB→重编码")
+
+    if not (tw or th or max_secs or pad_to or low_bitrate or oversize):
+        return path, "", ""
+
+    out, err = _normalized_copy(path, width=tw, height=th, pad_to=pad_to, max_secs=max_secs)
+    if out is None:
+        return None, "", f"本地素材处理失败：{path.name}（{'；'.join(notes)}；{err}）"
+    out_size = _mp4_frame_size(str(out)) or (0, 0)
+    if _spec_problem(out_size[0], out_size[1]):
+        return None, "", f"处理后仍不合规：{path.name}（{out_size[0]}x{out_size[1]}）"
+    out_dur = _mp4_duration(str(out))
+    if out_dur and out_dur < SPEC_MIN_SECONDS - 0.05:
+        return None, "", f"处理后时长仍不足 {int(SPEC_MIN_SECONDS)}s：{path.name}（{out_dur:.1f}s）"
+    return out, f"（{'；'.join(notes)} 后上传）", ""
 
 
 def _mp4_frame_size(path: str):
