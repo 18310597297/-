@@ -101,10 +101,12 @@ def write_upload_diagnostics(task_id: str, stage: str = "") -> str:
             rows = [dict(r) for r in c.execute(
                 "SELECT id, product_id, advertiser_id, advertiser_name, ad_id, video_id, "
                 "file_path, status, attempts, error, material_id, updated_at, "
-                "issue_type, issue_code, issue_action, frozen_reason, frozen_at, retry_count "
-                "FROM upload_targets WHERE task_id=? ORDER BY id",
+                "issue_type, issue_code, issue_action, frozen_reason, frozen_at, retry_count, "
+                "ignored_at FROM upload_targets WHERE task_id=? ORDER BY id",
                 (task_id,),
             ).fetchall()]
+            # 已忽略/归档的冻结项（如已删除计划）不再计入非成功与异常清单
+            rows = [r for r in rows if int(r.get("ignored_at") or 0) <= 0]
             mrows = [dict(r) for r in c.execute(
                 "SELECT id, product_id, advertiser_id, ad_id, video_id, file_path, "
                 "status, message, created_at FROM materials WHERE task_id=? "
@@ -136,7 +138,8 @@ def write_upload_diagnostics(task_id: str, stage: str = "") -> str:
             for r in non_ok
         )
         non_ok_mats = [m for m in mrows
-                       if str(m.get("status") or "") not in ok_statuses][:1000]
+                       if str(m.get("status") or "") not in ok_statuses
+                       and str(m.get("status") or "") != "empty"][:1000]
         # 异常分组计数与按动作聚合清单（旧数据缺 issue_type 时按状态+错误信息现算）
         retries_map = {}
         try:
@@ -2470,7 +2473,17 @@ def _build_product_flows(task_id: str) -> dict:
         retries_map = {}
     tgt_by_pid_vid: Dict[Tuple[str, str], list] = {}
     tgt_by_pid_adv_vid: Dict[Tuple[str, str, str], list] = {}
+    # 已忽略/归档的计划目标：不计入异常分类，并从该视频的目标计划集合里剔除（不再显示待回传）
+    ignored_ad_map: Dict[Tuple[str, str, str], Set[str]] = {}
     for _t in upload_targets:
+        _tp0 = str(_t.get("product_id") or "")
+        _tv0 = str(_t.get("video_id") or "")
+        _ta0 = str(_t.get("advertiser_id") or "")
+        if int(_t.get("ignored_at") or 0) > 0:
+            if _tp0 and _tv0 and str(_t.get("ad_id") or ""):
+                ignored_ad_map.setdefault((_tp0, _ta0, _tv0), set()).add(
+                    str(_t.get("ad_id") or ""))
+            continue
         _tp = str(_t.get("product_id") or "")
         _tv = str(_t.get("video_id") or "")
         _ta = str(_t.get("advertiser_id") or "")
@@ -2712,16 +2725,26 @@ def _build_product_flows(task_id: str) -> dict:
                 target_ads = [str(p.get("ad_id") or "")
                               for p in _upload_target_plans(plans_by_adv_pid.get((pid, oa), []))
                               if str(p.get("ad_id") or "")]
-                target_ad_ids.update(target_ads)
-                owner_state_map[oa] = _upload_state_for_video(ms_o, rs_o, target_ads)
+                ignored_ads = ignored_ad_map.get((pid, oa, vid), set())
+                eff_ads = [a for a in target_ads if a not in ignored_ads]
+                if target_ads and not eff_ads:
+                    # 该子账号下目标计划全部已忽略/归档：不再计入待回传/异常
+                    owner_state_map[oa] = "ignored"
+                    continue
+                target_ad_ids.update(eff_ads)
+                owner_state_map[oa] = _upload_state_for_video(ms_o, rs_o, eff_ads)
             states = list(owner_state_map.values())
-            if "rejected_spec" in states:
+            active_states = [x for x in states if x != "ignored"]
+            if not active_states:
+                ustate = "ignored"
+            elif "rejected_spec" in active_states:
                 ustate = "rejected_spec"
-            elif "failed" in states:
+            elif "failed" in active_states:
                 ustate = "failed"
-            elif states and all(x in ("uploaded", "skipped_already_present") for x in states):
-                ustate = "uploaded" if any(x == "uploaded" for x in states) else "skipped_already_present"
-            elif any(x == "planned" for x in states):
+            elif active_states and all(
+                    x in ("uploaded", "skipped_already_present") for x in active_states):
+                ustate = "uploaded" if any(x == "uploaded" for x in active_states) else "skipped_already_present"
+            elif any(x == "planned" for x in active_states):
                 ustate = "planned"
             else:
                 ustate = "pending"
@@ -2738,7 +2761,7 @@ def _build_product_flows(task_id: str) -> dict:
                 upload_msg = next((str(x.get("message") or "") for x in (ms + rs) if x.get("message")), "")
             upload_msg = str(upload_msg or "")
             file_exists = bool(fp and os.path.exists(fp))
-            if not file_exists and ustate not in ("uploaded", "verified", "skipped_already_present"):
+            if not file_exists and ustate not in ("uploaded", "verified", "skipped_already_present", "ignored"):
                 old_msg = upload_msg
                 upload_msg = (f"本地视频文件不存在，需点击「补跑下载」重新下载："
                               f"{os.path.basename(fp) or vid}")
@@ -2843,6 +2866,7 @@ def _build_product_flows(task_id: str) -> dict:
         failed_cnt = sum(1 for v in video_items if v["upload_status"] == "failed")
         planned_cnt = sum(1 for v in video_items if v["upload_status"] == "planned")
         pending_cnt = sum(1 for v in video_items if v["upload_status"] == "pending")
+        ignored_cnt = sum(1 for v in video_items if v["upload_status"] == "ignored")
         bad_cnt = rejected_cnt + failed_cnt
         if n_vid == 0:
             up_stage = "waiting"
@@ -2854,6 +2878,8 @@ def _build_product_flows(task_id: str) -> dict:
             up_stage = "failed"
         elif planned_cnt > 0:
             up_stage = "planned"
+        elif ignored_cnt > 0 and ignored_cnt >= n_vid:
+            up_stage = "ignored"
         else:
             up_stage = "pending"
 
@@ -3741,6 +3767,7 @@ def _run_download_single(task_id: str, account: Optional[str] = None,
                     progress_cb=_on_progress,
                     remaining_by_product=(_remaining if _per > 0 else None),
                     existing_by_target=existing_skip,
+                    task_id=task_id,
                 )
             if detail is None:
                 with open(out_json, "r", encoding="utf-8") as f:
@@ -4660,6 +4687,7 @@ def _run_download_auto(task_id: str, account: Optional[str],
                     progress_cb=_on_progress,
                     remaining_by_product=(remaining_map if _per > 0 else None),
                     existing_by_target=_existing_video_skip_map(task_id),
+                    task_id=task_id,
                 )
             except Exception as e:  # noqa: BLE001
                 _record_switch(prev_profile or "", prof, prev_key or "", qkey, "download_failed",
@@ -5508,16 +5536,23 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                             task_id, adv, ad_id, len(items),
                             (len(brs) if isinstance(brs, list) else type(brs).__name__))
                 if not pairs:
+                    plan_fail_r: dict = {}
                     for it in items:
-                        try:
-                            r = upload_plan_video(
-                                session, adv, ad_id, it["file_path"], tab=tab_obj,
-                                task_id=task_id)
-                        except Exception as e:  # noqa: BLE001
-                            r = {"status": "failed", "ad_id": ad_id,
-                                 "video_id": it["video_id"],
-                                 "message": f"上传异常：{type(e).__name__}: "
-                                            f"{str(e).splitlines()[0][:160]}"}
+                        if plan_fail_r:
+                            # 计划已判定不可用：整计划一次判定，其余视频直接复用失败结果并冻结
+                            r = _skip_plan_result(it, plan_fail_r)
+                        else:
+                            try:
+                                r = upload_plan_video(
+                                    session, adv, ad_id, it["file_path"], tab=tab_obj,
+                                    task_id=task_id)
+                            except Exception as e:  # noqa: BLE001
+                                r = {"status": "failed", "ad_id": ad_id,
+                                     "video_id": it["video_id"],
+                                     "message": f"上传异常：{type(e).__name__}: "
+                                                f"{str(e).splitlines()[0][:160]}"}
+                            if _plan_unavailable_message(r):
+                                plan_fail_r = r
                         pairs.append((it, r))
                 outs = []
                 for it, r in pairs:
@@ -5760,6 +5795,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     concurrency=conc,
                     existing_by_target=_existing_video_skip_map(task_id),
                     result_cb=_on_product_result,
+                    task_id=task_id,
                 )
             if not detail:
                 with open(out_json, "r", encoding="utf-8") as f:
@@ -6536,6 +6572,32 @@ def _live_subaccounts(session) -> Tuple[Set[str], Dict[str, str], str]:
     return ids, names, f"运行时子账号清单 {len(ids)} 户"
 
 
+def _plan_unavailable_message(r: dict) -> str:
+    """若单条回传结果属于计划不可用（C 类），返回原因；否则返回空串。"""
+    try:
+        if issue_rules.is_plan_unavailable_result(r):
+            return str((r or {}).get("message") or "计划不可用")
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _skip_plan_result(j: dict, src_r: dict) -> dict:
+    """整计划不可用后，其余同计划视频直接复用失败结果（不再进浏览器重复尝试）。"""
+    out = {
+        "status": "failed",
+        "ad_id": str(j.get("ad_id") or ""),
+        "video_id": str(j.get("video_id") or ""),
+        "material_id": None,
+        "message": str((src_r or {}).get("message") or "计划不可用"),
+    }
+    if (src_r or {}).get("plan_unavailable"):
+        out["plan_unavailable"] = True
+    if (src_r or {}).get("issue_code"):
+        out["issue_code"] = str(src_r["issue_code"])
+    return out
+
+
 def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_dir: str) -> dict:
     """按 docx 回传到计划素材：uni-prom → 计划 → 素材 → 添加视频 → 上传视频。
 
@@ -7066,29 +7128,43 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                         plan_jobs[0].get("ad_id"), len(plan_jobs),
                         (len(brs) if isinstance(brs, list) else type(brs).__name__))
                     # 批量异常/结果数量不符：逐视频回退单条上传
+                    plan_fail_r: dict = {}
                     for j in plan_jobs:
+                        if plan_fail_r:
+                            # 计划已判定不可用：同计划其余视频直接复用失败结果并冻结，不重复尝试
+                            r = _skip_plan_result(j, plan_fail_r)
+                        else:
+                            try:
+                                r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
+                                                      j["video_file"], tab=my_tab,
+                                                      task_id=task_id)
+                            except Exception as e:  # noqa: BLE001
+                                r = {"status": "failed", "ad_id": j["ad_id"],
+                                     "video_id": j["video_id"],
+                                     "message": f"上传异常：{type(e).__name__}: "
+                                                f"{str(e).splitlines()[0][:160]}"}
+                            if _plan_unavailable_message(r):
+                                plan_fail_r = r
+                        _record(j, r)
+                    continue
+                plan_fail_r = {}
+                for j in plan_jobs:  # 计划内的各个视频（顺序）
+                    if plan_fail_r:
+                        # 计划已判定不可用：同计划其余视频直接复用失败结果并冻结，不重复尝试
+                        r = _skip_plan_result(j, plan_fail_r)
+                    else:
                         try:
                             r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
                                                   j["video_file"], tab=my_tab,
                                                   task_id=task_id)
                         except Exception as e:  # noqa: BLE001
+                            # 单个视频异常不能吞掉结果：转成 failed 记录，该计划剩余视频继续。
                             r = {"status": "failed", "ad_id": j["ad_id"],
                                  "video_id": j["video_id"],
                                  "message": f"上传异常：{type(e).__name__}: "
                                             f"{str(e).splitlines()[0][:160]}"}
-                        _record(j, r)
-                    continue
-                for j in plan_jobs:  # 计划内的各个视频（顺序）
-                    try:
-                        r = upload_plan_video(session, j["advertiser_id"], j["ad_id"],
-                                              j["video_file"], tab=my_tab,
-                                              task_id=task_id)
-                    except Exception as e:  # noqa: BLE001
-                        # 单个视频异常不能吞掉结果：转成 failed 记录，该计划剩余视频继续。
-                        r = {"status": "failed", "ad_id": j["ad_id"],
-                             "video_id": j["video_id"],
-                             "message": f"上传异常：{type(e).__name__}: "
-                                        f"{str(e).splitlines()[0][:160]}"}
+                        if _plan_unavailable_message(r):
+                            plan_fail_r = r
                     _record(j, r)
         finally:
             # 并发槽结束（正常或异常）都关闭自己的标签，不在 9223 里留后台标签占资源。
@@ -7461,6 +7537,9 @@ def _diagnose_upload_issues(task_id: str, flows: dict) -> List[dict]:
     target_pairs: set = set()
     target_triples: set = set()
     for t in targets:
+        # 已忽略/归档的冻结项不再进入异常清单
+        if int(t.get("ignored_at") or 0) > 0:
+            continue
         st = str(t.get("status") or "").strip().lower()
         if st not in ("failed", "rejected_spec", "no_plan"):
             continue
@@ -7971,6 +8050,280 @@ def api_unfreeze_upload_issues(task_id: str, body: Optional[UnfreezeIssuesBody] 
         "corrupt_products": corrupt_products,
         "redownload_pids": sorted(redownload_pids),
         "redownload_required": bool(redownload_pids),
+        "summary": summary,
+    }
+
+
+class RecheckPlansBody(BaseModel):
+    items: Optional[List[dict]] = None  # 每项可含 product_id/advertiser_id/ad_id/video_id
+    product_id: Optional[str] = None
+    advertiser_id: Optional[str] = None
+    ad_id: Optional[str] = None
+    video_id: Optional[str] = None
+
+
+class DismissIssuesBody(BaseModel):
+    items: Optional[List[dict]] = None  # 每项可含 product_id/advertiser_id/ad_id/video_id
+    issue_codes: Optional[List[str]] = None  # 为空/未传时默认归档计划不可用类
+    product_id: Optional[str] = None
+    advertiser_id: Optional[str] = None
+    ad_id: Optional[str] = None
+    video_id: Optional[str] = None
+
+
+def _issue_filter_rows(rows: List[dict], filters: List[dict]) -> List[dict]:
+    """按 items/单字段过滤器筛选目标行（空字段通配）。"""
+    if not filters:
+        return list(rows)
+    out: List[dict] = []
+    for r in rows:
+        for f in filters:
+            if not isinstance(f, dict):
+                continue
+            ok = True
+            for key in ("product_id", "advertiser_id", "ad_id", "video_id"):
+                v = str(f.get(key) or "")
+                if v and str(r.get(key) or "") != v:
+                    ok = False
+                    break
+            if ok:
+                out.append(r)
+                break
+    return out
+
+
+@app.post("/api/tasks/{task_id}/upload-issues/recheck-plans")
+def api_recheck_plan_issues(task_id: str, body: Optional[RecheckPlansBody] = None):
+    """复查冻结计划状态：同一计划只检查一次，恢复可用的计划批量解冻并重置待回传。
+
+    - 仅复查已冻结的计划不可用类（C_PLAN_UNAVAILABLE / C_PLAN_NOT_FOUND / C_NO_PERMISSION）；
+    - 同 (子账号, 计划) 的多个商品/视频合并为一次页面检索；
+    - 已恢复可用 → 解除冻结 + 重置素材失败状态，等待回传补跑；
+    - 仍不可用/无法确认 → 保持冻结不重试。
+    """
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    running_job = _get_job(task_id)
+    if running_job and running_job.get("running"):
+        raise HTTPException(409, "任务进行中，请等待当前任务完成后再复查计划状态")
+    filters: List[dict] = []
+    if body is not None:
+        if body.items:
+            filters = [x for x in body.items if isinstance(x, dict)]
+        elif body.product_id or body.advertiser_id or body.ad_id or body.video_id:
+            filters = [{
+                "product_id": body.product_id or "",
+                "advertiser_id": body.advertiser_id or "",
+                "ad_id": body.ad_id or "",
+                "video_id": body.video_id or "",
+            }]
+    rows = storage.list_upload_targets(task_id)
+    candidates = [
+        r for r in rows
+        if int(r.get("frozen_at") or 0) > 0
+        and int(r.get("ignored_at") or 0) <= 0
+        and str(r.get("issue_code") or "") in issue_rules.PLAN_FROZEN_CODES
+        and str(r.get("ad_id") or "")
+    ]
+    candidates = _issue_filter_rows(candidates, filters)
+    # 同一计划（子账号×计划）只检查一次，命中后整计划冻结目标一起解冻
+    groups: Dict[Tuple[str, str], List[dict]] = {}
+    for r in candidates:
+        key = (str(r.get("advertiser_id") or ""), str(r.get("ad_id") or ""))
+        groups.setdefault(key, []).append(r)
+    if not groups:
+        return {
+            "ok": True, "task_id": task_id, "checked_plans": 0, "recovered_plans": [],
+            "recovered_targets": 0, "recovered_items": [], "still_frozen": [],
+            "reset_materials": 0,
+            "summary": "没有需要复查的计划冻结项",
+        }
+    acct = ""
+    try:
+        acct, _note = _resolve_upload_account(None)
+    except Exception:  # noqa: BLE001
+        acct = ""
+    try:
+        session = _get_session(acct or None)
+    except Exception as e:  # noqa: BLE001
+        session = None
+        _LOG.warning("[复查计划状态] 无法取得千川会话 task=%s: %s", task_id, str(e)[:160])
+    if session is None:
+        return {
+            "ok": False, "task_id": task_id, "checked_plans": 0, "recovered_plans": [],
+            "recovered_targets": 0, "recovered_items": [], "still_frozen": [],
+            "reset_materials": 0,
+            "summary": "无法连接已登录千川的浏览器，未复查计划状态（冻结项保留）",
+        }
+    from .workers_py import upload_plan as upload_plan_mod
+    tab = None
+    try:
+        tab = session.new_tab() if hasattr(session, "new_tab") else session.page.new_tab()
+    except Exception:  # noqa: BLE001
+        tab = None
+    checked_plans = 0
+    recovered_plan_rows: List[dict] = []
+    recovered_plans: List[dict] = []
+    still_frozen: List[dict] = []
+    try:
+        for (adv, ad_id), grp in groups.items():
+            checked_plans += 1
+            try:
+                st = upload_plan_mod.check_plan_status(
+                    session, adv, ad_id, tab=tab, task_id=task_id)
+            except Exception as e:  # noqa: BLE001
+                st = {"status": "error", "message": f"{type(e).__name__}: {str(e)[:160]}"}
+            status = str((st or {}).get("status") or "error")
+            if status == "available":
+                recovered_plan_rows.extend(grp)
+                recovered_plans.append({
+                    "advertiser_id": adv, "ad_id": ad_id, "targets": len(grp),
+                    "message": str((st or {}).get("message") or ""),
+                })
+            else:
+                still_frozen.append({
+                    "advertiser_id": adv, "ad_id": ad_id, "status": status,
+                    "targets": len(grp), "message": str((st or {}).get("message") or ""),
+                })
+    finally:
+        if tab is not None:
+            try:
+                tab.close()
+            except Exception:  # noqa: BLE001
+                pass
+    unfrozen: List[dict] = []
+    reset_materials = 0
+    if recovered_plan_rows:
+        try:
+            unf_filters = [{
+                "product_id": str(r.get("product_id") or ""),
+                "advertiser_id": str(r.get("advertiser_id") or ""),
+                "ad_id": str(r.get("ad_id") or ""),
+                "video_id": str(r.get("video_id") or ""),
+            } for r in recovered_plan_rows]
+            unfrozen = storage.unfreeze_upload_targets(task_id, unf_filters)
+        except Exception as e:  # noqa: BLE001
+            _LOG.warning("[复查计划状态] 解冻失败 task=%s: %s", task_id, str(e)[:160])
+            unfrozen = []
+        for r in unfrozen:
+            pid = str(r.get("product_id") or "")
+            vid = str(r.get("video_id") or "")
+            adv = str(r.get("advertiser_id") or "")
+            ad_id = str(r.get("ad_id") or "")
+            try:
+                reset_materials += int(storage.reset_upload_materials_for_issue(
+                    task_id, pid, vid, adv, ad_id, match_scope=bool(ad_id),
+                    message="复查计划状态：计划已恢复可用，已解冻等待重试",
+                ) or 0)
+            except Exception:  # noqa: BLE001
+                pass
+    recovered_targets = len(unfrozen)
+    if recovered_targets:
+        summary = (f"已复查 {checked_plans} 个计划：{len(recovered_plans)} 个已恢复可用，"
+                   f"解冻 {recovered_targets} 条目标等待重试")
+        if still_frozen:
+            summary += f"；仍有 {len(still_frozen)} 个计划不可用/无法确认（保持冻结）"
+        try:
+            storage.update_task(task_id, status="partial", message=summary)
+        except Exception:  # noqa: BLE001
+            pass
+    elif recovered_plans:
+        summary = (f"已复查 {checked_plans} 个计划：{len(recovered_plans)} 个已恢复可用，"
+                   f"但没有匹配到可解冻的冻结目标")
+    else:
+        summary = f"已复查 {checked_plans} 个计划：均仍不可用/无法确认，冻结项保留"
+    _LOG.info(
+        "[复查计划状态] task=%s checked=%d recovered_plans=%d unfrozen=%d still=%d reset_materials=%d",
+        task_id, checked_plans, len(recovered_plans), recovered_targets,
+        len(still_frozen), reset_materials,
+    )
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "checked_plans": checked_plans,
+        "recovered_plans": recovered_plans,
+        "recovered_targets": recovered_targets,
+        "recovered_items": [{
+            "product_id": str(r.get("product_id") or ""),
+            "advertiser_id": str(r.get("advertiser_id") or ""),
+            "ad_id": str(r.get("ad_id") or ""),
+            "video_id": str(r.get("video_id") or ""),
+        } for r in unfrozen],
+        "still_frozen": still_frozen,
+        "reset_materials": reset_materials,
+        "summary": summary,
+    }
+
+
+@app.post("/api/tasks/{task_id}/upload-issues/dismiss")
+def api_dismiss_upload_issues(task_id: str, body: Optional[DismissIssuesBody] = None):
+    """忽略/归档冻结项（默认归档已删除/已暂停/搜不到计划的 C 类冻结项）。
+
+    - 保留目标记录（ignored_at 标记）用于审计，不再出现在异常/待处理/诊断清单；
+    - 对应失败素材状态重置为 empty，商品流程不再显示失败；
+    - 可按 items/单字段过滤或指定 issue_codes；默认只归档计划不可用类。
+    """
+    if not storage.get_task(task_id):
+        raise HTTPException(404, "task not found")
+    running_job = _get_job(task_id)
+    if running_job and running_job.get("running"):
+        raise HTTPException(409, "任务进行中，请等待当前任务完成后再归档")
+    filters: List[dict] = []
+    if body is not None:
+        if body.items:
+            filters = [x for x in body.items if isinstance(x, dict)]
+        elif body.product_id or body.advertiser_id or body.ad_id or body.video_id:
+            filters = [{
+                "product_id": body.product_id or "",
+                "advertiser_id": body.advertiser_id or "",
+                "ad_id": body.ad_id or "",
+                "video_id": body.video_id or "",
+            }]
+    if body is not None and body.issue_codes is not None:
+        codes = [str(x) for x in body.issue_codes if str(x or "").strip()] or None
+    elif filters:
+        codes = None  # 精确指定 items 时按项归档，不限分类
+    else:
+        # 默认归档已删除计划/搜不到计划行（含已暂停/已删除占位计划）
+        codes = ["C_PLAN_UNAVAILABLE", "C_PLAN_NOT_FOUND"]
+    rows = storage.dismiss_upload_targets(task_id, filters or None, codes)
+    reset_materials = 0
+    for r in rows:
+        pid = str(r.get("product_id") or "")
+        vid = str(r.get("video_id") or "")
+        adv = str(r.get("advertiser_id") or "")
+        ad_id = str(r.get("ad_id") or "")
+        try:
+            reset_materials += int(storage.reset_upload_materials_for_issue(
+                task_id, pid, vid, adv, ad_id, match_scope=bool(ad_id),
+                message="已忽略/归档：计划不可用（已删除/已暂停/搜不到），不再提示",
+            ) or 0)
+        except Exception:  # noqa: BLE001
+            pass
+    dismissed_items = [{
+        "product_id": str(r.get("product_id") or ""),
+        "advertiser_id": str(r.get("advertiser_id") or ""),
+        "ad_id": str(r.get("ad_id") or ""),
+        "video_id": str(r.get("video_id") or ""),
+        "issue_type": str(r.get("issue_type") or ""),
+        "issue_code": str(r.get("issue_code") or ""),
+    } for r in rows]
+    if rows:
+        summary = f"已忽略/归档冻结项 {len(rows)} 条（不再出现在异常清单与待处理提示）"
+        try:
+            storage.update_task(task_id, status="partial", message=summary)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        summary = "没有需要忽略/归档的冻结项"
+    _LOG.info("[忽略/归档冻结项] task=%s dismissed=%d reset_materials=%d codes=%s",
+              task_id, len(rows), reset_materials, codes or "按items")
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "dismissed_targets": len(rows),
+        "dismissed_items": dismissed_items,
+        "reset_materials": reset_materials,
         "summary": summary,
     }
 

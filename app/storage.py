@@ -300,6 +300,8 @@ _UPLOAD_TARGET_EXTRA_COLS = {
     "frozen_at": "INTEGER DEFAULT 0",      # 0=未冻结；>0=冻结时间戳（冻结项不自动重试）
     "retry_count": "INTEGER DEFAULT 0",    # 已自动重试次数（B 类上限 3）
     "last_attempt_at": "INTEGER DEFAULT 0",
+    # 忽略/归档时间戳：如已删除计划人工归档后保留记录但不再出现在异常/待处理清单
+    "ignored_at": "INTEGER DEFAULT 0",
 }
 
 
@@ -1643,7 +1645,8 @@ def reset_failed_upload_targets(task_id: str) -> int:
         cur = c.execute(
             "UPDATE upload_targets SET status='pending', attempts=0, retry_count=0, error='', "
             "issue_type='', issue_code='', issue_action='', frozen_reason='', frozen_at=0, updated_at=? "
-            "WHERE task_id=? AND status='failed' AND COALESCE(frozen_at,0)=0",
+            "WHERE task_id=? AND status='failed' AND COALESCE(frozen_at,0)=0 "
+            "AND COALESCE(ignored_at,0)=0",
             (now, str(task_id)),
         )
         return int(cur.rowcount or 0)
@@ -1662,13 +1665,14 @@ def reset_upload_issue_targets(task_id: str, include_failed: bool = True) -> int
     ph = ",".join("?" for _ in wanted)
     with conn() as c:
         cur_del = c.execute(
-            f"DELETE FROM upload_targets WHERE task_id=? AND ad_id='' AND status IN ({ph})",
+            f"DELETE FROM upload_targets WHERE task_id=? AND ad_id='' "
+            f"AND COALESCE(ignored_at,0)=0 AND status IN ({ph})",
             tuple([str(task_id)] + wanted),
         )
         cur = c.execute(
             f"UPDATE upload_targets SET status='pending', attempts=0, retry_count=0, error='', "
             f"issue_type='', issue_code='', issue_action='', frozen_reason='', frozen_at=0, updated_at=? "
-            f"WHERE task_id=? AND ad_id<>'' AND status IN ({ph})",
+            f"WHERE task_id=? AND ad_id<>'' AND COALESCE(ignored_at,0)=0 AND status IN ({ph})",
             tuple([now, str(task_id)] + wanted),
         )
         return int(cur.rowcount or 0) + int(cur_del.rowcount or 0)
@@ -1762,13 +1766,15 @@ def unfreeze_upload_targets(task_id: str, filters: list[dict] | None = None) -> 
 
     - filters 为空/None：解除该任务全部冻结项；否则按每项给出的
       product_id / advertiser_id / ad_id / video_id 过滤（空字段视为通配）；
+    - 已忽略/归档（ignored_at>0）的冻结项不自动参与解除，保持归档；
     - 无计划占位行（ad_id=''）直接删除，等待重新展开真实计划目标；
     - 返回被解除冻结的目标行（含原状态/异常分类，供调用方清理素材记录/重试台账）。
     """
     now = _now()
     with conn() as c:
         rows = [dict(r) for r in c.execute(
-            "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)>0 ORDER BY id",
+            "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)>0 "
+            "AND COALESCE(ignored_at,0)=0 ORDER BY id",
             (str(task_id),),
         ).fetchall()]
         matched: list[dict] = []
@@ -1794,10 +1800,69 @@ def unfreeze_upload_targets(task_id: str, filters: list[dict] | None = None) -> 
                 c.execute(
                     "UPDATE upload_targets SET status='pending', attempts=0, retry_count=0, error='', "
                     "issue_type='', issue_code='', issue_action='', frozen_reason='', frozen_at=0, "
-                    "last_attempt_at=0, updated_at=? WHERE id=?",
+                    "ignored_at=0, last_attempt_at=0, updated_at=? WHERE id=?",
                     (now, int(r["id"])),
                 )
         return matched
+
+
+def dismiss_upload_targets(task_id: str, filters: list[dict] | None = None,
+                           issue_codes: list[str] | None = None) -> list[dict]:
+    """忽略/归档冻结目标（如已删除计划）：保留记录但不再出现在异常/待处理清单。
+
+    - 仅处理已冻结且未忽略的行；
+    - issue_codes 非空时只归档指定分类（默认由调用方传计划不可用分类）；
+    - filters 为空匹配全部；否则按 product_id/advertiser_id/ad_id/video_id 通配匹配；
+    - 返回被归档的目标行。
+    """
+    now = _now()
+    codes = {str(x) for x in (issue_codes or []) if str(x or "").strip()}
+    with conn() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)>0 "
+            "AND COALESCE(ignored_at,0)=0 ORDER BY id",
+            (str(task_id),),
+        ).fetchall()]
+        want = [f for f in (filters or []) if isinstance(f, dict)]
+        matched: list[dict] = []
+        for r in rows:
+            if codes and str(r.get("issue_code") or "") not in codes:
+                continue
+            if want:
+                ok = False
+                for f in want:
+                    def _eq(key: str) -> bool:
+                        v = str(f.get(key) or "")
+                        return (not v) or (str(r.get(key) or "") == v)
+                    if (_eq("product_id") and _eq("advertiser_id")
+                            and _eq("ad_id") and _eq("video_id")):
+                        ok = True
+                        break
+                if not ok:
+                    continue
+            matched.append(r)
+        for r in matched:
+            c.execute(
+                "UPDATE upload_targets SET ignored_at=?, updated_at=? WHERE id=?",
+                (now, now, int(r["id"])),
+            )
+            r["ignored_at"] = now
+            r["updated_at"] = now
+        return matched
+
+
+def is_source_video_frozen(task_id: str, product_id: str, video_id: str) -> bool:
+    """下载阶段判断：该源视频是否已因坏片重下仍不完整被冻结（避免重复下载坏片）。"""
+    if not task_id or not product_id or not video_id:
+        return False
+    with conn() as c:
+        row = c.execute(
+            "SELECT 1 FROM upload_targets WHERE task_id=? AND product_id=? AND video_id=? "
+            "AND COALESCE(frozen_at,0)>0 AND COALESCE(ignored_at,0)=0 "
+            "AND issue_code='D_CORRUPT_REPEAT' LIMIT 1",
+            (str(task_id), str(product_id), str(video_id)),
+        ).fetchone()
+        return row is not None
 
 
 def claim_upload_targets(task_id: str, limit: int = 200, *, max_attempts: int = 3) -> list[dict]:
@@ -1812,6 +1877,7 @@ def claim_upload_targets(task_id: str, limit: int = 200, *, max_attempts: int = 
         c.execute("BEGIN IMMEDIATE")
         rows = c.execute(
             "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)=0 "
+            "AND COALESCE(ignored_at,0)=0 "
             "AND (status='pending' OR (status='failed' AND attempts<?)) "
             "ORDER BY id LIMIT ?",
             (str(task_id), int(max_attempts), lim),
@@ -1891,7 +1957,7 @@ def upload_targets_summary(task_id: str, product_id: str | None = None) -> dict:
         "pending": 0, "running": 0, "uploaded": 0, "skipped": 0,
         "rejected_spec": 0, "failed": 0, "no_plan": 0, "total": 0,
     }
-    sql = "SELECT status, COUNT(*) AS n FROM upload_targets WHERE task_id=?"
+    sql = "SELECT status, COUNT(*) AS n FROM upload_targets WHERE task_id=? AND COALESCE(ignored_at,0)=0"
     args: list[Any] = [str(task_id)]
     if product_id:
         sql += " AND product_id=?"

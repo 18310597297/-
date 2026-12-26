@@ -134,6 +134,7 @@ def run_shop_shards(
     stop_on_preview_exhausted: bool = True,
     existing_by_target=None,
     result_cb=None,
+    task_id: str = "",
 ) -> dict:
     """按用户并行分片下载并合并结果。
 
@@ -206,6 +207,8 @@ def run_shop_shards(
             )
             if result_cb is not None:
                 run_kwargs["result_cb"] = result_cb
+            if task_id:
+                run_kwargs["task_id"] = task_id
             detail = run(
                 session, shard, begin_date, end_date, out_dir,
                 _channel_json_path(out_json, ch),

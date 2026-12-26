@@ -332,6 +332,8 @@ const uploadMax = computed(() => Math.max(1, Number(status.value?.upload_max) ||
 const resettingIssues = ref(false)
 const rerunningIssues = ref(false)
 const unfreezing = ref(false)
+const recheckingPlans = ref(false)
+const dismissingPlans = ref(false)
 
 // 步骤条：只展示 3 个用户关心的阶段
 const stepItems = computed(() => [
@@ -436,6 +438,53 @@ const uploadIssues = computed(() => {
 })
 const selfHealIssues = computed(() => uploadIssues.value.filter((x) => !x.issue_frozen))
 const frozenIssues = computed(() => uploadIssues.value.filter((x) => x.issue_frozen))
+const PLAN_FROZEN_CODES_LIST = ['C_PLAN_UNAVAILABLE', 'C_PLAN_NOT_FOUND', 'C_NO_PERMISSION']
+// 可复查的计划冻结项（需整计划复查可用性）
+const frozenPlanIssues = computed(() => frozenIssues.value.filter(
+  (x) => PLAN_FROZEN_CODES_LIST.includes(String(x.issue_code || '')) && String(x.ad_id || '')))
+// 可忽略/归档的已删除/不可用计划冻结项
+const dismissibleFrozenIssues = computed(() => frozenIssues.value.filter(
+  (x) => ['C_PLAN_UNAVAILABLE', 'C_PLAN_NOT_FOUND'].includes(String(x.issue_code || ''))))
+const frozenPlanCount = computed(() => new Set(
+  frozenPlanIssues.value.map((x) => `${x.advertiser_id || ''}|${x.ad_id || ''}`)).size)
+// 冻结清单按「动作 + 计划(或视频) + 商品」聚合展示，避免同一计划几十支视频刷屏
+const frozenGroups = computed(() => {
+  const map = new Map()
+  for (const it of frozenIssues.value) {
+    const adId = String(it.ad_id || '')
+    const advId = String(it.advertiser_id || '')
+    const groupKey = adId
+      ? `${it.issue_action || ''}|${adId}|${advId}|${it.product_id || ''}`
+      : `${it.issue_action || ''}|v|${it.product_id || ''}|${advId}|${it.video_id || ''}`
+    let g = map.get(groupKey)
+    if (!g) {
+      g = {
+        key: groupKey,
+        action: it.issue_action || '',
+        action_text: it.issue_action_text || '处理后解除冻结再试',
+        issue_type: it.issue_type || 'D',
+        issue_code: it.issue_code || '',
+        product_id: it.product_id || '',
+        product_name: it.product_name || it.product_id || '',
+        advertiser_id: advId,
+        advertiser_name: it.advertiser_name || '',
+        ad_id: adId,
+        ad_name: it.ad_name || '',
+        frozen_reason: it.frozen_reason || it.message || '',
+        videos: [],
+        items: [],
+      }
+      map.set(groupKey, g)
+    }
+    const vid = String(it.video_id || it.file || '')
+    if (vid && !g.videos.includes(vid)) g.videos.push(vid)
+    g.items.push(it)
+    if (!g.frozen_reason && (it.frozen_reason || it.message)) {
+      g.frozen_reason = it.frozen_reason || it.message
+    }
+  }
+  return [...map.values()].sort((a, b) => b.videos.length - a.videos.length)
+})
 
 function remClass(v) {
   if (v === null || v === undefined) return 'muted'
@@ -1173,6 +1222,75 @@ async function unfreezeIssues() {
   }
 }
 
+// 复查计划状态：整计划批量检测冻结计划是否恢复可用，恢复的计划解冻并自动补跑回传
+async function recheckPlanIssues() {
+  if (pipeline.running || recheckingPlans.value || unfreezing.value
+    || rerunningIssues.value || resettingIssues.value) return
+  const tid = String(currentTask.value || pipeline.taskId || '')
+  if (!tid) {
+    err.value = '请先在下方结果区选择一个任务'
+    return
+  }
+  err.value = ''
+  msg.value = ''
+  recheckingPlans.value = true
+  const tdate = String(detail.value?.task?.date || '')
+  if (tdate) runDate.value = tdate
+  try {
+    const r = await jpost(`/api/tasks/${tid}/upload-issues/recheck-plans`, {})
+    await refreshResult(true)
+    if (!r.ok) {
+      msg.value = r.summary || '复查计划状态失败，冻结项保留'
+      return
+    }
+    const recovered = Number(r.recovered_targets) || 0
+    if (!recovered) {
+      msg.value = r.summary || '计划仍不可用，冻结项保留'
+      return
+    }
+    msg.value = `${r.summary}；开始补跑回传…`
+    recheckingPlans.value = false
+    await runPipeline('upload')
+  } catch (e) {
+    err.value = e.message || String(e)
+  } finally {
+    recheckingPlans.value = false
+  }
+}
+
+// 忽略/归档已删除计划等不可用计划的冻结项：不再出现在异常清单与待处理提示
+async function dismissFrozenIssues() {
+  if (pipeline.running || dismissingPlans.value || unfreezing.value
+    || rerunningIssues.value || resettingIssues.value) return
+  const tid = String(currentTask.value || pipeline.taskId || '')
+  if (!tid) {
+    err.value = '请先在下方结果区选择一个任务'
+    return
+  }
+  const items = dismissibleFrozenIssues.value.map((x) => ({
+    product_id: x.product_id || '',
+    advertiser_id: x.advertiser_id || '',
+    ad_id: x.ad_id || '',
+    video_id: x.video_id || '',
+  }))
+  if (!items.length) {
+    msg.value = '没有可忽略/归档的已删除计划异常项'
+    return
+  }
+  err.value = ''
+  msg.value = ''
+  dismissingPlans.value = true
+  try {
+    const r = await jpost(`/api/tasks/${tid}/upload-issues/dismiss`, { items })
+    await refreshResult(true)
+    msg.value = r.summary || `已忽略/归档 ${Number(r.dismissed_targets) || 0} 条`
+  } catch (e) {
+    err.value = e.message || String(e)
+  } finally {
+    dismissingPlans.value = false
+  }
+}
+
 async function reloadManageTasks() {
   try {
     const t = await jget('/api/tasks?limit=500')
@@ -1410,10 +1528,10 @@ onBeforeUnmount(() => {
           <span class="small muted">仅回传当前任务已下载、尚未上传的视频</span>
         </div>
         <div v-if="(stat.failed + stat.rejected + stat.pending) > 0 && !pipeline.running" class="row tight" style="margin-top: 8px">
-          <button class="btn" :disabled="resettingIssues || rerunningIssues || unfreezing" @click="resetUploadIssues">
+          <button class="btn" :disabled="resettingIssues || rerunningIssues || unfreezing || recheckingPlans || dismissingPlans" @click="resetUploadIssues">
             <Icon name="refresh" :size="14" />{{ resettingIssues ? '重置中…' : `重置异常回传项（${stat.failed + stat.rejected}）` }}
           </button>
-          <button class="btn primary" :disabled="resettingIssues || rerunningIssues || unfreezing" @click="rerunIssues">
+          <button class="btn primary" :disabled="resettingIssues || rerunningIssues || unfreezing || recheckingPlans || dismissingPlans" @click="rerunIssues">
             <Icon name="refresh" :size="14" />{{ rerunningIssues ? '重跑中…' : `异常自愈重跑（可自愈 ${stat.selfHeal} / 冻结 ${stat.frozen}）` }}
           </button>
           <span class="small muted">自动分类：可自愈项补下/重试（损坏视频最多自动重下 1 次、临时失败最多重试 3 次）；冻结项不重复重试、不阻塞，输出待人工清单；已成功项跳过</span>
@@ -1477,14 +1595,32 @@ onBeforeUnmount(() => {
               <div class="cell-strong">
                 异常清单（{{ uploadIssues.length }}）：可自愈 {{ selfHealIssues.length }} · 待人工处理（冻结）{{ frozenIssues.length }}
               </div>
-              <button
-                v-if="frozenIssues.length"
-                class="btn sm"
-                :disabled="unfreezing || rerunningIssues || resettingIssues || pipeline.running"
-                @click="unfreezeIssues"
-              >
-                <Icon name="refresh" :size="14" />{{ unfreezing ? '解除中…' : `解除冻结并重试（${frozenIssues.length}）` }}
-              </button>
+              <div class="row tight">
+                <button
+                  v-if="frozenPlanIssues.length"
+                  class="btn sm"
+                  :disabled="recheckingPlans || unfreezing || dismissingPlans || rerunningIssues || resettingIssues || pipeline.running"
+                  @click="recheckPlanIssues"
+                >
+                  <Icon name="refresh" :size="14" />{{ recheckingPlans ? '复查中…' : `复查计划状态（${frozenPlanCount} 个计划）` }}
+                </button>
+                <button
+                  v-if="dismissibleFrozenIssues.length"
+                  class="btn sm"
+                  :disabled="dismissingPlans || recheckingPlans || unfreezing || rerunningIssues || resettingIssues || pipeline.running"
+                  @click="dismissFrozenIssues"
+                >
+                  <Icon name="trash" :size="14" />{{ dismissingPlans ? '归档中…' : `忽略/归档已删除计划（${dismissibleFrozenIssues.length}）` }}
+                </button>
+                <button
+                  v-if="frozenIssues.length"
+                  class="btn sm"
+                  :disabled="unfreezing || recheckingPlans || dismissingPlans || rerunningIssues || resettingIssues || pipeline.running"
+                  @click="unfreezeIssues"
+                >
+                  <Icon name="refresh" :size="14" />{{ unfreezing ? '解除中…' : `解除冻结并重试（${frozenIssues.length}）` }}
+                </button>
+              </div>
             </div>
             <div v-if="selfHealIssues.length" class="fail-explain">
               <div class="fail-explain-title">可自愈（{{ selfHealIssues.length }}）：点「异常自愈重跑」自动补下/重试</div>
@@ -1499,15 +1635,16 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-if="frozenIssues.length" class="fail-explain">
-              <div class="fail-explain-title">待人工处理（冻结，不重复重试）{{ frozenIssues.length }} 条</div>
-              <div v-for="(it, ii) in frozenIssues.slice(0, 8)" :key="'fz-' + ii" class="fail-explain-line">
-                <span class="mono">{{ it.issue_type || 'D' }} {{ it.issue_code || '' }}</span> ·
-                商品 {{ it.product_id }} / 子账号 {{ it.advertiser_id || '-' }} / 计划 {{ it.ad_id || '-' }} /
-                视频 <span class="mono">{{ it.video_id || it.file || '-' }}</span>
-                · 建议：{{ it.issue_action_text || '处理后解除冻结再试' }} · 原因：{{ it.frozen_reason || uploadIssueText(it) }}
+              <div class="fail-explain-title">待人工处理（冻结，不重复重试）{{ frozenIssues.length }} 条 / {{ frozenGroups.length }} 组（按动作 + 计划/视频聚合）</div>
+              <div v-for="(g, gi) in frozenGroups.slice(0, 8)" :key="'fz-' + gi" class="fail-explain-line">
+                <span class="mono">{{ g.issue_type || 'D' }} {{ g.issue_code || '' }}</span> ·
+                动作：{{ g.action_text || '处理后解除冻结再试' }} ·
+                商品 {{ g.product_id }} / 子账号 {{ g.advertiser_id || '-' }} / 计划 {{ g.ad_id || '-' }}<template v-if="g.ad_name">（{{ g.ad_name }}）</template> ·
+                视频 {{ g.videos.length }} 支<template v-if="g.videos.length <= 3">（<span class="mono">{{ g.videos.join('、') }}</span>）</template><template v-else>（<span class="mono">{{ g.videos.slice(0, 3).join('、') }}</span> 等）</template>
+                · 原因：{{ g.frozen_reason || '见失败原因' }}
               </div>
-              <div v-if="frozenIssues.length > 8" class="cell-sub">
-                另有 {{ frozenIssues.length - 8 }} 条待人工项，见下方商品行或「详细结果」
+              <div v-if="frozenGroups.length > 8" class="cell-sub">
+                另有 {{ frozenGroups.length - 8 }} 组待人工项，见下方商品行或「详细结果」
               </div>
             </div>
           </div>

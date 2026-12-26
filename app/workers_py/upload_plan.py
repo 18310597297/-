@@ -1553,6 +1553,116 @@ return (function(pid){
         return False
 
 
+def check_plan_status(session, advertiser_id: str, plan_id: str, tab=None,
+                      task_id: str = "") -> dict:
+    """复查计划当前是否可用（只打开 uni-prom 搜索计划行，不上传任何素材）。
+
+    返回 {status, message}；status ∈ available | paused | deleted | not_found |
+    no_permission | login | error。
+    """
+    def _out(status: str, message: str = "") -> dict:
+        _LOG.info("[复查计划状态] task=%s adv=%s ad=%s status=%s msg=%s",
+                  task_id, advertiser_id, plan_id, status, message[:200])
+        return {"status": status, "message": message}
+
+    if tab is None:
+        try:
+            tab = session.tab
+        except Exception as e:  # noqa: BLE001
+            return _out("error", f"无法取得工作标签：{str(e)[:160]}")
+    if tab is None:
+        return _out("error", "目标 profile 没有可用工作标签")
+    url = QC_UNI_PROM.format(aavid=advertiser_id)
+    try:
+        for _ in (1, 2):
+            try:
+                tab.get(url, timeout=60)
+            except Exception:
+                pass
+            try:
+                tab.set.activate()
+            except Exception:
+                pass
+            time.sleep(QC_PAGE_SETTLE)
+            if "qianchuan.jinritemai.com" in str(getattr(tab, "url", "") or ""):
+                break
+            time.sleep(1.5)
+        if "/login" in str(getattr(tab, "url", "") or ""):
+            return _out("login", "千川页面跳转到登录页，请先登录千川")
+        _dismiss_blocking_popups(tab)
+        try:
+            body = tab.run_js("return document.body?document.body.innerText:''", timeout=8) or ""
+        except Exception:
+            body = ""
+        if "选择账户" in body or "选择广告账户" in body:
+            if str(advertiser_id) not in body:
+                return _out("no_permission", f"当前账号未登录/无权限访问广告户 {advertiser_id}")
+            try:
+                clicked = tab.run_js(
+                    """return (function(aid){
+                      var all=Array.from(document.querySelectorAll('*'));
+                      var leaves=all.filter(e=>e.children.length===0 && (e.textContent||'').indexOf(aid)>=0);
+                      var e=leaves[0];
+                      if(!e) return false;
+                      var p=e; for(var i=0;i<6 && p;i++){ if(p.tagName==='A'||p.tagName==='BUTTON'||p.getAttribute('role')==='button'){break;} p=p.parentElement; }
+                      (p||e).click(); return true;
+                    })(%s)""" % json.dumps(str(advertiser_id)), timeout=8)
+            except Exception:
+                clicked = False
+            if not clicked:
+                return _out("no_permission", f"选择广告户 {advertiser_id} 失败")
+            time.sleep(3)
+            try:
+                tab.get(url, timeout=60)
+            except Exception:
+                pass
+            time.sleep(QC_PAGE_SETTLE)
+        _chk = _ensure_target_advertiser(tab, str(advertiser_id), url)
+        if not _chk.get("ok"):
+            return _out("error", str(_chk.get("message") or "进页子账号校验失败"))
+        _dismiss_blocking_popups(tab)
+        inp = None
+        end = time.time() + 25
+        while time.time() < end:
+            try:
+                inp = tab.ele('xpath://input[contains(@placeholder,"输入计划名称/ID")]', timeout=3)
+            except Exception:
+                inp = None
+            if inp:
+                break
+            time.sleep(1)
+        if not inp:
+            return _out("error", "未找到计划搜索框（页面可能未加载或被弹窗遮挡）")
+        inp.input(str(plan_id), clear=True)
+        time.sleep(0.4)
+        from DrissionPage.common import Keys
+        inp.input(Keys.ENTER)
+        time.sleep(5)
+        row_js = """
+return (function(pid){
+  var rows=document.querySelectorAll('.ovui-table__row,tr');
+  for(var i=0;i<rows.length;i++){
+    var t=(rows[i].innerText||'').replace(/\\s+/g,' ').trim();
+    if(t.indexOf(pid)>=0) return t.slice(0,500);
+  }
+  return '';
+})(%s)
+""" % json.dumps(str(plan_id))
+        try:
+            row_text = tab.run_js(row_js, timeout=8) or ""
+        except Exception:
+            row_text = ""
+        if "已删除" in row_text:
+            return _out("deleted", f"计划 {plan_id} 已删除")
+        if "已暂停" in row_text:
+            return _out("paused", f"计划 {plan_id} 已暂停")
+        if not row_text and not _plan_row_exists(tab, str(plan_id)):
+            return _out("not_found", f"搜索不到计划 {plan_id} 的结果行（计划可能已删除或无权限）")
+        return _out("available", f"计划 {plan_id} 存在且可投放")
+    except Exception as e:  # noqa: BLE001
+        return _out("error", f"{type(e).__name__}: {str(e).splitlines()[0][:140]}")
+
+
 def _material_ids(tab) -> set[str]:
     js = """
 return (function(){
@@ -1867,6 +1977,7 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
         if "选择账户" in _body0 or "选择广告账户" in _body0:
             if str(advertiser_id) not in _body0:
                 return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "plan_unavailable": True, "issue_code": "C_NO_PERMISSION",
                         "message": f"当前账号未登录/无权限访问广告户 {advertiser_id}（页面选择账户中未找到该ID）"}
             try:
                 clicked = tab.run_js(
@@ -1882,6 +1993,7 @@ def upload_plan_video(session, advertiser_id: str, plan_id: str, video_path: str
                 clicked = False
             if not clicked:
                 return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "plan_unavailable": True, "issue_code": "C_NO_PERMISSION",
                         "message": f"选择广告户 {advertiser_id} 失败"}
             time.sleep(4)
             try:
@@ -1935,11 +2047,13 @@ return (function(pid){
         if "已暂停" in row_text or "已删除" in row_text:
             return {"status": "failed", "ad_id": str(plan_id), "video_id": vid_id,
                     "material_id": None,
+                    "plan_unavailable": True, "issue_code": "C_PLAN_UNAVAILABLE",
                     "message": f"计划 {plan_id} 当前为已暂停/已删除，请先启用计划再上传素材"}
         # 2) 打开计划行的「素材」
         if not _click_plan_material(tab, plan_id):
             if not _plan_row_exists(tab, str(plan_id)):
                 return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
+                        "plan_unavailable": True, "issue_code": "C_PLAN_NOT_FOUND",
                         "message": f"搜索不到计划 {plan_id} 的结果行（计划可能已删除或无权限），无法进入素材列表"}
             return {"status": "failed", "ad_id": str(plan_id), "video_id": None,
                     "message": f"找到计划 {plan_id} 但未找到/点不开『素材』入口（页面结构变化），无法进入素材列表"}
@@ -2230,10 +2344,19 @@ def upload_plan_batch(session, advertiser_id: str, plan_id: str, video_paths,
     def _err_rest(status: str, msg: str) -> list:
         _LOG.warning("[批量上传失败] task=%s adv=%s ad=%s files=%d status=%s msg=%s",
                      task_id, advertiser_id, plan_id, n, status, msg[:500])
+        # 计划不可用类失败带上明确标记/分类：调用方据此整计划一次判定并冻结 C 类
+        extra: dict = {}
+        if "已暂停" in msg or "已删除" in msg or "请先启用计划" in msg:
+            extra = {"plan_unavailable": True, "issue_code": "C_PLAN_UNAVAILABLE"}
+        elif "搜索不到计划" in msg or "结果行" in msg:
+            extra = {"plan_unavailable": True, "issue_code": "C_PLAN_NOT_FOUND"}
+        elif "无权限" in msg or "选择广告户" in msg:
+            extra = {"plan_unavailable": True, "issue_code": "C_NO_PERMISSION"}
         for i in range(n):
             if out[i] is None:
                 out[i] = {"status": status, "ad_id": str(plan_id),
-                          "video_id": paths[i].stem, "material_id": None, "message": msg}
+                          "video_id": paths[i].stem, "material_id": None, "message": msg,
+                          **extra}
         return out
 
     prepared = []  # (idx, 真实上传路径, 原始video_id, 处理说明)

@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 import time
@@ -255,6 +256,106 @@ def _normalize_to_mp4_inplace(path: str) -> tuple[bool, str]:
     return False, last_err or "ffmpeg 未产出有效 MP4"
 
 
+class _CorruptMediaError(RuntimeError):
+    """落盘 MP4 完整性校验不通过（坏片/截断/无法解码）。"""
+
+
+# 与回传异常分类保持一致的「坏片」关键词（命中即视为源视频文件不完整）
+_CORRUPT_MEDIA_KEYWORDS = (
+    "源视频文件不完整", "文件不完整", "无法解码", "视频文件损坏", "视频损坏", "源视频损坏",
+)
+
+
+def _is_corrupt_error(msg: str) -> bool:
+    """异常信息是否属于源视频内容损坏/非 MP4 类（不做网络重试/换地址兜底）。"""
+    t = str(msg or "")
+    return any(w in t for w in _CORRUPT_MEDIA_KEYWORDS) or "非 MP4" in t or "非法的 MP4" in t
+
+
+def validate_mp4_integrity(path: str) -> tuple[bool, str]:
+    """校验落盘 MP4 是否完整可解码：标称时长（mvhd）对比实际可解码时长。
+
+    - 文件不存在/非 ftyp 容器 → 不通过；
+    - 有 ffmpeg 时实际解码到空输出，解析解码到的最远时间戳；解码失败或标称时长
+      与实际可解码时长差距过大（截断下载/坏片）→ 不通过；
+    - 无 ffmpeg 时退化为容器基础校验，避免误判正常文件。
+    """
+    p = Path(str(path or ""))
+    try:
+        if not p.exists() or p.stat().st_size <= 0:
+            return False, "文件不存在或为空"
+        with open(p, "rb") as f:
+            head = f.read(12)
+    except Exception as e:  # noqa: BLE001
+        return False, f"读取失败：{str(e)[:80]}"
+    if len(head) < 8 or head[4:8] != b"ftyp":
+        return False, f"非 MP4 文件（magic={head[4:8]!r}）"
+    nominal = 0.0
+    exe = ""
+    try:
+        from app.workers_py import upload_plan as _up
+        nominal = float(_up._mp4_duration(str(p)) or 0.0)
+        exe = str(_up._ffmpeg_lookup() or "")
+    except Exception:  # noqa: BLE001
+        pass
+    if not exe:
+        return True, ""
+    timeout = max(60, min(300, int(nominal * 2) + 30)) if nominal > 0 else 120
+    try:
+        r = subprocess.run(
+            [exe, "-hide_banner", "-i", str(p), "-f", "null", "-"],
+            capture_output=True, timeout=timeout)
+        txt = (r.stderr or b"").decode("utf-8", "ignore")
+    except Exception as e:  # noqa: BLE001
+        return False, f"解码校验失败：{type(e).__name__}: {str(e)[:100]}"
+    times = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", txt)
+    decoded = max(((int(h) * 3600 + int(m) * 60 + float(s)) for h, m, s in times), default=0.0)
+    if r.returncode != 0 or decoded <= 0:
+        tail = (txt.strip().splitlines()[-1][:160] if txt.strip() else "")
+        return False, f"无法解码：{tail or f'ffmpeg rc={r.returncode}'}"
+    if nominal > 0 and (nominal - decoded) > max(1.0, nominal * 0.2):
+        return False, f"源视频文件不完整：标称 {nominal:.1f}s，实际仅能解码 {decoded:.1f}s"
+    return True, ""
+
+
+def _persist_corrupt_source(task_id: str, pid: str, adv: str, adv_name: str,
+                            vid: str, file_path: str, message: str) -> None:
+    """坏片落盘失败后立即标记源视频不可用/冻结（不等回传预处理才暴露）。
+
+    写入失败素材记录 + 冻结回传目标占位行（ad_id 为空）：异常清单立即出现该视频；
+    冻结后后续重跑不会重复下载坏片，需人工「解除冻结并重试」或归档处理。
+    """
+    if not task_id or not pid or not vid:
+        return
+    msg = str(message or "源视频文件不完整")[:300]
+    try:
+        from app import storage
+        try:
+            storage.record_uploaded_material(
+                task_id, pid, str(file_path or ""),
+                name=os.path.basename(str(file_path or "")),
+                video_id=str(vid), advertiser_id=str(adv or ""), status="failed",
+                message=msg, ad_id="", target_kind="download_integrity", profile="",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            storage.upsert_upload_targets([{
+                "task_id": str(task_id), "product_id": str(pid),
+                "advertiser_id": str(adv or ""), "advertiser_name": str(adv_name or ""),
+                "ad_id": "", "video_id": str(vid), "file_path": str(file_path or ""),
+                "status": "failed", "error": msg,
+            }])
+        except Exception:  # noqa: BLE001
+            pass
+        _LOG.warning(
+            "[下载坏片冻结] task=%s pid=%s adv=%s video=%s file=%s msg=%s",
+            task_id, pid, adv, vid, os.path.basename(str(file_path or "")), msg[:220],
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
     """AIGC/无直链视频兜底：用 video_id 打开抖音视频页，抓 performance 里的音视频分轨合并 MP4。
 
@@ -427,6 +528,14 @@ def _aigc_from_douyin(session, video_id: str, dest: str, tab=None) -> int:
             raise RuntimeError(f"音视频分轨合并失败：{last_err or '未知错误'}")
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         os.replace(mtmp, dest)
+        ok_v, verr = validate_mp4_integrity(dest)
+        if not ok_v:
+            try:
+                if os.path.exists(dest):
+                    os.remove(dest)
+            except Exception:  # noqa: BLE001
+                pass
+            raise RuntimeError(verr)
         return os.path.getsize(dest)
     finally:
         try:
@@ -458,6 +567,7 @@ def download_videos(
     result_cb=None,
     tab=None,
     existing_by_target=None,
+    task_id: str = "",
 ) -> dict:
     """对每个「(子账号, 商品)」目标下载罗盘「短视频榜」关联视频（真实 mp4）。
 
@@ -827,7 +937,8 @@ def download_videos(
                 release()
             raise
 
-    def download_play_url(play_url: str, dest: str) -> int:
+    def download_play_url(play_url: str, dest: str, *, task_id: str = "",
+                          product_id: str = "", video_id: str = "") -> int:
         """Range 下载 play_url 落盘并校验 ftyp。对应 .mjs downloadPlayUrl。
 
         - 传 path=dest 给 fetch_bytes：激活其「浏览器下载」降级链（③），
@@ -836,8 +947,24 @@ def download_videos(
           非标准/非 MP4 封装尝试用 ffmpeg 兼容转换为标准 MP4 后再入库。
         - 对瞬时网络错误（SSL EOF/重置/超时）重试；对无法转换的内容错误不重试。
         """
+        tid = str(task_id or "")
+        pid = str(product_id or "")
+        vid = str(video_id or "")
+        # 已因坏片重下仍不完整被冻结的源视频：直接失败，不重复下载坏片
+        if tid and pid and vid:
+            try:
+                from app import storage
+                frozen = storage.is_source_video_frozen(tid, pid, vid)
+            except Exception:  # noqa: BLE001
+                frozen = False
+            if frozen:
+                raise RuntimeError(
+                    f"源视频文件不完整已冻结：{vid}（需人工处理后解除冻结再重试）")
+        corrupt_retried = False
+        attempt = 0
         last_err: Exception | None = None
-        for attempt in range(1, 4):  # 最多 3 次
+        while attempt < 3:  # 网络错误最多 3 次（坏片补下会重置计数）
+            attempt += 1
             try:
                 fetch_bytes(session, play_url, headers={"Range": "bytes=0-"}, path=dest,
                             timeout=30, tab=tab, verify_mp4=False)
@@ -863,7 +990,43 @@ def download_videos(
                         raise RuntimeError(
                             f"非 MP4 数据(magic={magic2!r}, {size}B)，转换后仍非 MP4")
                     # 兼容转换成功：magic 已核实为 ftyp，继续返回成功
+                # 完整性校验：截断/坏片不进入成功记录，当场补下或上报冻结
+                ok_v, verr = validate_mp4_integrity(dest)
+                if not ok_v:
+                    try:
+                        if os.path.exists(dest):
+                            os.remove(dest)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise _CorruptMediaError(verr)
                 return size
+            except _CorruptMediaError as e:
+                # 坏片当场自动补下 1 次（同视频最多 1 次；台账已用尽时不再补下）
+                if corrupt_retried:
+                    raise RuntimeError(
+                        f"{e}（已自动补下 1 次仍不完整，已移除坏文件并冻结该视频）")
+                allow = False
+                if tid and pid and vid:
+                    try:
+                        from app import issue_rules, storage
+                        rc = int(storage.get_issue_retry_count(
+                            tid, pid, vid, "redownload") or 0)
+                        if rc < issue_rules.MAX_REDOWNLOAD:
+                            storage.bump_issue_retry_count(tid, pid, vid, "redownload")
+                            allow = True
+                    except Exception:  # noqa: BLE001
+                        allow = True
+                else:
+                    allow = True
+                if not allow:
+                    raise RuntimeError(
+                        f"{e}（同视频自动补下次数已用尽，已移除坏文件并冻结该视频）")
+                corrupt_retried = True
+                attempt = 0
+                _LOG.warning("[下载坏片补下] task=%s pid=%s vid=%s reason=%s",
+                             tid, pid, vid, str(e)[:160])
+                time.sleep(0.5)
+                continue
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 msg = str(e)
@@ -943,7 +1106,8 @@ def download_videos(
                      advertiser_id=adv, video_id=vid, file=file, status="downloading",
                      remaining=state["last_remaining"])
                 try:
-                    size = download_play_url(direct, file)
+                    size = download_play_url(direct, file, task_id=task_id,
+                                             product_id=pid, video_id=vid)
                     state["downloaded"] += 1
                     state["bytes"] += size
                     rec["videos"].append(
@@ -967,9 +1131,28 @@ def download_videos(
                     time.sleep(0.5)
                     continue
                 except Exception as e:  # noqa: BLE001
-                    # 直链失效/过期时回退到 entity_by_ref 换取新地址
+                    emsg = str(e)
                     release_dest(file)
-                    rec["message"] += f"直链下载失败，改走 entity_by_ref：{str(e)[:80]}；"
+                    if any(w in emsg for w in _CORRUPT_MEDIA_KEYWORDS):
+                        # 坏片：不再换地址重复下载，立即标记源视频不可用并冻结
+                        rec["content_failed"] = True
+                        msg_c = emsg[:220]
+                        rec["issues"].append({
+                            "video_id": vid, "author": str(v.get("author") or ""),
+                            "video_fp": str(v.get("fp") or ""), "status": "content_invalid",
+                            "message": msg_c,
+                        })
+                        rec["message"] += f"下载失败（源视频损坏）：{msg_c}；"
+                        if "已冻结" not in msg_c:
+                            _persist_corrupt_source(
+                                task_id, pid, adv, str(rec.get("advertiser_name") or ""),
+                                vid, file, msg_c)
+                        emit(phase="video", index=idx, total=total, product_id=pid,
+                             advertiser_id=adv, video_id=vid, file=file, status="failed",
+                             message=msg_c[:160])
+                        continue
+                    # 直链失效/过期时回退到 entity_by_ref 换取新地址
+                    rec["message"] += f"直链下载失败，改走 entity_by_ref：{emsg[:80]}；"
 
             try:
                 conv = entity_by_ref(v["ref"])
@@ -1070,7 +1253,8 @@ def download_videos(
                  advertiser_id=adv, video_id=vid, file=file, status="downloading",
                  remaining=conv.get("remaining"))
             try:
-                size = download_play_url(conv_url, file)
+                size = download_play_url(conv_url, file, task_id=task_id,
+                                         product_id=pid, video_id=vid)
                 state["downloaded"] += 1
                 state["bytes"] += size
                 rec["videos"].append(
@@ -1104,7 +1288,8 @@ def download_videos(
                             emit(phase="video", index=idx, total=total, product_id=pid,
                                  advertiser_id=adv, video_id=vid, file=file, status="downloading",
                                  message="视频地址 404，已刷新 play_url 重试下载")
-                            size = download_play_url(fresh_url, file)
+                            size = download_play_url(fresh_url, file, task_id=task_id,
+                                                     product_id=pid, video_id=vid)
                             state["downloaded"] += 1
                             state["bytes"] += size
                             rec["videos"].append({
@@ -1126,9 +1311,14 @@ def download_videos(
                             continue
                     except Exception as e2:  # noqa: BLE001
                         emsg = f"{emsg}；刷新 play_url 重试仍失败：{str(e2)[:140]}"
-                if "非 MP4" in emsg or "非法的 MP4" in emsg:
+                if _is_corrupt_error(emsg):
                     rec["content_failed"] = True
                     _ist = "content_invalid"
+                    if (any(w in emsg for w in _CORRUPT_MEDIA_KEYWORDS)
+                            and "已冻结" not in emsg):
+                        _persist_corrupt_source(
+                            task_id, pid, adv, str(rec.get("advertiser_name") or ""),
+                            str(vid or ""), file, emsg[:220])
                 else:
                     rec["fail_count"] = int(rec.get("fail_count") or 0) + 1
                     _ist = "download_failed"

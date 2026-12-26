@@ -41,6 +41,9 @@ ACTION_TEXT = {
 MAX_AUTO_RETRY = 3   # B 类最多自动重试次数
 MAX_REDOWNLOAD = 1   # 同一视频最多自动重下次数
 
+# 计划维度的冻结分类（整计划不可用：一次判定后该计划全部视频直接冻结）
+PLAN_FROZEN_CODES = ("C_PLAN_UNAVAILABLE", "C_PLAN_NOT_FOUND", "C_NO_PERMISSION")
+
 _CORRUPT_KEYWORDS = (
     "源视频文件不完整", "文件不完整", "无法解码", "视频文件损坏", "视频损坏", "源视频损坏",
 )
@@ -70,6 +73,38 @@ _TEMP_KEYWORDS = (
     "预处理失败", "未登录", "登录页", "无可用工作标签", "无法取得目标 profile",
     "选择广告户", "无法取得 chrome", "初始化失败",
 )
+
+
+def is_corrupt_message(msg: Any) -> bool:
+    """消息是否属于「源视频损坏/不完整/无法解码」类文件异常。"""
+    return _has(str(msg or ""), _CORRUPT_KEYWORDS)
+
+
+def classify_upload_result(result: dict) -> dict:
+    """按一次回传结果（含 plan_unavailable/issue_code 标记或消息文本）归类。"""
+    r = result or {}
+    st = str(r.get("status") or "failed")
+    msg = str(r.get("message") or r.get("error") or "")
+    if r.get("plan_unavailable"):
+        code = str(r.get("issue_code") or "C_PLAN_UNAVAILABLE")
+        if code in PLAN_FROZEN_CODES:
+            action = ACTION_FIX_PERMISSION if code == "C_NO_PERMISSION" else ACTION_FIX_PLAN
+            reason = {
+                "C_PLAN_UNAVAILABLE": "计划已暂停/已删除，需在千川启用或恢复计划",
+                "C_PLAN_NOT_FOUND": "搜不到计划结果行（计划可能已删除或无权限），需在千川核对计划",
+                "C_NO_PERMISSION": "当前账号无权限访问该广告户，需确认千川账号权限/登录态",
+            }.get(code, "")
+            return _res(ISSUE_C, code, action, True, reason)
+    return classify_upload_issue(st, msg)
+
+
+def is_plan_unavailable_result(result: dict) -> bool:
+    """单条回传结果是否属于计划不可用（整计划一次判定后其余视频不再重复尝试）。"""
+    r = result or {}
+    if r.get("plan_unavailable"):
+        return True
+    cls = classify_upload_result(r)
+    return str(cls.get("issue_code") or "") in PLAN_FROZEN_CODES
 
 
 def _res(issue_type: str, code: str, action: str, frozen: bool,
