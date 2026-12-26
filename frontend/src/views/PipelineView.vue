@@ -19,7 +19,29 @@ function mainAccountLabel(name) {
   const key = String(name || '')
   if (!key) return ''
   const hit = (accounts.value || []).find((a) => accName(a) === key)
-  return hit?.display_name || hit?.account || key
+  if (!hit) return key
+  // 显示巨量千川内部的主账号：优先主体名称（组织），其次千川登录用户；
+  // 不能用「巨量」分类名或浏览器配置名代替。
+  const orgs = (hit.qianchuan_orgs || []).filter((o) => o && (o.org_name || o.ebpid))
+  const names = orgs.map((o) => String(o.org_name || o.ebpid))
+  if (names.length) return names.length <= 2 ? names.join('、') : `${names.slice(0, 2).join('、')} 等 ${names.length} 个主体`
+  if (hit.qianchuan_org_name) return String(hit.qianchuan_org_name)
+  if (String(hit.qianchuan_user || '').trim()) return String(hit.qianchuan_user).trim()
+  return hit.display_name || hit.account || key
+}
+function mainAccountTitle(name) {
+  const key = String(name || '')
+  if (!key) return ''
+  const hit = (accounts.value || []).find((a) => accName(a) === key)
+  if (!hit) return ''
+  const parts = []
+  if (hit.qianchuan_user) parts.push(`千川用户：${hit.qianchuan_user}`)
+  const orgs = (hit.qianchuan_orgs || []).filter((o) => o && (o.org_name || o.ebpid))
+  if (orgs.length) {
+    parts.push(orgs.map((o) => `${o.org_name || ''}${o.ebpid ? `（${o.ebpid}）` : ''}${o.role ? ` ${o.role}` : ''}`).join('、'))
+  }
+  if (hit.display_name || hit.account) parts.push(`配置项：${hit.display_name || hit.account}`)
+  return parts.join(' · ')
 }
 
 const pools = ref([])
@@ -1469,7 +1491,7 @@ onBeforeUnmount(() => {
         </div>
         <div v-else class="row tight" style="flex-wrap: wrap">
           <span class="pill ok">账号已就绪</span>
-          <span class="small muted">巨量主账号：{{ mainAccounts.map(accName).join('、') || '-' }}</span>
+          <span class="small muted">巨量主账号：{{ mainAccounts.map((a) => mainAccountLabel(accName(a)) || accName(a)).join('、') || '-' }}</span>
           <span class="small muted">罗盘账号：{{ compassAccounts.map(accName).join('、') || '-' }}</span>
         </div>
       </div>
@@ -1639,7 +1661,7 @@ onBeforeUnmount(() => {
                   <span class="shop-role-tag">主账号</span>
                   <span
                     class="shop-main-name"
-                    :title="mainAccountLabel(row.main_account) ? '' : '历史任务创建时未保存主账号，且当前无 roster/视频记录可回填；补跑或回传一次会自动补写'"
+                    :title="mainAccountLabel(row.main_account) ? mainAccountTitle(row.main_account) : '历史任务创建时未保存主账号，且当前无 roster/视频记录可回填；补跑或回传一次会自动补写'"
                   >{{ mainAccountLabel(row.main_account) || '主账号未知' }}</span>
                 </div>
                 <template v-if="row.account">
