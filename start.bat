@@ -631,13 +631,31 @@ def wait_port(host: str, port: int, timeout: int = 40) -> bool:
     return False
 
 
-def wait_backend(timeout: int = 40) -> bool:
+def wait_backend(timeout: int = 90, proc=None) -> bool:
+    """等待后端 /api/health 返回 200；进程提前退出时立即返回 False（不再盲等超时）。"""
     end = time.time() + timeout
     while time.time() < end:
         if service_alive(PROBE_HOST, WEB_PORT):
             return True
+        if proc is not None and proc.poll() is not None:
+            return False
         time.sleep(0.5)
     return False
+
+
+def _tail_text(path: Path, limit: int = 1600) -> str:
+    """读取日志末尾，用于启动失败时直接展示根因。"""
+    try:
+        p = Path(path)
+        if not p.exists():
+            return ""
+        with open(p, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit * 4))
+            return f.read().decode("utf-8", errors="replace")[-limit:].strip()
+    except Exception:
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -1411,8 +1429,19 @@ def start_backend() -> subprocess.Popen:
     cmd = [sys.executable, "-u", "-m", "uvicorn", "app.main:app",
            "--host", WEB_HOST, "--port", str(WEB_PORT), "--log-level", "warning"]
     proc = _launch_child(cmd, ROOT, logs / "backend_auto.log", logs / "backend.pid")
-    if not wait_backend(timeout=40):
-        raise RuntimeError(f"后端启动超时，请查看 {logs / 'backend_auto.log'}")
+    try:
+        start_timeout = max(30, int(os.environ.get("JULIANG_BACKEND_START_TIMEOUT", "90")))
+    except (TypeError, ValueError):
+        start_timeout = 90
+    if not wait_backend(timeout=start_timeout, proc=proc):
+        tail = _tail_text(logs / "backend_auto.log")
+        code = proc.poll()
+        reason = (f"后端进程已提前退出（退出码 {code}）" if code is not None
+                  else f"后端在 {start_timeout}s 内未通过 /api/health 检查")
+        raise RuntimeError(
+            f"后端启动失败：{reason}，请查看 {logs / 'backend_auto.log'}"
+            + (f"\n--- backend_auto.log 末尾 ---\n{tail}" if tail else
+               "\n（backend_auto.log 为空：多为端口被占用/依赖缺失/Python 无法启动）"))
     return proc
 
 
