@@ -733,8 +733,7 @@ def preflight_git() -> tuple[bool, str]:
 
     返回 (can_push, note)。无远端/访问远端失败时返回 False（仅本地校验启动）。
     本地落后且工作区干净 → pull --ff-only；
-    本地落后且存在未提交改动/本地分叉提交 → 先自动提交并备份到
-    auto-backup-时间戳 分支（不丢本地改动），再切到远端最新代码继续执行。
+    本地落后且存在未提交改动/本地分叉提交 → 不备份，直接丢弃本地改动并对齐远端最新代码继续执行。
     """
     is_repo, note = ensure_repo()
     if not is_repo:
@@ -760,20 +759,13 @@ def preflight_git() -> tuple[bool, str]:
         if behind and behind != "0":
             dirty_tracked = git("status", "--porcelain", "--untracked-files=no").stdout.strip()
             if dirty_tracked or (ahead and ahead != "0"):
-                # 自动备份本地改动/本地提交到独立分支，再对齐远端最新代码（不阻塞启动）
-                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                backup_branch = f"auto-backup-{stamp}"
-                if dirty_tracked:
-                    git("add", "-A")
-                    git("commit", "-m", f"chore: auto local backup {stamp}")
-                git("branch", "-f", backup_branch, "HEAD")
-                log(f"[git] 本地有未提交改动/分叉提交，已备份到分支 {backup_branch}，"
-                    f"自动切换到远端最新代码（落后 {behind} 个提交）…")
+                # 不做备份：直接丢弃本地改动/分叉，对齐远端最新代码
+                log(f"[git] 检测到本地改动/分叉，直接对齐远端最新代码（落后 {behind} 个提交）…")
                 rr = git("reset", "--hard", remote_ref, timeout=60)
                 if rr.returncode != 0:
                     err = (rr.stderr or rr.stdout or "").strip()[:800]
                     raise RuntimeError("自动切换到远端最新代码失败：\n" + err)
-                log("[git] 已更新到远端最新代码（原本地改动可在备份分支中找回）")
+                log("[git] 已更新到远端最新代码")
                 ahead = "0"
                 behind = "0"
             else:
