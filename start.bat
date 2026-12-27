@@ -1322,12 +1322,12 @@ def _listening_pids(port: int) -> list:
 
 
 def _cmdline_pids(port: int) -> list:
-    """按命令行查找占用指定端口的本项目后端/前端进程（netstat 无 LISTENING 行时兜底）。"""
+    """按命令行查找占用指定端口的本项目后端/前端进程（netstat 无 LISTENING 行/旧版本卡死时兜底）。"""
     try:
         ps = (
             "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and "
-            "$_.Name -match 'python|node' -and $_.CommandLine -match '--port\\s+"
-            + str(int(port)) + "' } | ForEach-Object { \"{0}`t{1}\" -f $_.ProcessId, $_.CommandLine }"
+            "$_.Name -match 'python|node' } | "
+            "ForEach-Object { \"{0}`t{1}\" -f $_.ProcessId, $_.CommandLine }"
         )
         cp = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                             capture_output=True, text=True, errors="replace", timeout=15)
@@ -1336,6 +1336,8 @@ def _cmdline_pids(port: int) -> list:
         return []
     pids: list = []
     me = str(os.getpid())
+    port_flag = f"--port {int(port)}"
+    port_eq = f"--port={int(port)}"
     for ln in out.splitlines():
         parts = ln.split("\t", 1)
         if len(parts) < 2 or not parts[0].strip().isdigit():
@@ -1343,7 +1345,13 @@ def _cmdline_pids(port: int) -> list:
         pid, cmd = parts[0].strip(), parts[1].lower()
         if pid == me:
             continue
-        ours = ("uvicorn" in cmd and "app.main:app" in cmd) or ("vite" in cmd and "node" in cmd)
+        backend = "uvicorn" in cmd and "app.main:app" in cmd
+        frontend = "vite" in cmd and "node" in cmd
+        if not (backend or frontend):
+            continue
+        hit_port = (port_flag in cmd) or (port_eq in cmd)
+        # 端口匹配必杀；旧版本未显式带 --port 时也按本项目服务命令行特征识别后杀掉重启
+        ours = hit_port or (port == WEB_PORT and backend) or (port == FRONTEND_PORT and frontend)
         if ours and pid not in pids:
             pids.append(pid)
     return pids
@@ -1449,10 +1457,10 @@ def _hold_services(procs) -> None:
 
 def start_backend() -> subprocess.Popen:
     if port_in_use(PROBE_HOST, WEB_PORT):
-        if service_alive(PROBE_HOST, WEB_PORT):
-            _stop_port(WEB_PORT, "后端", ROOT / "logs" / "backend.pid")
-        else:
-            raise RuntimeError(f"端口 {WEB_PORT} 已被其它程序占用（不是本项目后端）")
+        # 旧版本/旧后端不管是否响应健康检查（可能卡死、健康检查 503、旧代码），都先直接杀掉再重启
+        if not _stop_port(WEB_PORT, "后端", ROOT / "logs" / "backend.pid"):
+            raise RuntimeError(
+                f"端口 {WEB_PORT} 已被其它程序占用且无法识别为本项目后端，请手动结束占用进程后重试")
     if port_in_use(PROBE_HOST, WEB_PORT):
         raise RuntimeError(f"旧后端进程未能停止，端口 {WEB_PORT} 仍被占用")
     log(f"\n[后端] 启动 uvicorn：{BACKEND_URL}")
