@@ -297,6 +297,54 @@ class UploadProgressConsistencyTest(unittest.TestCase):
         flows = {f["product_id"]: f for f in self.main._build_product_flows(tid)["products"]}
         self.assertEqual(flows["P2"]["videos"][0]["upload_status"], "uploaded")
 
+    def test_drain_all_plans_all_pending_and_progress_total_consistent(self) -> None:
+        """补跑 drain_all：一次任务处理全部待回传组合，进度分母=全部待回传目标数（不再 20/84 vs 304）。"""
+        tid = "t_drain_all"
+        storage.create_task(tid, "2026-12-24")
+        storage.replace_products(tid, [
+            {"product_id": "P1", "advertiser_id": "A1", "advertiser_name": "子1", "orders": 5},
+            {"product_id": "P2", "advertiser_id": "A2", "advertiser_name": "子2", "orders": 4},
+        ])
+        storage.replace_plans(tid, [
+            {"ad_id": "AD1", "advertiser_id": "A1", "product_id": "P1", "orders": 5},
+            {"ad_id": "AD2", "advertiser_id": "A2", "product_id": "P2", "orders": 4},
+        ])
+        f1 = self._mkv("v1.mp4", "drain")
+        f2 = self._mkv("v2.mp4", "drain")
+        storage.replace_videos(tid, [
+            {"product_id": "P1", "video_id": "v1", "file": f1, "advertiser_id": "A1"},
+            {"product_id": "P2", "video_id": "v2", "file": f2, "advertiser_id": "A2"},
+        ])
+        for pid in ("P1", "P2"):
+            storage.upsert_download(tid, pid, status="done", download_status="complete")
+        storage.upsert_upload_targets([
+            {"task_id": tid, "product_id": "P1", "advertiser_id": "A1",
+             "advertiser_name": "子1", "ad_id": "AD1", "video_id": "v1",
+             "file_path": f1, "status": "pending"},
+            {"task_id": tid, "product_id": "P2", "advertiser_id": "A2",
+             "advertiser_name": "子2", "ad_id": "AD2", "video_id": "v2",
+             "file_path": f2, "status": "pending"},
+        ])
+        calls, saved = self._mock_upload_ok()
+        self.main._JOBS.pop(tid, None)
+        try:
+            # limit=1 但 drain_all=True：必须在同一次后台任务里处理完 2 个组合
+            body = self.main.UploadBody(confirmed=True, dry_run=False, limit=1,
+                                        drain_all=True, account="acc")
+            res = self.main._upload_plan_material(tid, body, "acc", str(_TMP_DIR))
+        finally:
+            self._restore_upload(saved)
+        self.assertEqual(sorted(c[2] for c in calls), ["v1", "v2"])
+        self.assertEqual(res.get("remaining_keys"), 0)
+        self.assertEqual(res.get("batch_keys"), 2)
+        self.assertEqual(res.get("pending_keys_total"), 2)
+        job = self.main._get_job(tid) or {}
+        self.assertIn("/2 条视频", str(job.get("message") or ""))
+        self.assertEqual(self._pending_count(tid), 0)
+        summary = storage.upload_targets_summary(tid)
+        self.assertEqual(int(summary.get("uploaded") or 0), 2)
+        self.assertEqual(int(summary.get("pending") or 0), 0)
+
     def test_duplicate_video_rows_do_not_block_upload(self) -> None:
         """同任务内重复视频行：上传前按视频ID去重，之前下载的唯一视频都能上传完成。"""
         from app.workers_py import upload_plan as up_mod

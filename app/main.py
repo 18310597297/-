@@ -931,6 +931,7 @@ class UploadBody(BaseModel):
     confirmed: bool = False   # 人工确认开关
     dry_run: bool = True      # 默认只规划不提交；真实提交须显式 dry_run=false
     limit: int = 20           # 单批回传的（子账号×商品）组合上限，1..QC_UPLOAD_MAX
+    drain_all: bool = False   # True=本次后台任务持续处理全部待回传组合（补跑/一键回传使用），不按 limit 分批
     account: Optional[str] = None
     aavid: Optional[str] = None  # 目标广告户；None=用报表里的 advertiser_id，缺失时 config.DEFAULT_AAVID 兜底
 
@@ -7574,14 +7575,24 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
             "remaining_keys": 0, "pending_keys_total": 0, "batch_keys": 0,
         }
 
-    keys = pending_keys[: body.limit]
+    drain_all = bool(getattr(body, "drain_all", False))
+    # 补跑/一键回传：一次后台任务持续处理全部待回传组合（limit 仅作为单轮上限保留给显式分批场景），
+    # 避免只处理前 20 个组合 → 进度 20/84 与页面待回传 304 不一致、还需刷新再点一次。
+    keys = list(pending_keys) if drain_all else pending_keys[: body.limit]
     remaining_keys = max(0, len(pending_keys) - len(keys))
     _LOG.info(
         "[手动回传规划] task=%s keys_all=%d pending_keys=%d batch_keys=%d remaining_keys=%d "
-        "missing_file_videos=%d ambiguous=%d dry_run=%s limit=%s",
+        "drain_all=%s missing_file_videos=%d ambiguous=%d dry_run=%s limit=%s",
         task_id, len(keys_all), len(pending_keys), len(keys), remaining_keys,
-        missing_file_videos, len(ambiguous), bool(body.dry_run), body.limit,
+        drain_all, missing_file_videos, len(ambiguous), bool(body.dry_run), body.limit,
     )
+    # 本次任务开始时的待回传目标总数（用于进度分母与页面「待回传视频」同口径）
+    try:
+        _summary_start = storage.upload_targets_summary(task_id)
+        _pending_targets_start = (int(_summary_start.get("pending") or 0)
+                                  + int(_summary_start.get("running") or 0))
+    except Exception:  # noqa: BLE001
+        _pending_targets_start = 0
 
     targets: List[tuple] = []
     for key in keys:
@@ -7600,6 +7611,8 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
     results: List[dict] = list(ambiguous)
     planned: List[dict] = []
     jobs: List[dict] = []
+    # 进度总条数：尽量与页面「待回传视频」目标总条数同口径（兜底不小于本批计划数）
+    progress_total = max(_pending_targets_start if drain_all else 0, len(planned))
     uploaded = 0
     failed = 0
     skipped = 0
@@ -7708,9 +7721,11 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
             jobs.append(item)
 
     try:
-        _mark_uncovered_pending_targets(set(keys), planned)
+        _uncovered_marked = int(_mark_uncovered_pending_targets(set(keys), planned) or 0)
     except Exception as e:  # noqa: BLE001
+        _uncovered_marked = 0
         _LOG.warning("补跑回传未覆盖目标校准失败 task=%s: %s", task_id, str(e)[:200])
+    progress_total = max(progress_total, len(planned) + _uncovered_marked, len(results))
 
     used_account = account
     session = None
@@ -7772,7 +7787,7 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
 
     def _record(j: dict, r: dict) -> None:
         """单个视频结果落账：计数器 + 素材记账 + 任务进度（全程持锁）。"""
-        nonlocal uploaded, failed, skipped, rejected
+        nonlocal uploaded, failed, skipped, rejected, progress_total
         fp = j["video_file"]
         r["product_id"] = j["product_id"]
         r["advertiser_id"] = j["advertiser_id"]
@@ -7825,8 +7840,9 @@ def _upload_plan_material(task_id: str, body: "UploadBody", account: str, video_
                 str(r.get("video_id") or j.get("video_id")),
                 os.path.basename(fp), r_status, material_id, r_msg[:500],
             )
-            up_total = max(len(planned), len(results))
-            up_msg = (f"千川回传中：已处理 {len(results)}/{up_total} 条视频，"
+            processed_n = len(results) + _uncovered_marked
+            up_total = max(progress_total, processed_n)
+            up_msg = (f"千川回传中：已处理 {processed_n}/{up_total} 条视频，"
                       f"成功 {uploaded}，跳过 {skipped}（计划不可用/授权失效），"
                       f"规格不符 {rejected}，失败 {failed}")
             if r.get("product_id"):

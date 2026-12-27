@@ -529,7 +529,7 @@ async function startDownloadShardsInternal() {
   return r
 }
 
-async function doUpload(real) {
+async function doUpload(real, drainAll = false) {
   const lim = Math.min(Math.max(1, Number(upload.limit) || uploadMax.value), uploadMax.value)
   const r = await jpost(`/api/tasks/${current.value}/upload`, {
     account: form.account || null,
@@ -537,6 +537,7 @@ async function doUpload(real) {
     dry_run: !real,
     confirmed: real,
     limit: lim,
+    drain_all: !!drainAll,
   })
   if (r && r.accepted) {
     uploadResult.value = null
@@ -626,7 +627,7 @@ async function uploadFlow(real) {
     if (auto.cancel) throw new Error('已取消自动流程（后台任务不会被中断）')
     round += 1
     addLog(real ? `回传任务已提交（第 ${round} 批，真实写入计划素材）` : '回传演练已提交（dry-run，不写入）')
-    await doUpload(real)
+    await doUpload(real, !!upload.auto_batch)
     const j = await waitJob('千川回传')
     const u = j.upload || {}
     const rem = Number(u.remaining_keys) || 0

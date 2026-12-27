@@ -1422,6 +1422,7 @@ async function drainUploadQueue() {
       dry_run: false,
       confirmed: true,
       limit: uploadMax.value,
+      drain_all: true,
     })
     if (!u || (!u.accepted && !u.plan && !u.results)) throw new Error('回传提交失败，请稍后重试')
     const j = await waitJob('千川回传')
