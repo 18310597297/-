@@ -1321,6 +1321,34 @@ def _listening_pids(port: int) -> list:
     return pids
 
 
+def _cmdline_pids(port: int) -> list:
+    """按命令行查找占用指定端口的本项目后端/前端进程（netstat 无 LISTENING 行时兜底）。"""
+    try:
+        ps = (
+            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and "
+            "$_.Name -match 'python|node' -and $_.CommandLine -match '--port\\s+"
+            + str(int(port)) + "' } | ForEach-Object { \"{0}`t{1}\" -f $_.ProcessId, $_.CommandLine }"
+        )
+        cp = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                            capture_output=True, text=True, errors="replace", timeout=15)
+        out = cp.stdout or ""
+    except Exception:
+        return []
+    pids: list = []
+    me = str(os.getpid())
+    for ln in out.splitlines():
+        parts = ln.split("\t", 1)
+        if len(parts) < 2 or not parts[0].strip().isdigit():
+            continue
+        pid, cmd = parts[0].strip(), parts[1].lower()
+        if pid == me:
+            continue
+        ours = ("uvicorn" in cmd and "app.main:app" in cmd) or ("vite" in cmd and "node" in cmd)
+        if ours and pid not in pids:
+            pids.append(pid)
+    return pids
+
+
 def _stop_port(port: int, label: str, pid_file: Path = None) -> bool:
     """停止旧服务进程，确保新拉取/新构建的代码真正生效。
 
@@ -1328,6 +1356,10 @@ def _stop_port(port: int, label: str, pid_file: Path = None) -> bool:
     再读取 logs/*.pid（启动时写入）作为兜底，避免旧后端停不掉导致无法重启。
     """
     pids = list(_listening_pids(port))
+    # netstat 看不到监听行（权限/沙箱/跨会话启动）时，按命令行匹配本项目的 uvicorn/vite 进程
+    for extra in _cmdline_pids(port):
+        if extra not in pids:
+            pids.append(extra)
     if pid_file and pid_file.exists():
         try:
             saved = int(pid_file.read_text(encoding="utf-8").strip())
@@ -1561,7 +1593,7 @@ def main() -> int:
         return 0
     except Exception as e:  # noqa: BLE001
         log("\n[中止] " + str(e))
-        log("校验未通过，已阻止推送和启动。")
+        log("启动已中止，请根据上方原因处理后重试。")
         return 1
 
 
