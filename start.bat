@@ -631,12 +631,57 @@ def wait_port(host: str, port: int, timeout: int = 40) -> bool:
     return False
 
 
-def wait_backend(timeout: int = 90, proc=None) -> bool:
-    """等待后端 /api/health 返回 200；进程提前退出时立即返回 False（不再盲等超时）。"""
+def http_probe(url: str, timeout: float = 2.0) -> tuple:
+    """原生 socket 请求并返回 (状态码, 响应体摘要, 错误信息)；用于健康检查诊断。"""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname or PROBE_HOST
+        port = u.port or 80
+        path = u.path or "/"
+        s = socket.create_connection((host, port), timeout=timeout)
+        try:
+            s.settimeout(timeout)
+            s.sendall(
+                f"GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            chunks = []
+            total = 0
+            while total < 8192:
+                chunk = s.recv(2048)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw = b"".join(chunks)
+        finally:
+            s.close()
+        text = raw.decode("utf-8", errors="replace")
+        head, _, body = text.partition("\r\n\r\n")
+        first = (head.splitlines() or [""])[0]
+        parts = first.split()
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+        return code, body.strip()[:300], ""
+    except Exception as e:  # noqa: BLE001
+        return None, "", str(e)[:140]
+
+
+def wait_backend(timeout: int = 90, proc=None, state: dict = None) -> bool:
+    """等待后端 /api/health 有 HTTP 响应；进程提前退出时立即返回 False。
+
+    200 = 健康；503 = 已启动但健康检查降级（如磁盘低于 200MB），返回 True 并记录状态，
+    由调用方输出提示后继续启动，避免卡死等满超时；其它状态码立即失败并带出响应体。
+    """
     end = time.time() + timeout
     while time.time() < end:
-        if service_alive(PROBE_HOST, WEB_PORT):
+        code, body, err = http_probe(f"http://{PROBE_HOST}:{WEB_PORT}/api/health")
+        if state is not None:
+            state.clear()
+            state.update({"status": code, "body": body, "error": err})
+        if code == 200:
             return True
+        if code == 503:
+            return True
+        if code is not None:
+            return False
         if proc is not None and proc.poll() is not None:
             return False
         time.sleep(0.5)
@@ -1465,15 +1510,30 @@ def start_backend() -> subprocess.Popen:
         start_timeout = max(30, int(os.environ.get("JULIANG_BACKEND_START_TIMEOUT", "90")))
     except (TypeError, ValueError):
         start_timeout = 90
-    if not wait_backend(timeout=start_timeout, proc=proc):
+    health: dict = {}
+    if not wait_backend(timeout=start_timeout, proc=proc, state=health):
         tail = _tail_text(logs / "backend_auto.log")
         code = proc.poll()
-        reason = (f"后端进程已提前退出（退出码 {code}）" if code is not None
-                  else f"后端在 {start_timeout}s 内未通过 /api/health 检查")
+        if health.get("status") is not None:
+            reason = (f"健康检查 /api/health 返回 HTTP {health['status']}："
+                      f"{health.get('body') or '(无响应体)'}")
+        elif health.get("error"):
+            reason = f"健康检查 /api/health 连接失败：{health['error']}"
+        else:
+            reason = (f"后端进程已提前退出（退出码 {code}）" if code is not None
+                      else f"后端在 {start_timeout}s 内未通过 /api/health 检查")
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         raise RuntimeError(
             f"后端启动失败：{reason}，请查看 {logs / 'backend_auto.log'}"
             + (f"\n--- backend_auto.log 末尾 ---\n{tail}" if tail else
                "\n（backend_auto.log 为空：多为端口被占用/依赖缺失/Python 无法启动）"))
+    if health.get("status") == 503:
+        log(f"[提示] 后端健康检查返回 503（{health.get('body') or '无响应体'}），"
+            "服务已启动但处于降级状态，将继续启动前端。")
     return proc
 
 
