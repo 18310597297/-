@@ -49,5 +49,30 @@ class ShardPartialPendingTest(unittest.TestCase):
         self.assertNotIn("p2", pending)
 
 
+class ShardRoundTargetsTest(unittest.TestCase):
+    def test_cumulative_below_target_stays_pending_even_if_done_without_partial_flag(self) -> None:
+        """真实场景：商品目标3条，已下2条（其中一条候选损坏失败），累计不足仍要继续换用户补。"""
+        from app import main as main_mod
+
+        round_targets = [
+            {"advertiser_id": "adv1", "product_id": "p1"},
+            {"advertiser_id": "adv1", "product_id": "p2"},
+            {"advertiser_id": "adv1", "product_id": "p3"},
+        ]
+        detail = {
+            "results": [
+                {"advertiser_id": "adv1", "product_id": "p1", "status": "done"},
+                {"advertiser_id": "adv1", "product_id": "p2", "status": "done"},
+                {"advertiser_id": "adv1", "product_id": "p3", "status": "no_data"},
+            ],
+            "pending_targets": [],
+        }
+        out = main_mod._pending_targets_after_shards_round(
+            round_targets, detail, {("adv1", "p1"): 2, ("adv1", "p2"): 3}, {},
+            per_product=3, no_data_ids={"p3"},
+        )
+        self.assertEqual([t["product_id"] for t in out], ["p1"])
+
+
 if __name__ == "__main__":
     unittest.main()

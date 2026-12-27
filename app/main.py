@@ -5377,6 +5377,30 @@ def _auto_upload_concurrency() -> int:
     return max(1, min(v, hi))
 
 
+def _pending_targets_after_shards_round(
+    round_targets, detail, counts_pair, counts_pid, per_product, no_data_ids,
+) -> List[dict]:
+    """并行分片一轮结束后计算还要换其它罗盘用户续下的目标。
+
+    per_product > 0 时以**累计已下载数 < 每商品目标数**为准（与串行自动切换口径一致）：
+    即使本轮结果状态是 done（已下了一部分但候选耗尽/个别视频损坏失败），只要累计没
+    达标就继续换用户补剩余数量；罗盘搜不到(no_data)的商品直接跳过不重试。
+    per_product = 0（不限目标数）时沿用分片返回的 pending_targets。
+    """
+    if int(per_product or 0) <= 0:
+        return [dict(t) for t in (detail.get("pending_targets") or [])]
+    from .browser.compass_accounts import pending_after_round
+    from .workers_py.download_videos import target_key
+
+    counts: Dict[str, int] = {
+        target_key(a, p): n for (a, p), n in (counts_pair or {}).items()
+    }
+    counts.update(counts_pid or {})
+    nd = {str(x) for x in (no_data_ids or set()) if str(x)}
+    out = pending_after_round(list(round_targets or []), counts, per_product)
+    return [dict(t) for t in out if str(t.get("product_id") or "") not in nd]
+
+
 def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                           begin_date: Optional[str] = None, end_date: Optional[str] = None,
                           per_product: Optional[int] = None,
@@ -6477,6 +6501,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
         active_channels = list(active_channels)
         round_details: List[dict] = []
         final_pending: List[dict] = []
+        shard_no_data_ids: Set[str] = set()
         round_no = 0
         max_rounds = max(3, len(prof_names) + 2)
         while not no_channel_error:
@@ -6524,7 +6549,18 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 task_id, pids, _per, src, begin_date, end_date, quota_limited=_ql,
             )
 
-            pending_round = detail.get("pending_targets") or []
+            for _r in detail.get("results") or []:
+                if str(_r.get("status") or "") == "no_data":
+                    _pnd = str(_r.get("product_id") or "")
+                    if _pnd:
+                        shard_no_data_ids.add(_pnd)
+            try:
+                _after_pair = storage.count_videos_by_product_adv(task_id)
+                _after_pid = storage.count_videos_by_product(task_id)
+            except Exception:  # noqa: BLE001
+                _after_pair, _after_pid = {}, {}
+            pending_round = _pending_targets_after_shards_round(
+                round_targets, detail, _after_pair, _after_pid, _per, shard_no_data_ids)
             final_pending = pending_round
             # 判断哪些通道还能继续承接其它账号未完成的目标
             rec_by_tid = {str(c.get("tab_id") or ""): c for c in (detail.get("channels") or [])}
