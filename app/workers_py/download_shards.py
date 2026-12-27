@@ -12,7 +12,8 @@
 - **用户之间并行**：通道并行执行，并发上限 = min(通道数, config.DOWNLOAD_CONCURRENCY)；
 - **分片**：目标按用户轮转分配（round-robin），每个目标只由一个用户的标签处理；
 - **额度约束**：每通道视频上限 = min(全局上限, 该用户实测剩余额度)，额度见底即停
-  该通道；未完成目标进入待处理（pending_targets），不影响其它通道继续跑完；
+  该通道；未完成目标（含已下一部分但未达目标数的 partial 商品）进入待处理
+  （pending_targets），不影响其它通道继续跑完，并由下一轮切换其它用户续下剩余数量；
 - **结果兼容**：返回结构与 `download_videos` 单通道版一致（results/videos/quota/
   concurrency 等字段不变），额外给 `channels[]`（每店铺统计）与 `pending_targets[]`。
 """
@@ -285,14 +286,20 @@ def run_shop_shards(
         order.setdefault(_pair_key(t), i)
     results.sort(key=lambda r: order.get(_pair_key(r), len(order)))
 
-    # ---- 待处理目标：通道未执行/异常，或本轮被额度跳过的目标 ----
+    # ---- 待处理目标：通道未执行/异常，或本轮未达成的目标 ----
+    # 必须同时包含 partial（商品已下载一部分、因额度耗尽/榜单耗尽中途停下）与
+    # skipped/failed/pending：否则“一个商品先下几个，剩余切换其它罗盘用户续下”
+    # 在并行分片路径会丢失剩余目标，下一轮不会用其它用户补下。
     pending_keys = set()
     for rec in records:
         if rec.get("skipped_reason") or rec.get("error"):
             for t in rec.get("_shard") or []:
                 pending_keys.add(_pair_key(t))
         for r in (rec.get("_detail") or {}).get("results") or []:
-            if r.get("status") == "skipped":
+            st = str(r.get("status") or "")
+            partial = (bool(r.get("partial"))
+                       or str(r.get("download_status") or "") in ("partial", "quota_limited"))
+            if st in ("skipped", "failed", "pending") or partial:
                 pending_keys.add(_pair_key(r))
     pending_targets = [dict(t) for t in (targets or []) if _pair_key(t) in pending_keys]
     unprocessed_pids: List[str] = []
