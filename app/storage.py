@@ -2041,23 +2041,34 @@ def is_source_video_frozen(task_id: str, product_id: str, video_id: str) -> bool
         return row is not None
 
 
-def claim_upload_targets(task_id: str, limit: int = 200, *, max_attempts: int = 3) -> list[dict]:
+def claim_upload_targets(task_id: str, limit: int = 200, *, max_attempts: int = 3,
+                         include_failed: bool = True) -> list[dict]:
     """原子领取待回传目标：状态置 running、attempts+1，返回领取到的行。
 
-    只领取 pending，或 failed 且 attempts < max_attempts 的未冻结行（rejected_spec/no_plan/冻结项不领取）。
+    默认领取 pending，或 failed 且 attempts < max_attempts 的未冻结行
+    （rejected_spec/no_plan/冻结项不领取）；include_failed=False 时只领取 pending
+    （动态并发补位时使用，避免刚失败的记录被同一轮无限立即重领）。
     单事务内 BEGIN IMMEDIATE 先锁写再读改，避免多线程/多进程重复领取。
     """
     lim = max(1, int(limit))
     now = _now()
     with conn() as c:
         c.execute("BEGIN IMMEDIATE")
-        rows = c.execute(
-            "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)=0 "
-            "AND COALESCE(ignored_at,0)=0 "
-            "AND (status='pending' OR (status='failed' AND attempts<?)) "
-            "ORDER BY id LIMIT ?",
-            (str(task_id), int(max_attempts), lim),
-        ).fetchall()
+        if include_failed:
+            rows = c.execute(
+                "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)=0 "
+                "AND COALESCE(ignored_at,0)=0 "
+                "AND (status='pending' OR (status='failed' AND attempts<?)) "
+                "ORDER BY id LIMIT ?",
+                (str(task_id), int(max_attempts), lim),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT * FROM upload_targets WHERE task_id=? AND COALESCE(frozen_at,0)=0 "
+                "AND COALESCE(ignored_at,0)=0 AND status='pending' "
+                "ORDER BY id LIMIT ?",
+                (str(task_id), lim),
+            ).fetchall()
         out: list[dict] = []
         for r in rows:
             c.execute(

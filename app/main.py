@@ -5882,11 +5882,12 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 if do_create:
                     tab_obj = None
                     try:
-                        for _try in (1, 2):
+                        # 新建标签偶发失败时多轮重试：不能因一次瞬时失败把该槽整批目标判失败
+                        for _try in (1, 2, 3, 4):
                             tab_obj = _create_upload_tab()
                             if tab_obj is not None:
                                 break
-                            time.sleep(0.4)
+                            time.sleep(0.6)
                     except Exception:  # noqa: BLE001
                         tab_obj = None
                     with upload_pool_cond:
@@ -6168,7 +6169,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 _release_upload_tab(tab_obj)
 
         def _upload_scheduler_loop() -> None:
-            """单一回传调度循环：有新目标即领取并按子账号并发（各用独立标签）上传。"""
+            """单一持续回传调度循环：固定并发槽全程动态领取/补领任务，完成即接下一个。"""
             from .upload_queue import UploadQueueService
             svc = UploadQueueService(
                 task_id, _batch_upload, max_workers=_auto_upload_concurrency(), max_attempts=3)
@@ -6185,9 +6186,10 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                     continue
                 last_gen = cur_gen
                 try:
-                    # 设置页修改并发后下一轮立即生效（不重启任务）
+                    # 持续调度直到下载/目标生成结束（upload_drain）且队列清空；
+                    # worker 空闲即补领新目标，一个完成立即接下一个，不等整批结束。
                     svc.max_workers = _auto_upload_concurrency()
-                    ust = svc.run_pending()
+                    ust = svc.run_pending(follow=True, drain_event=upload_drain)
                     _LOG.info(
                         "持久化回传队列 task=%s claimed=%d uploaded=%d skipped=%d "
                         "rejected=%d failed=%d 并发=%d 标签数=%d",
@@ -6199,9 +6201,7 @@ def _run_download_by_shop(task_id: str, account: Optional[str] = None,
                 except Exception as e:  # noqa: BLE001
                     _LOG.exception("自动回传调度异常 task=%s: %s", task_id, str(e)[:300])
                 if upload_drain.is_set():
-                    with upload_gen_lock:
-                        if upload_gen == last_gen:
-                            return
+                    return
 
         def _upload_worker():
             """商品准备线程：只把商品视频转为待回传目标，实际上传交给并发调度线程。"""

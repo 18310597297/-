@@ -8,11 +8,17 @@
 """
 from __future__ import annotations
 
+import logging
 import os
+import queue
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable
 
 from . import storage
+
+_LOG = logging.getLogger("juliang")
 
 # ---- 目标状态常量 ----
 STATUS_PENDING = "pending"
@@ -260,8 +266,53 @@ class UploadQueueService:
         return total
 
     # ---- 对外入口 ----
-    def run_pending(self) -> dict:
-        """执行一轮待回传目标，返回本轮统计 dict。
+    def _rows_to_tasks(self, rows: list[dict]) -> list[tuple[str, str, list[dict]]]:
+        """把目标行按「子账号 × 计划」分组；不足并发槽时拆分多视频计划填满槽位。"""
+        groups: dict[str, dict[str, list[dict]]] = {}
+        for r in rows:
+            adv = str(r.get("advertiser_id") or "")
+            ad = str(r.get("ad_id") or "")
+            groups.setdefault(adv, {}).setdefault(ad, []).append(r)
+        # 任务粒度=「子账号 × 计划」：不同计划/子账号可并发，不再同一子账号串行
+        tasks: list[tuple[str, str, list[dict]]] = []
+        for adv, ad_groups in groups.items():
+            for ad_id, ad_rows in ad_groups.items():
+                tasks.append((adv, ad_id, list(ad_rows)))
+        # 任务数少于并发槽时拆分多视频计划（直到单视频），保证所有并发槽都用上
+        if tasks and self.max_workers > 1:
+            while len(tasks) < self.max_workers:
+                idx = max(range(len(tasks)), key=lambda i: len(tasks[i][2]))
+                adv_i, ad_i, rr_i = tasks[idx]
+                if len(rr_i) <= 1:
+                    break
+                mid = len(rr_i) // 2
+                tasks[idx:idx + 1] = [
+                    (adv_i, ad_i, rr_i[:mid]), (adv_i, ad_i, rr_i[mid:]),
+                ]
+        return tasks
+
+    def _run_task_group(self, adv: str, ad_id: str, rr_i: list[dict]) -> dict:
+        """执行一个任务组；异常兜底保证整组标记 failed 且不向上抛。"""
+        try:
+            return self._run_ad_id(adv, ad_id, rr_i)
+        except Exception as e:  # noqa: BLE001 - 兜底：整任务记 failed
+            msg = f"回传处理异常: {e}"[:300]
+            for r in rr_i:
+                self._mark(r["id"], STATUS_FAILED, error=msg)
+            return {"uploaded": 0, "skipped": 0,
+                    "rejected_spec": 0, "failed": len(rr_i)}
+
+    def run_pending(self, *, follow: bool = False,
+                    drain_event: "threading.Event | None" = None,
+                    idle_poll: float = 0.15) -> dict:
+        """执行待回传目标，返回统计 dict。
+
+        follow=False：执行一轮当前可回传目标后返回（保留原有静态批量行为）。
+        follow=True：持续动态调度模式（下载/自动回传全程使用）：
+        - 固定 max_workers 个 worker 共享一个任务池，谁完成谁立即领取下一个；
+        - 任务池为空时立即从数据库补领新产生的 pending 目标，不让并发槽空等下一批；
+        - 直到 drain_event 置位（上游不再产生新目标）且队列与 pending 均已清空才返回；
+        - 补领只取 pending，不再把刚 failed 的目标在同一轮里无限立即重领。
 
         返回键：task_id, reset(重置 running 数), claimed(领取数),
         uploaded, skipped, rejected_spec, failed, summary(执行后 upload_targets_summary)。
@@ -280,50 +331,19 @@ class UploadQueueService:
             "rejected_spec": 0,
             "failed": 0,
         }
-        if rows:
-            groups: dict[str, dict[str, list[dict]]] = {}
-            for r in rows:
-                adv = str(r.get("advertiser_id") or "")
-                ad = str(r.get("ad_id") or "")
-                groups.setdefault(adv, {}).setdefault(ad, []).append(r)
-            # 任务粒度=「子账号 × 计划」：不同计划/子账号可并发，不再同一子账号串行
-            tasks: list[tuple[str, str, list[dict]]] = []
-            for adv, ad_groups in groups.items():
-                for ad_id, ad_rows in ad_groups.items():
-                    tasks.append((adv, ad_id, list(ad_rows)))
-            # 任务数少于并发槽时拆分多视频计划（直到单视频），保证所有并发槽都用上
-            if self.max_workers > 1:
-                while len(tasks) < self.max_workers:
-                    idx = max(range(len(tasks)), key=lambda i: len(tasks[i][2]))
-                    adv_i, ad_i, rr_i = tasks[idx]
-                    if len(rr_i) <= 1:
-                        break
-                    mid = len(rr_i) // 2
-                    tasks[idx:idx + 1] = [
-                        (adv_i, ad_i, rr_i[:mid]), (adv_i, ad_i, rr_i[mid:]),
-                    ]
-
-            def _run_task(adv: str, ad_id: str, rr_i: list[dict]) -> dict:
-                try:
-                    return self._run_ad_id(adv, ad_id, rr_i)
-                except Exception as e:  # noqa: BLE001 - 兜底：整任务记 failed
-                    msg = f"回传处理异常: {e}"[:300]
-                    for r in rr_i:
-                        self._mark(r["id"], STATUS_FAILED, error=msg)
-                    return {"uploaded": 0, "skipped": 0,
-                            "rejected_spec": 0, "failed": len(rr_i)}
-
+        if not follow:
+            tasks = self._rows_to_tasks(rows)
             results: list[dict] = []
             if not tasks:
                 pass
             elif len(tasks) == 1 or self.max_workers <= 1:
                 for adv, ad_id, rr_i in tasks:
-                    results.append(_run_task(adv, ad_id, rr_i))
+                    results.append(self._run_task_group(adv, ad_id, rr_i))
             else:
                 workers = max(1, min(self.max_workers, len(tasks)))
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     futures = [
-                        pool.submit(_run_task, adv, ad_id, rr_i)
+                        pool.submit(self._run_task_group, adv, ad_id, rr_i)
                         for adv, ad_id, rr_i in tasks
                     ]
                     for f in futures:
@@ -334,5 +354,69 @@ class UploadQueueService:
             for cnt in results:
                 for k in ("uploaded", "skipped", "rejected_spec", "failed"):
                     stats[k] += int(cnt.get(k) or 0)
+            stats["summary"] = storage.upload_targets_summary(self.task_id)
+            return stats
+
+        # 动态持续调度：固定并发槽的 worker 持续领取 / 补领任务，不按批次等待。
+        workers_n = max(1, int(self.max_workers or 1))
+        task_q: "queue.Queue[Any]" = queue.Queue()
+        for _t in self._rows_to_tasks(rows):
+            task_q.put(_t)
+        claim_lock = threading.Lock()
+        stats_lock = threading.Lock()
+        stop_check = drain_event.is_set if drain_event is not None else (lambda: False)
+
+        def _claim_pending_locked() -> int:
+            """在 claim_lock 内补领新 pending 目标并入队，返回补领行数。"""
+            new_rows = storage.claim_upload_targets(
+                self.task_id, limit=1000000, max_attempts=self.max_attempts,
+                include_failed=False,
+            )
+            if not new_rows:
+                return 0
+            with stats_lock:
+                stats["claimed"] += len(new_rows)
+            for t in self._rows_to_tasks(new_rows):
+                task_q.put(t)
+            return len(new_rows)
+
+        def _worker() -> None:
+            while True:
+                try:
+                    adv, ad_id, rr_i = task_q.get_nowait()
+                except queue.Empty:
+                    # 队列空了立刻看数据库有没有新目标（下载线程随时在增量生成）；
+                    # 补领异常不能让并发槽静默退出，否则并发度会无故下降。
+                    try:
+                        with claim_lock:
+                            if _claim_pending_locked():
+                                continue
+                        if stop_check():
+                            # 上游已结束：再最终确认一次 pending，避免与最后一个目标的写入竞态
+                            with claim_lock:
+                                if _claim_pending_locked():
+                                    continue
+                            return
+                    except Exception as e:  # noqa: BLE001
+                        _LOG.exception(
+                            "动态回传补领异常 task=%s: %s", self.task_id, str(e)[:200])
+                        if stop_check():
+                            return
+                    time.sleep(max(0.02, float(idle_poll)))
+                    continue
+                cnt = self._run_task_group(adv, ad_id, rr_i)
+                with stats_lock:
+                    for k in ("uploaded", "skipped", "rejected_spec", "failed"):
+                        stats[k] += int(cnt.get(k) or 0)
+
+        threads = [
+            threading.Thread(
+                target=_worker, name=f"upload-slot-{self.task_id[:8]}-{i}", daemon=True)
+            for i in range(workers_n)
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
         stats["summary"] = storage.upload_targets_summary(self.task_id)
         return stats

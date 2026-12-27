@@ -607,6 +607,56 @@ class UploadQueueServiceTest(UploadTargetsTestBase):
         rows = storage.list_upload_targets("t1")
         self.assertTrue(all(r["status"] == "uploaded" for r in rows))
 
+    def test_follow_mode_refills_and_starts_next_immediately(self) -> None:
+        """动态持续调度：一个槽完成立即接新产生的目标，不等另一槽/不按批等待。"""
+        self._targets([
+            ("A1", "ad1", "v1"),
+            ("A2", "ad2", "v2"),
+        ])
+        started = {"v1": threading.Event(), "v2": threading.Event(), "v3": threading.Event()}
+        release = {"v1": threading.Event(), "v2": threading.Event()}
+        finished = {"v3_before_v2_done": False}
+
+        def fake_batch(advertiser_id, ad_id, items):
+            vid = items[0]["video_id"]
+            started.setdefault(vid, threading.Event()).set()
+            if vid in release:
+                release[vid].wait(4)
+            return [{"video_id": it["video_id"], "status": "uploaded",
+                     "material_id": f"m-{it['video_id']}"} for it in items]
+
+        drain = threading.Event()
+        svc = UploadQueueService("t1", fake_batch, max_workers=2, max_attempts=3)
+        out = {}
+
+        def run() -> None:
+            out.update(svc.run_pending(follow=True, drain_event=drain, idle_poll=0.05))
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        self.assertTrue(started["v1"].wait(2), "v1 未被并发槽启动")
+        self.assertTrue(started["v2"].wait(2), "v2 未被并发槽启动")
+        # 模拟下载过程中新商品目标到达（此时 v1/v2 都还在上传中）
+        storage.upsert_upload_targets([{
+            "task_id": "t1", "product_id": "P1", "advertiser_id": "A3",
+            "advertiser_name": "户-A3", "ad_id": "ad3", "video_id": "v3",
+            "file_path": "/tmp/v3.mp4", "status": "pending",
+        }])
+        release["v1"].set()
+        self.assertTrue(started["v3"].wait(2), "v1 完成后空闲槽没有立即领取新目标 v3")
+        finished["v3_before_v2_done"] = not release["v2"].is_set()
+        release["v2"].set()
+        drain.set()
+        th.join(timeout=5)
+        self.assertFalse(th.is_alive(), "drain 后动态调度未退出")
+        self.assertTrue(finished["v3_before_v2_done"],
+                        "v3 应与其他在途任务并发启动，而不是等 v2 完成后才按批启动")
+        self.assertEqual(out.get("claimed"), 3)
+        self.assertEqual(out.get("uploaded"), 3)
+        rows = {r["video_id"]: r for r in storage.list_upload_targets("t1")}
+        self.assertTrue(all(r["status"] == "uploaded" for r in rows.values()))
+        self.assertEqual(set(rows), {"v1", "v2", "v3"})
+
     def test_failed_retry_and_max_attempts(self) -> None:
         self._targets([("A1", "ad1", "v1")])
         calls = {"n": 0}
