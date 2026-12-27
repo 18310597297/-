@@ -189,7 +189,8 @@ def _probe_loop(targets: List[str], interval: int) -> None:
     global _probe_thread
     try:
         from app.browser import session_factory
-        from app.browser.compass_accounts import read_preview_remaining
+        from app.browser.compass_identity import resolve_compass_identity, save_identity
+        from app.browser.shop_channels import _probe_remaining_by_cached_ref
     except Exception as e:  # noqa: BLE001
         with _probe_lock:
             _probe_state.update({"running": False, "last_error": str(e)[:200],
@@ -197,10 +198,6 @@ def _probe_loop(targets: List[str], interval: int) -> None:
             _probe_thread = None
         return
 
-    try:
-        identities = compass_identity.load_map() or {}
-    except Exception:
-        identities = {}
     # 探测前 Chrome 是否已运行：仅关闭本次探测拉起的 Chrome，不误关用户已开的窗口
     try:
         was_running = bool(session_factory.port_alive())
@@ -212,12 +209,17 @@ def _probe_loop(targets: List[str], interval: int) -> None:
             time.sleep(interval)
         try:
             session = session_factory.get_session(name)
-            remaining = read_preview_remaining(session)
-            if remaining is not None:
-                qk = _identity_key(identities.get(name) or {}, name) or name
+            # 每个用户都用自己当前登录态重新识别店铺（force=True，避免复用别的 profile 身份）
+            ident = resolve_compass_identity(session, force=True)
+            save_identity(name, ident)
+            if not ident.get("ok"):
+                continue
+            rem_p, src_p = _probe_remaining_by_cached_ref(
+                session, getattr(session, "tab", None), ident.get("shop_id"))
+            if rem_p is not None:
                 storage.record_quota(
-                    qk, int(remaining), kind="preview",
-                    note="source=page trigger=startup profile=" + name)
+                    "profile:" + str(name), int(rem_p), kind="preview",
+                    note=f"source=api probe={src_p or 'api'} trigger=startup profile={name}")
         except Exception as e:  # noqa: BLE001
             with _probe_lock:
                 _probe_state["last_error"] = name + ": " + str(e)[:160]

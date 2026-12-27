@@ -2193,7 +2193,23 @@ def record_quota(login_name: str, remaining: int, kind: str = "preview", note: s
         )
 
 
+def record_quota_unknown(login_name: str, kind: str = "preview", note: str = "") -> None:
+    """记录一次「已实测但接口未返回实际额度」（remaining=-1 哨兵）。
+
+    用于覆盖旧错误/过期台账（例如竞品查看额度被误记成 10），避免前端继续把历史残留
+    数字展示为当前额度；展示层会把 -1 归一为 None（不展示数字）。
+    """
+    if not login_name:
+        return
+    with conn() as c:
+        c.execute(
+            "INSERT INTO quota_ledger(login_name,kind,remaining,observed_at,note) VALUES(?,?,?,?,?)",
+            (login_name, kind, -1, _now(), note),
+        )
+
+
 _QUOTA_VALID_SQL = f"remaining>=0 AND remaining<{_QUOTA_SENTINEL_MIN}"
+_QUOTA_LATEST_SQL = f"remaining>=-1 AND remaining<{_QUOTA_SENTINEL_MIN}"
 
 
 def latest_quota(login_name: str, kind: str = "preview") -> int | None:
@@ -2242,14 +2258,16 @@ def latest_quota_many(keys: Iterable[str], kind: str = "preview") -> dict[str, d
         placeholders = ",".join("?" for _ in wanted)
         rows = c.execute(
             f"SELECT login_name, remaining, observed_at, note FROM quota_ledger "
-            f"WHERE kind=? AND {_QUOTA_VALID_SQL} AND login_name IN ({placeholders}) "
+            f"WHERE kind=? AND {_QUOTA_LATEST_SQL} AND login_name IN ({placeholders}) "
             f"ORDER BY observed_at ASC, id ASC",
             (kind, *wanted),
         ).fetchall()
-    # 按时间升序遍历，后写覆盖前写 → 最终保留每个键最新一条。
+    # 按时间升序遍历，后写覆盖前写 → 最终保留每个键最新一条（含 -1 未知状态，
+    # 这样一次“接口未返回实际值”的实测能覆盖掉旧错误数字，不会展示残留的假额度）。
     for r in rows:
+        rem = r["remaining"]
         out[str(r["login_name"])] = {
-            "remaining": r["remaining"],
+            "remaining": (None if int(rem) < 0 else rem),
             "observed_at": r["observed_at"],
             "note": r["note"] or "",
         }

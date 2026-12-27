@@ -397,6 +397,166 @@ def video_fingerprint(v: dict) -> str:
     return "fp1:" + hashlib.sha1(base.encode("utf-8")).hexdigest()
 
 
+def _videos_from_payload(j) -> list[dict]:
+    """从 video_bring_good 响应体里提取视频（每条带 video_ref）。"""
+    data = (j or {}).get("data") or {}
+    out: list[dict] = []
+    for r in data.get("data_result") or []:
+        if isinstance(r, dict):
+            out.extend(_videos_from_row(r))
+    return out
+
+
+_USED_FILE = config.DATA_DIR / "quota_probe_used.json"
+
+
+def _used_file_load() -> dict:
+    try:
+        j = json.loads(_USED_FILE.read_text(encoding="utf-8"))
+        return j if isinstance(j, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _used_file_save(data: dict) -> None:
+    try:
+        _USED_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _probe_video_key(v: dict) -> str:
+    fp = str(v.get("fingerprint") or "").strip()
+    if fp:
+        return fp
+    name = str(v.get("video_name") or "").strip()
+    author = str(v.get("author") or "").strip()
+    if not (name or author):
+        return ""
+    pts = str(v.get("publish_ts") or "").strip()
+    return f"na:{author}|{pts}|{name}"
+
+
+def probe_used_videos(profile: str) -> set[str]:
+    """当天该 profile 已用于实测的 video 指纹集合（避免重复选同一个视频拿缓存旧值）。"""
+    today = time.strftime("%Y-%m-%d")
+    day = _used_file_load().get(today)
+    if not isinstance(day, dict):
+        return set()
+    vals = day.get(str(profile or ""))
+    return set(str(x) for x in vals) if isinstance(vals, list) else set()
+
+
+def _remember_probe_video(profile: str, key: str) -> None:
+    if not key:
+        return
+    today = time.strftime("%Y-%m-%d")
+    day = _used_file_load().get(today)
+    day = day if isinstance(day, dict) else {}
+    prof = str(profile or "")
+    vals = day.get(prof)
+    vals = list(vals) if isinstance(vals, list) else []
+    if key not in vals:
+        vals.append(key)
+    day[prof] = vals
+    # 只保留当天，避免文件无限增长
+    _used_file_save({today: day})
+
+
+def _pick_unused_video(videos: list[dict], used: set[str]) -> dict | None:
+    for v in videos or []:
+        ref = str(v.get("video_ref") or "")
+        if not ref:
+            continue
+        key = _probe_video_key(v)
+        if key and key in used:
+            continue
+        return v
+    return None
+
+
+def fetch_fresh_ref(session, tab=None, timeout: float = 12.0) -> str | None:
+    """取一条当前登录账号下**当天未实测过**的视频 ref（查榜不消耗视频地址额度）。
+
+    为什么要「全新视频」的 ref：罗盘按视频内容缓存 entity_by_ref 结果——即使每次榜单
+    返回的 ref 令牌字符串不同，只要还是同一条视频，再查都直接返回旧缓存的
+    remaining_cnt（不扣次数也不更新）。因此这里按视频指纹记录当天已实测过的视频，
+    每次换一条未实测过的视频，真实调用一次 entity_by_ref 才能拿到当前真实剩余
+    （正常 200→199）。取不到返回 None（不编造）。
+    """
+    tab = tab if tab is not None else session.tab
+    profile = str(getattr(session, "profile_name", "") or "")
+    used = probe_used_videos(profile)
+    captured_url = ""
+    captured_videos: list[dict] = []
+    try:
+        tab.listen.start(["video_bring_good"])
+    except Exception:
+        return None
+    try:
+        try:
+            tab.get(RANK_PAGE_URL, timeout=45000)
+        except Exception:
+            return None
+        end = time.time() + max(3.0, float(timeout))
+        while time.time() < end:
+            try:
+                pkt = tab.listen.wait(count=1, timeout=0.5, raise_err=False)
+            except Exception:  # noqa: BLE001
+                pkt = None
+            if not pkt:
+                continue
+            for p in (pkt if isinstance(pkt, list) else [pkt]):
+                url = getattr(getattr(p, "request", None), "url", "") or ""
+                if "video_bring_good" not in url:
+                    continue
+                captured_url = url
+                try:
+                    body = p.response.body
+                    j = json.loads(body) if isinstance(body, (str, bytes)) else body
+                    vs = _videos_from_payload(j)
+                    if vs:
+                        captured_videos = vs
+                except Exception:  # noqa: BLE001
+                    pass
+                break
+            if captured_url:
+                break
+    finally:
+        try:
+            tab.listen.stop()
+        except Exception:  # noqa: BLE001
+            pass
+    picked = _pick_unused_video(captured_videos, used)
+    if picked:
+        _remember_probe_video(profile, _probe_video_key(picked))
+        return str(picked.get("video_ref") or "") or None
+    videos: list[dict] = []
+    if captured_url:
+        try:
+            q = {k: (v[0] if isinstance(v, list) and v else v)
+                 for k, v in parse_qs(urlsplit(captured_url).query).items()}
+            today = time.strftime("%Y-%m-%d")
+            url = _url_from_query(q, "", 1, 20, today, today)
+            videos = _videos_from_payload(fetch_rank_page(session, url, tab=tab))
+        except Exception:  # noqa: BLE001
+            videos = []
+    if not videos:
+        # 兜底：页面默认榜单无数据时按固定类目捕获请求参数，再取榜单未实测过的视频
+        try:
+            info = select_category(session, timeout=20, tab=tab)
+            today = time.strftime("%Y-%m-%d")
+            url = _url_from_query(info.get("query") or {}, "", 1, 20, today, today)
+            videos = _videos_from_payload(fetch_rank_page(session, url, tab=tab))
+        except Exception:  # noqa: BLE001
+            videos = []
+    picked = _pick_unused_video(videos, used)
+    if picked:
+        _remember_probe_video(profile, _probe_video_key(picked))
+        return str(picked.get("video_ref") or "") or None
+    return None
+
+
 def _videos_from_row(row: dict) -> list[dict]:
     out: list[dict] = []
     for v in row.get("video_list") or []:
@@ -432,11 +592,12 @@ _QUERY_ORDER = (
 )
 
 
-def _page_url(product_id: str, page_no: int, page_size: int,
-              begin_date: str, end_date: str, query: dict) -> str:
+def _url_from_query(query: dict, product_id: str, page_no: int, page_size: int,
+                    begin_date: str, end_date: str) -> str:
     q = {k: v for k, v in (query or {}).items() if k not in _VOLATILE_QUERY_KEYS}
+    if product_id:
+        q["search_info"] = str(product_id)
     q.update({
-        "search_info": str(product_id or ""),
         "page_no": str(page_no),
         "page_size": str(page_size),
         "begin_date": _page_date(begin_date),
@@ -451,6 +612,12 @@ def _page_url(product_id: str, page_no: int, page_size: int,
     ordered = [(k, q[k]) for k in _QUERY_ORDER if k in q]
     ordered += [(k, v) for k, v in q.items() if k not in _QUERY_ORDER]
     return RANK_API + "?" + urlencode(ordered)
+
+
+def _page_url(product_id: str, page_no: int, page_size: int,
+              begin_date: str, end_date: str, query: dict) -> str:
+    return _url_from_query(query, str(product_id or ""), page_no, page_size,
+                           begin_date, end_date)
 
 
 def fetch_rank_page(session, url: str, tab=None) -> dict:

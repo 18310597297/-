@@ -133,7 +133,7 @@ def parallel_download(
             # 识别该账号当前登录的罗盘店铺，额度按店铺归属（失败不影响下载）
             try:
                 from app.browser.compass_identity import resolve_compass_identity, save_identity
-                save_identity(str(acc.get("name")), resolve_compass_identity(sess))
+                save_identity(str(acc.get("name")), resolve_compass_identity(sess, force=True))
                 qkey_box["key"] = _account_quota_key(acc)
             except Exception:
                 pass

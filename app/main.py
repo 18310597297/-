@@ -1328,6 +1328,8 @@ def api_accounts():
             a["switchable"] = bool(v.switchable)
             a["switch_block_reason"] = v.switch_block_reason
             a["preview_remaining"] = v.preview_remaining
+            a["quota_source"] = v.quota_source
+            a["last_observed_at"] = v.last_observed_at
         qc = _qianchuan_cached(name)
         qc_ok = bool(qc.get("ok"))
         qc_user = qc.get("user") or ""
@@ -1664,117 +1666,145 @@ class QuotaRefreshBody(BaseModel):
     account: Optional[str] = None
 
 
+def _live_refresh_one(account: str) -> dict:
+    """对单个 profile 实际调用一次接口实测额度并写台账（调用方持有 _BROWSER_BUSY）。
+
+    - 先用该 profile 自己的登录态识别店铺身份（force=True，绝不复用别的 profile 缓存）；
+    - 未登录罗盘：覆盖旧身份缓存并返回未登录，不做任何额度探测/数字展示；
+    - 已登录：取全新榜单 ref 真实调用一次 entity_by_ref，返回接口实际 remaining_cnt；
+      不再用页面文案或旧台账数字冒充“实时值”，也不把占位值当额度。
+    """
+    from .browser import session_factory
+    from .browser import compass_identity
+    from .browser.shop_channels import _probe_remaining_by_cached_ref
+
+    session = session_factory.switch_to_profile(account, require_identity=False)
+    ident = {}
+    try:
+        ident = compass_identity.resolve_compass_identity(session, force=True)
+        compass_identity.save_identity(account, ident)
+    except Exception as e:  # noqa: BLE001
+        ident = {"ok": False, "error": str(e)[:160]}
+    if not ident.get("ok"):
+        # 未登录罗盘：覆盖旧身份缓存，直接返回未登录，不做任何额度探测/数字展示
+        try:
+            compass_identity.save_identity(account, {
+                "ok": False, "shop_id": None, "shop_name": None, "user_id": None})
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "ok": False,
+            "compass_logged_in": False,
+            "account": account,
+            "quota_key": None,
+            "shop_id": None,
+            "shop_name": None,
+            "preview_remaining": None,
+            "observed_at": int(time.time()),
+            "source": "not_logged_in",
+            "message": "未登录罗盘，无需探测额度",
+        }
+    remaining = None
+    source = "unavailable"
+    src2 = ""
+    api_msg = ""
+    try:
+        rem2, src2 = _probe_remaining_by_cached_ref(
+            session, getattr(session, "tab", None), ident.get("shop_id"))
+        if rem2 is not None:
+            remaining = int(rem2)
+            source = "api"
+            how = {
+                "entity_ref_live": "全新 ref 实际调用接口一次",
+                "entity_ref": "同店当天 ref 实际调用接口",
+            }.get(src2, src2 or "接口")
+            api_msg = f"接口实测成功（{how}，接口返回剩余 {remaining}）"
+    except Exception as e:  # noqa: BLE001
+        api_msg = "接口探测异常：" + str(e).splitlines()[0][:140]
+    key = "profile:" + str(account)
+    if remaining is not None:
+        storage.record_quota(key, int(remaining), kind="preview",
+                             note=(f"live refresh source=api probe={src2 or 'api'} "
+                                   f"account={account}"))
+    else:
+        # 接口未返回实际值：写入“未知”状态覆盖旧残留数字（如曾被错记为 10），
+        # 展示层不再显示过期/错误额度；不编造任何数字。
+        storage.record_quota_unknown(
+            key, kind="preview",
+            note=f"source=unavailable probe=failed account={account} reason=no_actual_value")
+        api_msg = api_msg or "接口未返回实际剩余额度（已标记为未知，不编造数字）"
+    return {
+        "ok": remaining is not None,
+        "compass_logged_in": True,
+        "account": account,
+        "quota_key": key,
+        "shop_id": ident.get("shop_id"),
+        "shop_name": ident.get("shop_name"),
+        "preview_remaining": remaining,
+        "observed_at": int(time.time()),
+        "source": source,
+        "message": api_msg,
+    }
+
+
 @app.post("/api/quota/refresh")
 def api_quota_refresh(body: Optional[QuotaRefreshBody] = None):
-    """按需实时读取某个账号的罗盘额度（只读，不扣 preview 额度）。
-
-    - preview（视频地址 200/天）：导航到罗盘榜单页读取“今日剩余可预览视频数量”，不打开详情、不调 entity_by_ref。
-    """
-    was_running = False
-    probe_started = False
+    """按需实时实测某个账号的罗盘额度：真实调用一次接口，返回接口实际 remaining_cnt。"""
     if not _BROWSER_BUSY.acquire(timeout=1):
         raise HTTPException(409, "浏览器正被其它任务占用，请稍后再刷新")
+    probe_started = False
     try:
         from . import chrome_profiles as profiles
-        from .browser import session_factory
-        from .browser import compass_identity, compass_accounts
         account = (body.account if body else None) or (
             profiles.list_profiles()[0]["name"] if profiles.list_profiles() else "Default")
         if not profiles.profile_exists(account):
             raise HTTPException(400, f"未知账号 {account}")
-        try:
-            was_running = bool(session_factory.port_alive())
-        except Exception:  # noqa: BLE001
-            was_running = False
         probe_started = True
-        session = session_factory.get_session(account, prefer_attach=False)
-        ident = {}
+        return _live_refresh_one(account)
+    finally:
         try:
-            ident = compass_identity.resolve_compass_identity(session, force=True)
-        except Exception:
-            ident = {}
-        remaining = None
-        source = "unavailable"
-        api_msg = ""
-        if not ident.get("ok"):
-            # 未登录罗盘：覆盖旧身份缓存，直接返回未登录，不做任何额度探测/数字展示
-            try:
-                compass_identity.save_identity(account, {
-                    "ok": False, "shop_id": None, "shop_name": None, "user_id": None})
-            except Exception:
-                pass
-            return {
-                "ok": False,
-                "compass_logged_in": False,
-                "account": account,
-                "quota_key": None,
-                "shop_id": None,
-                "shop_name": None,
-                "preview_remaining": None,
-                "observed_at": int(time.time()),
-                "source": "not_logged_in",
-                "message": "未登录罗盘，无需探测额度",
-            }
-        # 已登录：实际调用接口探测一次，以接口返回的实际值为准（占位值按未知）。
-        try:
-            from .browser.shop_channels import _probe_remaining_by_cached_ref
-            rem2, src2 = _probe_remaining_by_cached_ref(
-                session, getattr(session, "tab", None), ident.get("shop_id"))
-            if rem2 is not None:
-                remaining = int(rem2)
-                source = "entity_ref" if src2 in ("entity_ref", "quota_api") else src2
-                if src2 == "entity_ref":
-                    api_msg = "已实际调用接口探测额度（返回实际剩余次数）"
-        except Exception:
+            if probe_started:
+                _close_chrome_after_probe("quota_refresh")
+        except Exception:  # noqa: BLE001
             pass
-        if remaining is None:
-            # 接口没有返回实际值时，页面真实文案（非占位）可作兜底
-            page_rem = compass_accounts.read_preview_remaining(session)
-            if page_rem is not None:
-                remaining = int(page_rem)
-                source = "page"
-        key = None
-        if ident.get("ok"):
-            key = "profile:" + str(account)
-        if not key:
-            key = compass_identity.identity_key(account) or ("profile:" + str(account))
-        if remaining is not None:
-            # 记录真实来源：页面读到的值标 source=page（页面显示多少就记多少），
-            # 接口回退读取的标 source=api，避免来源列全部落成 ledger。
-            note_src = "page" if source == "page" else "api"
-            storage.record_quota(key, int(remaining), kind="preview",
-                                 note=f"live refresh source={note_src} account={account}")
-        observed_at = int(time.time())
-        msg = api_msg if remaining is not None else (
-            "罗盘页面已不展示额度；该账号今日尚无已缓存视频 ref，无法零消耗读取实时额度"
-            "（首次下载成功后会自动记录真实剩余次数）"
-        )
-        if remaining is None:
-            meta = storage.latest_quota_meta(key, kind="preview") or {}
-            ledger_remaining = meta.get("remaining")
-            today0 = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-            if ledger_remaining is not None and int(meta.get("observed_at") or 0) >= today0:
-                remaining = ledger_remaining
-                source = "ledger"
-                observed_at = int(meta.get("observed_at") or observed_at)
-                msg = "罗盘页面已不展示额度，返回今日最近一次观测值"
+        _BROWSER_BUSY.release()
+
+
+@app.post("/api/quota/refresh-all")
+def api_quota_refresh_all():
+    """逐个 Chrome profile 实测罗盘额度（调用接口一次拿实际值并写台账），返回每个用户的结果。"""
+    if not _BROWSER_BUSY.acquire(timeout=1):
+        raise HTTPException(409, "浏览器正被其它任务占用，请稍后再刷新全部额度")
+    probe_started = False
+    try:
+        from . import chrome_profiles as profiles
+        names = [str(p.get("name")) for p in profiles.list_profiles() if p.get("name")]
+        if not names:
+            raise HTTPException(400, "Chrome Local State 中没有读取到任何 profile")
+        probe_started = True
+        results: List[dict] = []
+        for nm in names:
+            try:
+                results.append(_live_refresh_one(nm))
+            except Exception as e:  # noqa: BLE001
+                results.append({
+                    "ok": False, "compass_logged_in": None, "account": nm,
+                    "quota_key": None, "shop_id": None, "shop_name": None,
+                    "preview_remaining": None, "observed_at": int(time.time()),
+                    "source": "error",
+                    "message": "探测失败：" + str(e).splitlines()[0][:160],
+                })
         return {
-            "ok": remaining is not None,
-            "compass_logged_in": True,
-            "account": account,
-            "quota_key": key,
-            "shop_id": ident.get("shop_id"),
-            "shop_name": ident.get("shop_name"),
-            "preview_remaining": remaining,
-            "observed_at": observed_at,
-            "source": source,
-            "message": msg,
+            "ok": True,
+            "total": len(results),
+            "ok_count": sum(1 for r in results if r.get("ok")),
+            "results": results,
+            "refreshed_at": int(time.time()),
         }
     finally:
         try:
-            # 罗盘额度探测结束立即关闭程序启动的 Chrome（含之前遗留的），不残留窗口
             if probe_started:
-                _close_chrome_after_probe("quota_refresh")
+                _close_chrome_after_probe("quota_refresh_all")
         except Exception:  # noqa: BLE001
             pass
         _BROWSER_BUSY.release()
@@ -2197,10 +2227,12 @@ def api_env_verify(account: Optional[str] = None, need_compass: bool = True,
                 errors.append("罗盘身份: " + str(e)[:160])
 
             try:
-                from .browser.compass_accounts import read_preview_remaining
-                remaining = read_preview_remaining(session)
+                from .browser.shop_channels import _probe_remaining_by_cached_ref
+                rem_p, _src_p = _probe_remaining_by_cached_ref(
+                    session, getattr(session, "tab", None), ident.get("shop_id"))
+                remaining = int(rem_p) if rem_p is not None else None
                 quota = {"remaining": remaining,
-                         "source": ("page" if remaining is not None else "unknown")}
+                         "source": ("api" if remaining is not None else "unknown")}
             except Exception as e:  # noqa: BLE001
                 errors.append("额度读取: " + str(e)[:160])
         # 关闭 Chrome 前先记下当前 profile，避免关闭后 current_live_profile 读不到
@@ -2359,7 +2391,6 @@ def api_env_verify_all(restore: bool = True):
     from .browser.session_factory import current_live_profile, switch_to_profile
     from .workers_py.check_login import probe_login
     from .browser.compass_identity import get_identity
-    from .browser.compass_accounts import read_preview_remaining
 
     rows = profiles.list_profiles()
     if not rows:
@@ -2396,10 +2427,17 @@ def api_env_verify_all(restore: bool = True):
                     "shop_name": ident.get("shop_name"),
                 }
                 if ident.get("ok"):
-                    remaining = read_preview_remaining(session)
+                    remaining = None
+                    try:
+                        from .browser.shop_channels import _probe_remaining_by_cached_ref
+                        rem_p, _src_p = _probe_remaining_by_cached_ref(
+                            session, getattr(session, "tab", None), ident.get("shop_id"))
+                        remaining = int(rem_p) if rem_p is not None else None
+                    except Exception:  # noqa: BLE001
+                        remaining = None
                     item["quota"] = {
                         "remaining": remaining,
-                        "source": ("page" if remaining is not None else "unknown"),
+                        "source": ("api" if remaining is not None else "unknown"),
                     }
                 item["fetch_ok"] = bool(item["qianchuan"]["ok"])
                 item["download_ok"] = bool(item["compass"]["ok"]
@@ -4144,7 +4182,7 @@ def _run_download_single(task_id: str, account: Optional[str] = None,
                 # 下载前动态识别罗盘登录店铺，供额度归属（失败不影响下载）
                 try:
                     from .browser.compass_identity import resolve_compass_identity, save_identity
-                    ident = resolve_compass_identity(session)
+                    ident = resolve_compass_identity(session, force=True)
                     save_identity(acc_name, ident)
                     shop_id = str((ident or {}).get("shop_id") or "")
                 except Exception:
@@ -4895,7 +4933,7 @@ def _run_download_auto(task_id: str, account: Optional[str],
     out_json = str((config.DATA_DIR / f"download_{task_id}.json").resolve())
     from .workers_py.download_videos import download_videos, remaining_targets, target_key
     from .browser.compass_accounts import (
-        build_profile_views, build_switch_plan, read_preview_remaining,
+        build_profile_views, build_switch_plan,
         collect_retry_product_ids, remaining_video_budget, pending_after_round,
     )
 
@@ -5020,21 +5058,30 @@ def _run_download_auto(task_id: str, account: Optional[str],
                                prev_remaining, True, "该罗盘用户本轮已使用，跳过")
                 continue
 
-            # 读取页面余量（不扣视频/详情额度）；读不到记未知，不虚构
-            remaining = read_preview_remaining(session)
+            # 真实接口探测该用户当前剩余额度（全新 ref 实际调用一次 entity_by_ref，返回实际值）
+            remaining = None
+            probe_src = ""
+            try:
+                from .browser.shop_channels import _probe_remaining_by_cached_ref
+                rem_p, probe_src = _probe_remaining_by_cached_ref(
+                    session, getattr(session, "tab", None), ident.get("shop_id"))
+                remaining = int(rem_p) if rem_p is not None else None
+            except Exception:  # noqa: BLE001
+                remaining = None
             if remaining is not None:
                 try:
                     storage.record_quota(qkey, int(remaining), kind="preview",
-                                         note=f"source=page account={prof} task={task_id}")
+                                         note=(f"source=api probe={probe_src or 'api'} "
+                                               f"account={prof} task={task_id}"))
                 except Exception:
                     pass
                 if remaining <= 0:
                     _record_switch(prev_profile or "", prof, prev_key or "", qkey,
                                    "quota_zero", prev_remaining, True,
-                                   "页面显示剩余额度为 0，跳过")
+                                   "接口返回剩余额度为 0，跳过")
                     continue
             budget_info[prof] = {"quota_key": qkey, "preview_remaining": remaining,
-                                 "source": ("page" if remaining is not None else "unknown")}
+                                 "source": ("api" if remaining is not None else "unknown")}
 
             if prev_profile is not None and prof != prev_profile:
                 _record_switch(prev_profile, prof, prev_key or "", qkey,

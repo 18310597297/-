@@ -641,124 +641,89 @@ def _tab_permission_blocked(tab) -> str:
     return ""
 
 
-QUOTA_API_PATH = "/compass_api/shop/common/competition/get_view_quota"
+# 注意：/compass_api/shop/common/competition/get_view_quota 返回的是「竞品查看额度」
+# （实测所有账号固定 remaining_cnt=10），不是视频地址余量（~200/天）；严禁再拿它当
+# 视频地址额度兜底，否则前端会把所有账号都显示成 10。
 
 
-def _probe_remaining_by_quota_api(session, tab):
-    """用该标签所属用户(profile)自己的登录态直接查罗盘额度接口。
-
-    返回 (remaining, "quota_api")；接口失败/未返回真实剩余额度返回 (None, "")。
-    只认明确的 remaining_* 字段（或 total-used 推算），不把含义不明的 quota/view_quota
-    当剩余额度；9999 等占位值按未知处理。
-    """
+def _entity_remaining(session, tab, ref, shop_id, source):
+    """用指定 ref 真实调用一次 entity_by_ref，返回接口实际返回的 remaining_cnt。"""
+    from app.workers_py.download_videos import ENTITY_API
     from .compass_accounts import sanitize_preview_remaining
+
     try:
-        j = session.fetch_json(QUOTA_API_PATH, method="GET", timeout=12000, tab=tab)
+        j = session.fetch_json(
+            ENTITY_API,
+            method="POST",
+            body={"ref": ref, "access_type": 1},
+            headers={
+                "content-type": "application/json",
+                "Accept": "application/json, text/plain, */*",
+                "x-e2e-platform": "compass",
+                "Agw-Js-Conv": "str",
+            },
+            timeout=20000,
+            tab=tab,
+        )
     except Exception as e:  # noqa: BLE001
-        _LOG.info("额度 API 探测异常 err=%s", str(e).splitlines()[0][:120])
-        return None, ""
-    if not isinstance(j, dict):
-        return None, ""
-    data = j.get("data")
-    if isinstance(data, dict):
-        for k in ("remaining_cnt", "remaining_count", "remaining", "remain_cnt", "left_cnt"):
-            if k not in data:
-                continue
-            raw = data.get(k)
-            # 按接口返回的真实剩余值原样使用；9999 等占位值不能当额度展示
-            v = sanitize_preview_remaining(raw)
-            if v is not None:
-                return v, "quota_api"
-            if raw is not None:
-                _LOG.info("额度 API 返回占位/异常值 key=%s raw=%s，继续实际接口探测",
-                          k, str(raw)[:80])
-        # 兜底：接口只给总量/已用量时自行相减
-        total = None
-        used = None
-        for k in ("total_cnt", "total_count", "total_quota", "total"):
-            v = sanitize_preview_remaining(data.get(k))
-            if v is not None:
-                total = v
-                break
-        for k in ("used_cnt", "used_count", "used", "consume_cnt"):
-            v = sanitize_preview_remaining(data.get(k))
-            if v is not None:
-                used = v
-                break
-        if total is not None and used is not None:
-            v = sanitize_preview_remaining(max(0, total - used))
-            if v is not None:
-                return v, "quota_api"
-    _LOG.info("额度 API 未返回明确剩余字段 st=%s msg=%s keys=%s",
-              j.get("st"), str(j.get("msg") or "")[:100],
-              ",".join(str(x) for x in list(data.keys())[:10]) if isinstance(data, dict) else "")
-    return None, ""
+        _LOG.info("额度接口探测异常 shop=%s source=%s err=%s",
+                  shop_id, source, str(e).splitlines()[0][:120])
+        return None
+    rem_raw = j.get("remaining_cnt") if isinstance(j, dict) else None
+    rem = sanitize_preview_remaining(rem_raw)
+    if rem is not None:
+        return rem
+    if isinstance(j, dict):
+        _LOG.info("额度接口探测无真实 remaining shop=%s source=%s code=%s status=%s raw=%s",
+                  shop_id, source, j.get("code"), j.get("status"), str(rem_raw)[:80])
+    return None
 
 
 def _probe_remaining_by_cached_ref(session, tab, shop_id):
-    """真实接口探测该登录用户今日剩余额度，返回 (remaining, source)。
+    """真实接口探测该登录用户当前剩余额度，返回 (remaining, source)。
 
-    1) 优先选该账号自己的可用视频 ref **实际调用一次** entity_by_ref，取接口真实返回的
-       remaining_cnt（消耗 1 次额度作为实测，返回多少就是多少；同 ref 当天缓存不重复扣）；
-    2) 没有可用 ref / 调用失败时，再用明确的 remaining_* 额度接口兜底（不把
-       quota/view_quota 等含义不明字段当额度）；
-    3) 仍取不到真实值则返回 None，由下载接口首次实测。
+    1) 优先取一条**全新**的榜单 video_ref（查榜不扣额度），真实调用一次 entity_by_ref，
+       返回接口实际 remaining_cnt（正常 200→199；这是唯一能拿到当前值的方式：
+       同一个旧 ref 再查只会命中罗盘缓存返回旧值）；
+    2) 全新 ref 取不到时，只允许用**当前店铺自己当天**缓存过的 ref 再调一次
+       （绝不跨店铺/跨天借用别的账号 ref，避免串号或重复扣旧 ref）；
+    3) 仍取不到真实值则返回 None（不编造；严禁用 get_view_quota 等无关额度接口冒充）。
     """
     from datetime import datetime
 
     from app import storage
-    from app.workers_py.download_videos import ENTITY_API
-    from .compass_accounts import sanitize_preview_remaining
 
     ref = None
+    shop_ref = None
     try:
         today0 = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        source = ""
-        if shop_id:
-            ref = storage.latest_video_ref_by_shop(str(shop_id), today0)
-            if ref:
-                source = "entity_ref"
-        if not ref:
-            ref = storage.latest_video_ref_any(today0)
-            if ref:
-                source = "entity_ref_live"
-        if not ref:
-            ref = storage.latest_video_ref_any(0)
-            if ref:
-                source = "entity_ref_live"
-        if ref:
-            try:
-                j = session.fetch_json(
-                    ENTITY_API,
-                    method="POST",
-                    body={"ref": ref, "access_type": 1},
-                    headers={
-                        "content-type": "application/json",
-                        "Accept": "application/json, text/plain, */*",
-                        "x-e2e-platform": "compass",
-                        "Agw-Js-Conv": "str",
-                    },
-                    timeout=20000,
-                    tab=tab,
-                )
-            except Exception as e:  # noqa: BLE001
-                _LOG.info("额度接口探测异常 shop=%s source=%s err=%s",
-                          shop_id, source, str(e).splitlines()[0][:120])
-                j = None
-            rem_raw = j.get("remaining_cnt") if isinstance(j, dict) else None
-            rem = sanitize_preview_remaining(rem_raw)
+        # 1) 全新 ref（当前登录账号查榜所得）→ 真实调用一次接口拿当前值
+        fresh_ref = None
+        try:
+            from .compass_rank import fetch_fresh_ref
+            fresh_ref = fetch_fresh_ref(session, tab)
+        except Exception as e:  # noqa: BLE001
+            _LOG.info("取全新榜单 ref 失败 shop=%s err=%s",
+                      shop_id, str(e).splitlines()[0][:120])
+        if fresh_ref:
+            ref = fresh_ref
+            rem = _entity_remaining(session, tab, fresh_ref, shop_id, "entity_ref_live")
             if rem is not None:
-                return rem, source
-            status = j.get("status") if isinstance(j, dict) else None
-            if isinstance(j, dict):
-                _LOG.info("额度接口探测无真实 remaining shop=%s source=%s status=%s raw=%s",
-                          shop_id, source, status, str(rem_raw)[:80])
+                return rem, "entity_ref_live"
+        # 2) 仅当前店铺自己当天的缓存 ref（同店同日复用；绝不跨店铺/跨天）
+        if shop_id:
+            try:
+                shop_ref = storage.latest_video_ref_by_shop(str(shop_id), today0)
+            except Exception:  # noqa: BLE001
+                shop_ref = None
+        if shop_ref:
+            ref = ref or shop_ref
+            rem = _entity_remaining(session, tab, shop_ref, shop_id, "entity_ref")
+            if rem is not None:
+                return rem, "entity_ref"
     except Exception as e:  # noqa: BLE001
         _LOG.info("额度接口探测失败 shop=%s err=%s", shop_id, str(e).splitlines()[0][:120])
 
-    rem_api, src_api = _probe_remaining_by_quota_api(session, tab)
-    if rem_api is not None:
-        return rem_api, src_api
     return None, ("no_ref" if ref is None else "")
 
 
@@ -971,7 +936,7 @@ def _discover_shop_channels_once(session, read_remaining: bool = True,
             if ch.remaining is not None and int(ch.remaining) <= 0:
                 # 已登录但本用户额度用尽：保留通道信息，但不参与分片
                 ch.usable = False
-                src_txt = {"page": "页面", "quota_api": "接口", "entity_ref": "接口",
+                src_txt = {"page": "页面", "entity_ref": "接口",
                            "entity_ref_live": "接口实测"}.get(
                     ch.remaining_source, "实时探测")
                 ch.reason = f"{src_txt}显示今日剩余额度为 0，本通道不参与分片"

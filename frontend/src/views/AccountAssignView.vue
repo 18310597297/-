@@ -73,6 +73,7 @@ const quotaCounts = computed(() => {
   for (const a of compassAccounts.value) {
     if (!a.compass_logged_in) continue
     if (isPlaceholderQuota(a.preview_remaining)) { unknown++; continue }
+    if (a.quota_source === 'unavailable' && (a.preview_remaining === null || a.preview_remaining === undefined)) { unknown++; continue }
     const n = quotaValue(a.preview_remaining)
     if (n <= 0) exhausted++
     else available++
@@ -82,6 +83,7 @@ const quotaCounts = computed(() => {
 function quotaLevel(a) {
   if (!a?.compass_logged_in) return 'logged_out'
   if (isPlaceholderQuota(a.preview_remaining)) return 'placeholder'
+  if (a.quota_source === 'unavailable' && (a.preview_remaining === null || a.preview_remaining === undefined)) return 'unavailable'
   const n = quotaValue(a.preview_remaining)
   if (n <= 0) return 'exhausted'
   if (n < 50) return 'low'
@@ -89,9 +91,17 @@ function quotaLevel(a) {
 }
 function poolLevel(p) {
   if (isPlaceholderQuota(p?.preview_remaining)) return 'muted'
+  if (p?.source === 'unavailable' && (p?.preview_remaining === null || p?.preview_remaining === undefined)) return 'muted'
   if (quotaValue(p?.preview_remaining) <= 0) return 'danger'
   if (quotaValue(p?.preview_remaining) < 50) return 'warn'
   return 'ok'
+}
+function quotaSourceLabel(src) {
+  if (src === 'api') return '接口实测'
+  if (src === 'page') return '页面读取'
+  if (src === 'unavailable') return '接口未返回实际值'
+  if (src === 'ledger') return '历史台账'
+  return '暂无实测'
 }
 
 // 智能识别建议：仅作为提示，仍需用户点击（或一键采纳）后才生效
@@ -311,9 +321,32 @@ async function refreshQuota(name) {
     const r = await jpost('/api/quota/refresh', { account: name })
     if (r.compass_logged_in === false) {
       msg.value = `${name}：未登录罗盘`
+    } else if (r.preview_remaining === null || r.preview_remaining === undefined) {
+      msg.value = `${name}：接口未返回实际额度（${r.message || r.source || '探测失败'}）`
     } else {
-      msg.value = `${name}：视频地址剩余 ${quotaText(r.preview_remaining)}（${r.shop_name || r.quota_key}）`
+      msg.value = `${name}：视频地址剩余 ${quotaText(r.preview_remaining)}（${r.shop_name || r.quota_key} · ${r.message || '接口实测'}）`
     }
+    await load()
+  } catch (e) {
+    err.value = e.message
+  } finally {
+    busy.value = false
+  }
+}
+
+// 逐个 Chrome 用户真实调用接口一次实测额度并写台账，展示接口实际返回值
+async function refreshAllQuota() {
+  if (busy.value) return
+  busy.value = true
+  err.value = ''
+  msg.value = '正在逐个 Chrome 用户调用接口实测视频地址余量（会真实消耗 1 次测试额度）…'
+  try {
+    const r = await jpost('/api/quota/refresh-all', {})
+    const rows = r?.results || []
+    const okRows = rows.filter((x) => x.compass_logged_in && x.preview_remaining !== null && x.preview_remaining !== undefined)
+    const parts = okRows.map((x) => `${x.account} 剩余 ${x.preview_remaining}`)
+    msg.value = `接口实测完成：${okRows.length}/${rows.length} 个用户返回实际额度` +
+      (parts.length ? `（${parts.join('；')}）` : '')
     await load()
   } catch (e) {
     err.value = e.message
@@ -386,6 +419,9 @@ onBeforeUnmount(() => {
       <template #actions>
         <button class="btn primary" :disabled="busy || scanning" @click="startScan">
           <Icon name="search" :size="15" />{{ scanning ? '获取中…' : '获取全部资料' }}
+        </button>
+        <button class="btn" :disabled="busy || scanning" @click="refreshAllQuota" title="逐个 Chrome 用户调用接口实测视频地址余量">
+          <Icon name="wallet" :size="15" />刷新全部额度
         </button>
         <button v-if="scanning" class="btn" @click="stopScan">停止</button>
         <button class="btn" :disabled="busy || scanning" @click="closeChrome"><Icon name="close" :size="15" />关闭 Chrome</button>
@@ -576,11 +612,16 @@ onBeforeUnmount(() => {
               <span>视频地址余量</span>
               <span v-if="quotaLevel(a) === 'logged_out'" class="pill muted">未登录</span>
               <span v-else-if="quotaLevel(a) === 'placeholder'" class="pill muted">占位数据（不展示）</span>
+              <span v-else-if="quotaLevel(a) === 'unavailable'" class="pill muted">接口未返回实际值</span>
               <span v-else-if="quotaLevel(a) === 'exhausted'" class="pill danger">已用尽（剩余 0）</span>
               <span v-else-if="quotaLevel(a) === 'low'" class="pill warn">剩余 {{ quotaText(a.preview_remaining) }}</span>
               <span v-else class="pill ok">剩余 {{ quotaText(a.preview_remaining) }}</span>
             </div>
             <div class="kv"><span>罗盘店铺ID</span><b class="mono">{{ a.shop_id || '-' }}</b></div>
+            <div class="kv">
+              <span>额度观测</span>
+              <span class="muted small">{{ quotaSourceLabel(a.quota_source) }} · {{ a.last_observed_at ? fmtRelative(a.last_observed_at) : '-' }}</span>
+            </div>
             <div class="kv">
               <span>可参与轮换</span>
               <span v-if="a.switchable" class="pill ok">是</span>
@@ -651,6 +692,7 @@ onBeforeUnmount(() => {
                 <td class="num">
                   <span class="pill" :class="poolLevel(p)">
                     <template v-if="isPlaceholderQuota(p.preview_remaining)">占位数据（不展示）</template>
+                    <template v-else-if="p.source === 'unavailable' && (p.preview_remaining === null || p.preview_remaining === undefined)">接口未返回实际值</template>
                     <template v-else-if="quotaValue(p.preview_remaining) <= 0">0 · 已用尽</template>
                     <template v-else>{{ quotaText(p.preview_remaining) }}</template>
                   </span>

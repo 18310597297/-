@@ -28,6 +28,8 @@ export function applyQuotaPoolsToAccounts(pools) {
     const p = a.quota_key ? byKey[a.quota_key] : null
     if (!p) continue
     if (p.preview_remaining !== undefined) a.preview_remaining = p.preview_remaining
+    if (p.source !== undefined) a.quota_source = p.source
+    if (p.last_observed_at !== undefined) a.last_observed_at = p.last_observed_at
   }
 }
 

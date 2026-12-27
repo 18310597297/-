@@ -211,10 +211,10 @@ def _scan_one(name: str, capture: bool) -> dict:
                         "observed_at": None}
     elif getattr(config, "LOGIN_DETECT_READ_QUOTA", True):
         try:
-            from app.browser.compass_accounts import read_preview_remaining
             remaining = None
             source = "unknown"
-            # 先用该账号自己的登录态调接口实测一次（接口返回实际多少就记多少，占位值按未知）。
+            # 已登录账号：用该账号自己的登录态真实调用一次接口，取接口实际返回的剩余额度
+            # （全新 ref → entity_by_ref 返回实际 remaining_cnt，正常 200→199；占位值按未知）。
             try:
                 from app.browser.shop_channels import _probe_remaining_by_cached_ref
                 shop_id = (shop or {}).get("shop_id") if isinstance(shop, dict) else None
@@ -225,12 +225,6 @@ def _scan_one(name: str, capture: bool) -> dict:
                     source = "api"
             except Exception as e:  # noqa: BLE001
                 res["error"] += f"quota_probe:{str(e)[:100]};"
-            if remaining is None:
-                # 接口未取到真实值时再用页面实际数值兜底（占位值/空值不会返回数字）。
-                page_rem = read_preview_remaining(session)
-                if page_rem is not None:
-                    remaining = int(page_rem)
-                    source = "page"
             if remaining is not None:
                 res["quota"] = {"preview_remaining": int(remaining), "source": source,
                                 "observed_at": int(time.time())}
@@ -240,11 +234,11 @@ def _scan_one(name: str, capture: bool) -> dict:
                         from app import storage
                         storage.record_quota(
                             qkey, int(remaining), kind="preview",
-                            note=f"source={source} trigger=scan profile={name}",
+                            note=f"source=api trigger=scan profile={name}",
                         )
                     except Exception as e:  # noqa: BLE001
                         res["error"] += f"record_quota:{str(e)[:120]};"
-            # 读不到：保持 source=unknown（不虚构数值；前端按空值规则展示）
+            # 接口没返回实际值：保持 source=unknown（不拿页面文案/旧台账冒充接口返回值）
         except Exception as e:  # noqa: BLE001 失败隔离：额度读取异常不影响其余字段
             res["quota"]["source"] = "unknown"
             res["error"] += f"quota:{str(e)[:120]};"

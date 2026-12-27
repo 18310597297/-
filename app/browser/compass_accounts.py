@@ -151,6 +151,9 @@ def _extract_key(obj) -> Optional[str]:
 def _quota_source(note: str) -> str:
     """从台账 note 推断额度来源：page（页面读取）/ api（接口返回）/ ledger（历史台账）。"""
     n = (note or "").lower()
+    # 已实测但接口未返回实际额度（未知）
+    if "source=unavailable" in n or "probe=failed" in n:
+        return "unavailable"
     # 页面读取
     if "source=page" in n:
         return "page"
